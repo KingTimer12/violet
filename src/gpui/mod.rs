@@ -2,6 +2,7 @@
 //! screen by screen. This first step has the window, the theme, the
 //! connection tree, SQL editors in tabs and a results grid.
 
+mod connection;
 mod grid;
 mod icons;
 mod theme;
@@ -13,7 +14,7 @@ use std::time::Duration;
 
 use higanbana_gpui::code::{CodeEditorState, Language as Lexer};
 use higanbana_gpui::components::{
-    Button, CodeEditor, Component, ContextMenu, DataGridState, MenuItem, MenuState, NodeId, Panel, PanelSize,
+    Button, CodeEditor, Component, ComponentSize, ContextMenu, IconButton, DataGridState, MenuItem, MenuState, NodeId, Panel, PanelSize,
     Selection, Splitter, SplitterState, Toast, Toaster, Toasts, TreeState, TreeView, Variant,
 };
 use higanbana_gpui::prelude::*;
@@ -26,6 +27,7 @@ use crate::ui::Services;
 use crate::settings::Settings;
 use crate::{Startup, Wake, read_settings, start};
 
+use connection::{ConnectionDialog, PasswordPrompt};
 use grid::ResultGrid;
 use tree::{NodeKey, TreeModel};
 
@@ -171,6 +173,12 @@ pub struct Shell {
     grid_menu_for: Option<(u64, Selection)>,
     /// Stands in for a grid's state when its tab has none.
     spare_grid: DataGridState,
+    /// The connection form, always there; `open` says whether it shows.
+    connection: ConnectionDialog,
+    /// A connection waiting for the user to confirm its deletion.
+    confirm_delete: Option<ConnectionId>,
+    /// Asks for the password of a connection that was refused.
+    password_prompt: Option<PasswordPrompt>,
 }
 
 impl Shell {
@@ -198,6 +206,9 @@ impl Shell {
             grid_menu: MenuState::default(),
             grid_menu_for: None,
             spare_grid: DataGridState::new(),
+            connection: ConnectionDialog::default(),
+            confirm_delete: None,
+            password_prompt: None,
         };
         shell.rebuild_tree();
         shell.open_tab(selected, "");
@@ -269,8 +280,40 @@ impl Shell {
                     .map(|tab| tab.id)
                     .collect();
                 self.queued.retain(|tab| !waiting.contains(tab));
-                self.toasts
-                    .push(error_toast(format!("Could not connect to {name}"), error.to_string()));
+                // A password the profile does not keep, or one bound to
+                // another server, is asked for rather than reported.
+                let ask = match self.services.profiles.get(id) {
+                    Some(profile) if error.kind == violet_core::ErrorKind::Authentication => {
+                        if !profile.save_password {
+                            Some(None)
+                        } else if matches!(
+                            self.services
+                                .profiles
+                                .secrets()
+                                .get(profile.id, &profile.secret_target()),
+                            Ok(violet_core::ports::SavedSecret::Elsewhere(_))
+                        ) {
+                            Some(Some(error.message.clone()))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                match ask {
+                    Some(reason) => {
+                        self.ask_password(id, reason);
+                    }
+                    None => {
+                        self.toasts.push(error_toast(
+                            format!("Could not connect to {name}"),
+                            error.to_string(),
+                        ));
+                    }
+                }
+            }
+            Event::TestFinished { request, result } => {
+                self.test_finished(request, result.map_err(|error| error.to_string()));
             }
             Event::Disconnected { id } => {
                 *self.node(id) = ConnectionNode::default();
@@ -340,12 +383,17 @@ impl Shell {
         if matches!(self.link(id), Link::Connecting | Link::Online { .. }) {
             return;
         }
+        self.connect_with(id, None);
+    }
+
+    /// Connects `id`, with a password typed for this one time when given.
+    fn connect_with(&mut self, id: ConnectionId, password: Option<violet_core::Secret>) {
         let Some(profile) = self.services.profiles.get(id).cloned() else {
             return;
         };
         self.node(id).link = Link::Connecting;
         self.rebuild_tree();
-        self.services.backend.connect_to(id, profile, None);
+        self.services.backend.connect_to(id, profile, password);
     }
 
     /// Rebuilds the sidebar's tree data after the connections, schemas or
@@ -569,7 +617,16 @@ impl Shell {
                     .px(12.0)
                     .items_center()
                     .justify_between()
-                    .child(text("Connections").font_bold().text_color(theme.foreground)),
+                    .child(text("Connections").font_bold().text_color(theme.foreground))
+                    .child(
+                        IconButton::new("new-connection", "plus")
+                            .size(ComponentSize::Sm)
+                            .on_click(|shell: &mut Self, _, cx| {
+                                shell.new_connection();
+                                cx.notify();
+                            })
+                            .render(cx),
+                    ),
             )
             .child(div().flex_1().min_h(0.0).px(6.0).pb(8.0).child(tree))
             .child(menu)
@@ -599,8 +656,26 @@ impl Shell {
             MenuItem::action(label, move |_: &mut Self, cx| cx.clipboard_set_text(&value))
                 .icon("copy")
         };
+        let manage = || {
+            vec![
+                MenuItem::separator(),
+                MenuItem::action("Edit connection", move |shell: &mut Self, _| {
+                    shell.edit_connection(id);
+                })
+                .icon("pencil"),
+                MenuItem::action("Duplicate", move |shell: &mut Self, _| {
+                    shell.duplicate_connection(id);
+                })
+                .icon("copy"),
+                MenuItem::action("Delete", move |shell: &mut Self, _| {
+                    shell.confirm_delete = Some(id);
+                })
+                .icon("trash-2"),
+            ]
+        };
         match key {
-            NodeKey::Connection(_) if online => vec![
+            NodeKey::Connection(_) if online => {
+                let mut items = vec![
                 new_editor(String::new()),
                 MenuItem::action("Refresh", move |shell: &mut Self, _| {
                     shell.refresh_connection(id);
@@ -612,8 +687,12 @@ impl Shell {
                 .icon("power"),
                 MenuItem::separator(),
                 copy("Copy name", self.name(id)),
-            ],
-            NodeKey::Connection(_) => vec![
+            ];
+                items.extend(manage());
+                items
+            }
+            NodeKey::Connection(_) => {
+                let mut items = vec![
                 MenuItem::action("Connect", move |shell: &mut Self, _| {
                     shell.connect(id);
                     let node = shell.tree.connection_node(id);
@@ -622,7 +701,10 @@ impl Shell {
                 .icon("plug"),
                 MenuItem::separator(),
                 copy("Copy name", self.name(id)),
-            ],
+            ];
+                items.extend(manage());
+                items
+            }
             NodeKey::Schema(_, schema) => vec![
                 new_editor(String::new()),
                 MenuItem::action("Refresh", {
@@ -865,6 +947,7 @@ impl View for Shell {
             }
         })
         .render(cx);
+        let dialogs = self.connection_dialogs(cx);
         let toaster = Toaster::new("toasts", &self.toasts, |shell: &mut Self| &mut shell.toasts)
             .render(cx);
         div()
@@ -873,6 +956,7 @@ impl View for Shell {
             .text_color(theme.foreground)
             .text_size(13.0)
             .child(split)
+            .children(dialogs)
             .child(toaster)
     }
 }

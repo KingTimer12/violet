@@ -1,0 +1,990 @@
+//! The dialog that creates and edits connections, the delete confirmation
+//! and the password prompt, on the same services the egui form uses.
+
+use higanbana_gpui::components::{
+    Button, Callout, CalloutKind, Checkbox, ComboItem, Combobox, ComboboxState, Component,
+    ConfirmDialog, Dialog, DialogSize, Field, FileField, Form, FormState, Input, NumberInput,
+    NumberState, PasswordInput, PasswordState, SegmentedControl, Variant,
+};
+use higanbana_gpui::prelude::*;
+use violet_app::RequestId;
+use violet_core::ports::SavedSecret;
+use violet_core::uri::ParsedUri;
+use violet_core::{
+    ConnectionId, ConnectionProfile, DriverInfo, Language, Login, Secret, ServerInfo, SslMode,
+    is_loopback,
+};
+
+use super::{ConnectionNode, Link, Shell, error_toast};
+
+/// File extensions SQLite databases go by.
+const DATABASE_FILES: [&str; 5] = ["db", "sqlite", "sqlite3", "db3", "s3db"];
+
+/// Colour tags offered in the form, as the egui one does.
+const TAGS: [[u8; 3]; 7] = [
+    [0x8B, 0x5C, 0xF6],
+    [0x3B, 0x82, 0xF6],
+    [0x10, 0xB9, 0x81],
+    [0xF5, 0x9E, 0x0B],
+    [0xEF, 0x44, 0x44],
+    [0xEC, 0x48, 0x99],
+    [0x64, 0x74, 0x8B],
+];
+
+/// How the last connection test went.
+#[derive(Debug, Default)]
+pub enum TestState {
+    #[default]
+    Idle,
+    Running(RequestId),
+    Passed(ServerInfo),
+    Failed(String),
+}
+
+/// The field a validation message belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Spot {
+    Host,
+    Port,
+    User,
+    Other,
+}
+
+/// The connection form. Always present in the shell; `open` says whether
+/// its dialog shows.
+pub struct ConnectionDialog {
+    pub open: bool,
+    editing: bool,
+    profile: ConnectionProfile,
+    /// The drivers on offer, as of when the dialog opened.
+    drivers: Vec<DriverInfo>,
+    form: FormState,
+    name: TextInputState,
+    host: TextInputState,
+    port: NumberState,
+    database: TextInputState,
+    user: TextInputState,
+    password: PasswordState,
+    /// The profile already has a password in the keychain.
+    has_saved_password: bool,
+    /// A connection string being pasted.
+    uri: TextInputState,
+    folders: Vec<String>,
+    folder: ComboboxState,
+    folder_query: String,
+    pub test: TestState,
+    error: Option<(Spot, String)>,
+}
+
+impl Default for ConnectionDialog {
+    fn default() -> Self {
+        Self {
+            open: false,
+            editing: false,
+            profile: ConnectionProfile::new(violet_core::DriverId::new(""), 0),
+            drivers: Vec::new(),
+            form: FormState::new(),
+            name: TextInputState::default(),
+            host: TextInputState::default(),
+            port: NumberState::new(0.0),
+            database: TextInputState::default(),
+            user: TextInputState::default(),
+            password: PasswordState::new(),
+            has_saved_password: false,
+            uri: TextInputState::default(),
+            folders: Vec::new(),
+            folder: ComboboxState::new(),
+            folder_query: String::new(),
+            test: TestState::Idle,
+            error: None,
+        }
+    }
+}
+
+impl ConnectionDialog {
+    fn with(
+        profile: ConnectionProfile,
+        editing: bool,
+        has_saved_password: bool,
+        drivers: Vec<DriverInfo>,
+        folders: Vec<String>,
+    ) -> Self {
+        let folder = match folders.iter().position(|f| *f == profile.folder) {
+            Some(index) => ComboboxState::with_selected(index + 1, profile.folder.clone()),
+            None => ComboboxState::with_selected(0, "(root)"),
+        };
+        let mut dialog = Self::default();
+        dialog.open = true;
+        dialog.editing = editing;
+        dialog.name = TextInputState::with_text(profile.name.clone());
+        dialog.host = TextInputState::with_text(profile.host.clone());
+        dialog.port = NumberState::new(f64::from(profile.port));
+        dialog.database = TextInputState::with_text(profile.database.clone());
+        dialog.user = TextInputState::with_text(profile.username.clone());
+        dialog.has_saved_password = has_saved_password;
+        dialog.folder = folder;
+        dialog.folders = folders;
+        dialog.drivers = drivers;
+        dialog.profile = profile;
+        dialog
+    }
+
+    fn driver(&self) -> Option<&DriverInfo> {
+        self.drivers.iter().find(|d| d.id == self.profile.driver)
+    }
+
+    /// A database file rather than a server: a path, no host, user or
+    /// password.
+    fn file_based(&self) -> bool {
+        self.driver()
+            .map_or(self.profile.is_file(), |d| d.default_port == 0)
+    }
+
+    fn user_login(&self) -> Login {
+        self.driver().map_or(Login::Required, |d| d.user)
+    }
+
+    fn password_login(&self) -> Login {
+        self.driver().map_or(Login::Optional, |d| d.password)
+    }
+
+    /// Picks another driver, moving fields still at the old one's defaults
+    /// to the new one's.
+    fn switch_driver(&mut self, to: &DriverInfo) {
+        let from = self.driver().cloned();
+        let untouched =
+            |value: &str, default: Option<&str>| value.trim().is_empty() || Some(value) == default;
+        self.profile.driver = to.id.clone();
+        if untouched(
+            &self.port.value().to_string(),
+            from.as_ref().map(|f| f.default_port.to_string()).as_deref(),
+        ) {
+            self.port.set_value(f64::from(to.default_port));
+        }
+        if untouched(
+            self.database.text(),
+            from.as_ref().map(|f| f.default_database.as_str()),
+        ) {
+            self.database.set_text(to.default_database.clone());
+        }
+        if untouched(
+            self.user.text(),
+            from.as_ref().map(|f| f.default_user.as_str()),
+        ) {
+            self.user.set_text(to.default_user.clone());
+        }
+        // Between a server and a database file, the host means something
+        // else: a host name, or the file's path.
+        let was_file = from.as_ref().is_some_and(|f| f.default_port == 0);
+        let is_file = to.default_port == 0;
+        if is_file && !was_file {
+            self.port.set_value(0.0);
+            self.host.set_text("");
+        } else if was_file && !is_file {
+            self.host.set_text("localhost");
+        }
+        self.profile.port = to.default_port;
+    }
+
+    /// Fills the form from a connection string, for `driver`.
+    fn apply_uri(&mut self, parsed: ParsedUri, driver: &DriverInfo) {
+        self.host.set_text(parsed.host);
+        self.port
+            .set_value(f64::from(parsed.port.unwrap_or(driver.default_port)));
+        self.database.set_text(if parsed.database.is_empty() {
+            driver.default_database.clone()
+        } else {
+            parsed.database
+        });
+        self.user.set_text(parsed.username);
+        if let Some(ssl) = parsed.ssl {
+            self.profile.ssl = ssl;
+        }
+        if let Some(password) = parsed.password {
+            self.password.input.set_text(password);
+        }
+        if self.name.text().trim().is_empty() {
+            self.name
+                .set_text(format!("{} · {}", driver.name, self.host.text()));
+        }
+        self.uri.clear();
+        self.error = None;
+    }
+
+    /// The password typed, if any. Empty means "keep the saved one".
+    fn typed_password(&self) -> Option<Secret> {
+        (!self.password.is_empty()).then(|| Secret::new(self.password.text().to_owned()))
+    }
+
+    /// Checks the form and returns the profile it describes.
+    fn finish(&mut self) -> Option<ConnectionProfile> {
+        let mut profile = self.profile.clone();
+        profile.name = self.name.text().trim().to_owned();
+        profile.host = self.host.text().trim().to_owned();
+        profile.username = self.user.text().trim().to_owned();
+        profile.database = self.database.text().trim().to_owned();
+        profile.port = if self.file_based() {
+            0
+        } else {
+            self.port.value() as u16
+        };
+        profile.folder = match self.folder.selected() {
+            Some(index) if index > 0 => self.folders.get(index - 1).cloned().unwrap_or_default(),
+            _ => String::new(),
+        };
+        if profile.is_file() {
+            // Nothing to keep in the keychain for a file.
+            profile.save_password = false;
+        }
+        if let Err(message) = profile.validate(self.user_login()) {
+            let spot = if message.starts_with("Host") || message.starts_with("Database file") {
+                Spot::Host
+            } else if message.starts_with("Port") {
+                Spot::Port
+            } else if message.starts_with("User") {
+                Spot::User
+            } else {
+                Spot::Other
+            };
+            self.error = Some((spot, message));
+            return None;
+        }
+        self.error = None;
+        Some(profile)
+    }
+
+    fn spot_error(&self, spot: Spot) -> Option<String> {
+        self.error
+            .as_ref()
+            .filter(|(at, _)| *at == spot)
+            .map(|(_, message)| message.clone())
+    }
+}
+
+impl Drop for ConnectionDialog {
+    fn drop(&mut self) {
+        self.password.clear();
+        self.uri.clear();
+    }
+}
+
+/// Asks for a password the profile does not keep.
+pub struct PasswordPrompt {
+    id: ConnectionId,
+    name: String,
+    password: PasswordState,
+    /// Why the saved password was not used, when there is one.
+    reason: Option<String>,
+}
+
+impl Shell {
+    /// Opens the form on the first driver on offer.
+    pub(super) fn new_connection(&mut self) {
+        let drivers = self.services.backend.registry().infos();
+        let Some(driver) = drivers.first().cloned() else {
+            self.toasts.push(error_toast(
+                "No database provider",
+                "Install a provider before adding a connection.",
+            ));
+            return;
+        };
+        let mut profile = ConnectionProfile::new(driver.id.clone(), driver.default_port);
+        profile.database.clone_from(&driver.default_database);
+        profile.username.clone_from(&driver.default_user);
+        let folders = self.services.profiles.folders();
+        self.connection = ConnectionDialog::with(profile, false, false, drivers, folders);
+    }
+
+    pub(super) fn edit_connection(&mut self, id: ConnectionId) {
+        let Some(profile) = self.services.profiles.get(id).cloned() else {
+            return;
+        };
+        let saved = profile.save_password
+            && matches!(
+                self.services.profiles.secrets().get(id, &profile.secret_target()),
+                Ok(SavedSecret::Found(_))
+            );
+        let drivers = self.services.backend.registry().infos();
+        let folders = self.services.profiles.folders();
+        self.connection = ConnectionDialog::with(profile, true, saved, drivers, folders);
+    }
+
+    pub(super) fn duplicate_connection(&mut self, id: ConnectionId) {
+        let Some(mut profile) = self.services.profiles.get(id).cloned() else {
+            return;
+        };
+        profile.id = ConnectionId::new();
+        profile.name = format!("{} copy", profile.display_name());
+        let drivers = self.services.backend.registry().infos();
+        let folders = self.services.profiles.folders();
+        self.connection = ConnectionDialog::with(profile, false, false, drivers, folders);
+    }
+
+    /// A connection test came back.
+    pub(super) fn test_finished(&mut self, request: RequestId, result: Result<ServerInfo, String>) {
+        if matches!(self.connection.test, TestState::Running(r) if r == request) {
+            self.connection.test = match result {
+                Ok(server) => TestState::Passed(server),
+                Err(error) => TestState::Failed(error),
+            };
+        }
+    }
+
+    fn test_connection(&mut self) {
+        let Some(profile) = self.connection.finish() else {
+            return;
+        };
+        let password = self.connection.typed_password();
+        // A saved profile tested without typing a password uses the keychain's.
+        let request = self.services.backend.test(profile, password);
+        self.connection.test = TestState::Running(request);
+    }
+
+    fn save_connection(&mut self, connect: bool) {
+        let Some(profile) = self.connection.finish() else {
+            return;
+        };
+        let password = self.connection.typed_password();
+        let id = profile.id;
+        let reconnect = matches!(self.link(id), Link::Online { .. } | Link::Connecting);
+        match self.services.profiles.upsert(profile, password.as_ref()) {
+            Ok(()) => {
+                self.connection = ConnectionDialog::default();
+                self.selected = Some(id);
+                if connect || reconnect {
+                    // Settings changed: start over on the new ones.
+                    *self.node(id) = ConnectionNode::default();
+                    self.rebuild_tree();
+                    let node = self.tree.connection_node(id);
+                    self.expand(node);
+                    self.connect_with(id, password);
+                } else {
+                    self.rebuild_tree();
+                }
+            }
+            Err(error) => {
+                self.toasts
+                    .push(error_toast("Could not save the connection", error.to_string()));
+            }
+        }
+    }
+
+    /// Removes a connection once confirmed.
+    pub(super) fn delete_connection(&mut self, id: ConnectionId) {
+        if self.services.backend.is_connected(id) {
+            self.services.backend.disconnect(id);
+        }
+        match self.services.profiles.remove(id) {
+            Ok(()) => {
+                self.nodes.remove(&id);
+                for tab in &mut self.tabs {
+                    if tab.connection == Some(id) {
+                        tab.connection = None;
+                    }
+                }
+                if self.selected == Some(id) {
+                    self.selected = self.services.profiles.all().first().map(|p| p.id);
+                }
+                self.rebuild_tree();
+            }
+            Err(error) => {
+                self.toasts
+                    .push(error_toast("Could not delete the connection", error.to_string()));
+            }
+        }
+    }
+
+    /// Asks for the password of connection `id`, which the server refused.
+    pub(super) fn ask_password(&mut self, id: ConnectionId, reason: Option<String>) {
+        self.password_prompt = Some(PasswordPrompt {
+            id,
+            name: self.name(id),
+            password: PasswordState::new(),
+            reason,
+        });
+    }
+
+    fn fill_from_uri(&mut self) {
+        let dialog = &mut self.connection;
+        if dialog.uri.text().trim().is_empty() {
+            return;
+        }
+        let parsed = match violet_core::uri::parse(dialog.uri.text()) {
+            Ok(parsed) => parsed,
+            Err(message) => {
+                dialog.error = Some((Spot::Other, message));
+                return;
+            }
+        };
+        let Some(driver) = dialog
+            .drivers
+            .iter()
+            .find(|d| d.id.as_str() == parsed.driver)
+            .cloned()
+        else {
+            dialog.error = Some((
+                Spot::Other,
+                format!("No {} provider is on offer", parsed.driver),
+            ));
+            return;
+        };
+        if driver.id != dialog.profile.driver {
+            if dialog.editing {
+                let current = dialog.driver().map_or("another database", |d| d.name.as_str());
+                dialog.error = Some((
+                    Spot::Other,
+                    format!(
+                        "That string is for {}; this connection is {current}",
+                        driver.name
+                    ),
+                ));
+                return;
+            }
+            dialog.switch_driver(&driver);
+        }
+        dialog.apply_uri(parsed, &driver);
+    }
+
+    fn pick_database_file(&mut self, create: bool) {
+        let host = self.connection.host.text().trim().to_owned();
+        let start = std::path::Path::new(&host)
+            .parent()
+            .filter(|folder| folder.is_dir())
+            .map(std::path::Path::to_path_buf);
+        let mut picker = rfd::FileDialog::new()
+            .add_filter("SQLite database", &DATABASE_FILES)
+            .add_filter("All files", &["*"]);
+        if let Some(folder) = &start {
+            picker = picker.set_directory(folder);
+        }
+        let path = if create {
+            picker
+                .set_title("Create a SQLite database")
+                .set_file_name("database.db")
+                .save_file()
+        } else {
+            picker.set_title("Open a SQLite database").pick_file()
+        };
+        if let Some(path) = path {
+            self.connection
+                .host
+                .set_text(path.to_string_lossy().into_owned());
+        }
+    }
+
+    // ---- view ---------------------------------------------------------
+
+    /// The dialogs of this file, laid over the window.
+    pub(super) fn connection_dialogs(&self, cx: &mut RenderCx<'_, Self>) -> Vec<Element<Self>> {
+        vec![
+            self.connection_dialog(cx),
+            self.delete_dialog(cx),
+            self.password_dialog(cx),
+        ]
+    }
+
+    fn delete_dialog(&self, cx: &mut RenderCx<'_, Self>) -> Element<Self> {
+        let id = self.confirm_delete;
+        let name = id.map(|id| self.name(id)).unwrap_or_default();
+        ConfirmDialog::new("confirm-delete", id.is_some())
+            .title("Delete connection?")
+            .text(format!(
+                "\u{201C}{name}\u{201D} and its saved password will be removed. \
+                 The database itself is not touched."
+            ))
+            .labels("Delete", "Cancel")
+            .on_confirm(|shell: &mut Self, _, cx| {
+                if let Some(id) = shell.confirm_delete.take() {
+                    shell.delete_connection(id);
+                }
+                cx.notify();
+            })
+            .on_cancel(|shell: &mut Self, _, cx| {
+                shell.confirm_delete = None;
+                cx.notify();
+            })
+            .render(cx)
+    }
+
+    fn password_dialog(&self, cx: &mut RenderCx<'_, Self>) -> Element<Self> {
+        let prompt = self.password_prompt.as_ref();
+        let body = prompt
+            .map(|p| match &p.reason {
+                Some(reason) => reason.clone(),
+                None => format!("Enter the password for {}.", p.name),
+            })
+            .unwrap_or_default();
+        let dialog = Dialog::new("password-prompt", prompt.is_some())
+            .title("Password required")
+            .description(body)
+            .size(DialogSize::Sm)
+            .on_open_change(|shell: &mut Self, open, cx| {
+                if !open {
+                    shell.password_prompt = None;
+                }
+                cx.notify();
+            });
+        let Some(prompt) = prompt else {
+            return dialog.render(cx);
+        };
+        let input = PasswordInput::new(
+            "password-prompt-input",
+            &prompt.password,
+            |shell: &mut Self| {
+                &mut shell
+                    .password_prompt
+                    .get_or_insert_with(|| PasswordPrompt {
+                        id: ConnectionId::new(),
+                        name: String::new(),
+                        password: PasswordState::new(),
+                        reason: None,
+                    })
+                    .password
+            },
+        )
+        .placeholder("Password")
+        .on_submit(|shell: &mut Self, _, cx| {
+            shell.submit_password();
+            cx.notify();
+        })
+        .render(cx);
+        dialog
+            .child(input)
+            .cancel(
+                Button::new("password-cancel", "Cancel")
+                    .variant(Variant::Ghost)
+                    .on_click(|shell: &mut Self, _, cx| {
+                        shell.password_prompt = None;
+                        cx.notify();
+                    }),
+            )
+            .primary(
+                Button::new("password-connect", "Connect")
+                    .icon(icon("plug"))
+                    .on_click(|shell: &mut Self, _, cx| {
+                        shell.submit_password();
+                        cx.notify();
+                    }),
+            )
+            .render(cx)
+    }
+
+    fn submit_password(&mut self) {
+        let Some(prompt) = self.password_prompt.take() else {
+            return;
+        };
+        let secret = Secret::new(prompt.password.text().to_owned());
+        self.connect_with(prompt.id, Some(secret));
+    }
+
+    fn connection_dialog(&self, cx: &mut RenderCx<'_, Self>) -> Element<Self> {
+        let d = &self.connection;
+        let dialog = Dialog::new("connection-dialog", d.open)
+            .title(if d.editing {
+                "Edit connection"
+            } else {
+                "New connection"
+            })
+            .description(d.driver().map_or("Unknown driver", |driver| driver.name.as_str()).to_owned())
+            .size(DialogSize::Lg)
+            .on_open_change(|shell: &mut Self, open, cx| {
+                if !open {
+                    shell.connection = ConnectionDialog::default();
+                }
+                cx.notify();
+            });
+        if !d.open {
+            return dialog.render(cx);
+        }
+        let theme = cx.theme().clone();
+        let file_based = d.file_based();
+        let user_login = d.user_login();
+        let password_login = d.password_login();
+        let chosen = d.driver().cloned();
+
+        let mut form = Form::new("connection-form", &d.form, |shell: &mut Self| {
+            &mut shell.connection.form
+        })
+        .on_submit(|shell: &mut Self, cx| {
+            shell.save_connection(false);
+            cx.notify();
+        });
+
+        // Driver choice, when there is more than one.
+        if d.drivers.len() > 1 && !d.editing {
+            let selected = d
+                .drivers
+                .iter()
+                .position(|x| x.id == d.profile.driver)
+                .unwrap_or(0);
+            let picker = SegmentedControl::new("driver", selected)
+                .items(d.drivers.iter().map(|x| x.name.clone()))
+                .on_change(|shell: &mut Self, index, cx| {
+                    if let Some(driver) = shell.connection.drivers.get(index).cloned() {
+                        shell.connection.switch_driver(&driver);
+                    }
+                    cx.notify();
+                })
+                .render(cx);
+            form = form.field(Field::new("Database", picker));
+        }
+
+        if !file_based {
+            let uri = Input::new("conn-uri", &d.uri, |shell: &mut Self| &mut shell.connection.uri)
+                .placeholder("Paste one, e.g. rediss://user:pass@host:6380/0")
+                .render(cx);
+            let fill = Button::new("conn-fill", "Fill")
+                .variant(Variant::Secondary)
+                .icon(icon("link"))
+                .on_click(|shell: &mut Self, _, cx| {
+                    shell.fill_from_uri();
+                    cx.notify();
+                })
+                .render(cx);
+            let row = div().gap(8.0).items_center().child(div().flex_1().child(uri)).child(fill);
+            form = form.field(Field::new("Connection string", row));
+        }
+
+        let name = Input::new("conn-name", &d.name, |shell: &mut Self| &mut shell.connection.name)
+            .placeholder("Production, Local dev…")
+            .render(cx);
+        form = form.field(Field::new("Name", name).control_id("conn-name"));
+
+        if file_based {
+            let file = FileField::new("conn-file", &d.host, |shell: &mut Self| {
+                &mut shell.connection.host
+            })
+            .placeholder("Path to a .db or .sqlite file")
+            .invalid(d.spot_error(Spot::Host).is_some())
+            .button_label("Open…")
+            .on_browse(|shell: &mut Self, cx| {
+                shell.pick_database_file(false);
+                cx.notify();
+            })
+            .render(cx);
+            let create = Button::new("conn-file-new", "New file…")
+                .variant(Variant::Outline)
+                .icon(icon("plus"))
+                .on_click(|shell: &mut Self, _, cx| {
+                    shell.pick_database_file(true);
+                    cx.notify();
+                })
+                .render(cx);
+            let read_only = d.profile.options.get("read_only").map(String::as_str) == Some("true");
+            let read_only = Checkbox::new("conn-read-only", read_only)
+                .label("Read only")
+                .on_change(|shell: &mut Self, on, cx| {
+                    let options = &mut shell.connection.profile.options;
+                    if on {
+                        options.insert("read_only".to_owned(), "true".to_owned());
+                    } else {
+                        options.remove("read_only");
+                    }
+                    cx.notify();
+                })
+                .render(cx);
+            form = form
+                .field(
+                    Field::new("Database file", file)
+                        .control_id("conn-file")
+                        .required(true)
+                        .error(d.spot_error(Spot::Host)),
+                )
+                .child(div().gap(12.0).items_center().child(create).child(read_only));
+        } else {
+            let host = Input::new("conn-host", &d.host, |shell: &mut Self| &mut shell.connection.host)
+                .placeholder("localhost")
+                .invalid(d.spot_error(Spot::Host).is_some())
+                .render(cx);
+            let port = NumberInput::new("conn-port", &d.port, |shell: &mut Self| {
+                &mut shell.connection.port
+            })
+            .range(1.0, 65535.0)
+            .width(140.0)
+            .invalid(d.spot_error(Spot::Port).is_some())
+            .render(cx);
+            form = form
+                .field(
+                    Field::new("Host", host)
+                        .control_id("conn-host")
+                        .required(true)
+                        .error(d.spot_error(Spot::Host)),
+                )
+                .field(
+                    Field::new("Port", port)
+                        .control_id("conn-port")
+                        .error(d.spot_error(Spot::Port)),
+                );
+            let default_database = chosen
+                .as_ref()
+                .map(|driver| driver.default_database.clone())
+                .filter(|x| !x.is_empty())
+                .unwrap_or_else(|| "postgres".to_owned());
+            let database_label = match chosen.as_ref().map(|x| x.language) {
+                Some(Language::Redis) => "Database (0–15…)",
+                _ => "Database",
+            };
+            let database = Input::new("conn-database", &d.database, |shell: &mut Self| {
+                &mut shell.connection.database
+            })
+            .placeholder(default_database)
+            .render(cx);
+            form = form.field(Field::new(database_label, database).control_id("conn-database"));
+            if user_login != Login::None {
+                let default_user = chosen
+                    .as_ref()
+                    .map(|driver| driver.default_user.clone())
+                    .filter(|x| !x.is_empty())
+                    .unwrap_or_else(|| {
+                        if user_login == Login::Required {
+                            "postgres".to_owned()
+                        } else {
+                            "default".to_owned()
+                        }
+                    });
+                let user = Input::new("conn-user", &d.user, |shell: &mut Self| {
+                    &mut shell.connection.user
+                })
+                .placeholder(default_user)
+                .invalid(d.spot_error(Spot::User).is_some())
+                .render(cx);
+                let label = if user_login == Login::Optional {
+                    "User (optional)"
+                } else {
+                    "User"
+                };
+                form = form.field(
+                    Field::new(label, user)
+                        .control_id("conn-user")
+                        .required(user_login == Login::Required)
+                        .error(d.spot_error(Spot::User)),
+                );
+            }
+            if password_login != Login::None {
+                let password = PasswordInput::new(
+                    "conn-password",
+                    &d.password,
+                    |shell: &mut Self| &mut shell.connection.password,
+                )
+                .placeholder("Password")
+                .saved(d.has_saved_password)
+                .remask_on_blur(true)
+                .render(cx);
+                let label = if password_login == Login::Optional && user_login != Login::Required {
+                    "Password (only if the server asks for one)"
+                } else {
+                    "Password"
+                };
+                let keep = Checkbox::new("conn-save-password", d.profile.save_password)
+                    .label("Save password in the system keychain")
+                    .on_change(|shell: &mut Self, on, cx| {
+                        shell.connection.profile.save_password = on;
+                        cx.notify();
+                    })
+                    .render(cx);
+                form = form
+                    .field(Field::new(label, password).control_id("conn-password"))
+                    .child(keep);
+            }
+        }
+
+        if chosen.as_ref().is_some_and(|x| x.capabilities.databases) {
+            let all = Checkbox::new("conn-all-databases", d.profile.show_all_databases)
+                .label("Show all databases")
+                .on_change(|shell: &mut Self, on, cx| {
+                    shell.connection.profile.show_all_databases = on;
+                    cx.notify();
+                })
+                .render(cx);
+            form = form.child(all);
+        }
+
+        let tls = !file_based && chosen.as_ref().is_some_and(|x| x.capabilities.tls);
+        if tls {
+            let selected = SslMode::ALL
+                .iter()
+                .position(|m| *m == d.profile.ssl)
+                .unwrap_or(0);
+            let ssl = SegmentedControl::new("conn-ssl", selected)
+                .items(SslMode::ALL.iter().map(|m| m.label()))
+                .on_change(|shell: &mut Self, index, cx| {
+                    if let Some(mode) = SslMode::ALL.get(index) {
+                        shell.connection.profile.ssl = *mode;
+                    }
+                    cx.notify();
+                })
+                .render(cx);
+            form = form.field(Field::new("SSL", ssl));
+        }
+
+        // Colour tag.
+        let swatch = |index: usize, tag: Option<[u8; 3]>| {
+            let picked = d.profile.color == tag;
+            let color = match tag {
+                Some([r, g, b]) => rgb(u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b)),
+                None => theme.muted,
+            };
+            div()
+                .id(("conn-color", index))
+                .size(22.0)
+                .rounded(11.0)
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .border(2.0, if picked { theme.foreground } else { theme.border })
+                .on_click(move |shell: &mut Self, _, cx| {
+                    shell.connection.profile.color = tag;
+                    cx.notify();
+                })
+                .child(div().size(14.0).rounded(7.0).bg(color))
+        };
+        let swatches = div()
+            .gap(8.0)
+            .items_center()
+            .child(swatch(0, None))
+            .children(TAGS.iter().enumerate().map(|(i, tag)| swatch(i + 1, Some(*tag))));
+        form = form.field(Field::new("Color", swatches));
+
+        if !d.folders.is_empty() {
+            let query = d.folder_query.to_lowercase();
+            let items: Vec<ComboItem> = std::iter::once((0, "(root)".to_owned()))
+                .chain(d.folders.iter().enumerate().map(|(i, f)| (i + 1, f.clone())))
+                .filter(|(_, label)| label.to_lowercase().contains(&query))
+                .map(|(i, label)| ComboItem::new(i, label).icon("folder"))
+                .collect();
+            let folder = Combobox::new("conn-folder", &d.folder, |shell: &mut Self| {
+                &mut shell.connection.folder
+            })
+            .items(items)
+            .search_placeholder("Find a folder…")
+            .on_query(|shell: &mut Self, query, cx| {
+                shell.connection.folder_query = query.to_owned();
+                cx.notify();
+            })
+            .render(cx);
+            form = form.field(Field::new("Folder", folder));
+        }
+
+        // Notices.
+        if tls && d.profile.ssl == SslMode::Disable && !is_loopback(d.host.text().trim()) {
+            form = form.child(
+                Callout::<Self>::new(
+                    CalloutKind::Warning,
+                    "Without SSL, the password and data cross the network unencrypted.",
+                )
+                .icon("lock")
+                .render(cx),
+            );
+        }
+        match &d.test {
+            TestState::Idle => {}
+            TestState::Running(_) => {
+                form = form.child(Callout::<Self>::new(CalloutKind::Info, "Testing connection…").render(cx));
+            }
+            TestState::Passed(server) => {
+                form = form.child(
+                    Callout::<Self>::new(
+                        CalloutKind::Success,
+                        format!(
+                            "Connected to {} · {} as {}",
+                            server.version, server.database, server.user
+                        ),
+                    )
+                    .render(cx),
+                );
+            }
+            TestState::Failed(message) => {
+                form = form.child(
+                    Callout::<Self>::new(CalloutKind::Error, message.clone()).render(cx),
+                );
+            }
+        }
+        if let Some((Spot::Other, message)) = &d.error {
+            form = form.child(Callout::<Self>::new(CalloutKind::Error, message.clone()).render(cx));
+        }
+
+        let testing = matches!(d.test, TestState::Running(_));
+        let test = Button::new("conn-test", "Test")
+            .variant(Variant::Secondary)
+            .icon(icon("zap"))
+            .disabled(testing)
+            .on_click(|shell: &mut Self, _, cx| {
+                shell.test_connection();
+                cx.notify();
+            })
+            .render(cx);
+        let cancel = Button::new("conn-cancel", "Cancel")
+            .variant(Variant::Ghost)
+            .on_click(|shell: &mut Self, _, cx| {
+                shell.connection = ConnectionDialog::default();
+                cx.notify();
+            })
+            .render(cx);
+        let save = Button::new("conn-save", "Save")
+            .variant(Variant::Secondary)
+            .on_click(|shell: &mut Self, _, cx| {
+                shell.save_connection(false);
+                cx.notify();
+            })
+            .render(cx);
+        let save_connect = Button::new("conn-save-connect", "Save & connect")
+            .icon(icon("plug"))
+            .on_click(|shell: &mut Self, _, cx| {
+                shell.save_connection(true);
+                cx.notify();
+            })
+            .render(cx);
+        let footer = div()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .child(test)
+            .child(div().gap(8.0).child(cancel).child(save).child(save_connect));
+
+        dialog.child(form.render(cx)).footer(footer).render(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use violet_core::DriverId;
+
+    fn form(port: u16) -> ConnectionDialog {
+        let profile = ConnectionProfile::new(DriverId::new("postgres"), port);
+        ConnectionDialog::with(profile, false, false, Vec::new(), vec!["Prod".to_owned()])
+    }
+
+    #[test]
+    fn a_server_without_host_points_at_the_host() {
+        let mut dialog = form(5432);
+        dialog.host.set_text("  ");
+        dialog.user.set_text("app");
+        assert!(dialog.finish().is_none());
+        assert!(dialog.spot_error(Spot::Host).is_some());
+    }
+
+    #[test]
+    fn a_valid_server_trims_and_keeps_the_folder() {
+        let mut dialog = form(5432);
+        dialog.name.set_text(" Prod DB ");
+        dialog.user.set_text(" app ");
+        dialog.folder.set_selected(Some(1), "Prod");
+        let profile = dialog.finish().expect("valid");
+        assert_eq!(profile.name, "Prod DB");
+        assert_eq!(profile.username, "app");
+        assert_eq!(profile.folder, "Prod");
+        assert_eq!(profile.port, 5432);
+    }
+
+    #[test]
+    fn a_file_needs_a_full_path_and_keeps_no_password() {
+        let mut dialog = form(0);
+        dialog.host.set_text("data.db");
+        assert!(dialog.finish().is_none());
+        assert!(dialog.spot_error(Spot::Host).is_some());
+        dialog.host.set_text("/tmp/data.db");
+        let profile = dialog.finish().expect("valid");
+        assert!(!profile.save_password);
+    }
+}
