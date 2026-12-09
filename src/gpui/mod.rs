@@ -6,6 +6,7 @@ mod connection;
 mod grid;
 mod icons;
 mod theme;
+mod tasks;
 mod tree;
 mod vault;
 
@@ -31,6 +32,7 @@ use crate::{Startup, Wake, read_settings, start};
 
 use connection::{ConnectionDialog, PasswordPrompt};
 use grid::ResultGrid;
+use tasks::{TaskRun, TaskUi};
 use tree::{NodeKey, TreeModel};
 use vault::VaultDialog;
 
@@ -182,6 +184,15 @@ pub struct Shell {
     password_prompt: Option<PasswordPrompt>,
     /// The master password dialog, always there.
     vault: VaultDialog,
+    /// The backup or restore being set up, and its inputs.
+    task_dialog: Option<crate::ui::tasks::TaskDialog>,
+    task_ui: TaskUi,
+    /// What each driver offers, and the drivers being asked.
+    offers: HashMap<violet_core::DriverId, Result<violet_app::Offer, String>>,
+    offers_loading: HashSet<violet_core::DriverId>,
+    /// Tasks running or done, newest first, and the one whose log shows.
+    runs: Vec<TaskRun>,
+    task_log: Option<violet_app::TaskId>,
 }
 
 impl Shell {
@@ -213,6 +224,12 @@ impl Shell {
             confirm_delete: None,
             password_prompt: None,
             vault: VaultDialog::default(),
+            task_dialog: None,
+            task_ui: TaskUi::default(),
+            offers: HashMap::new(),
+            offers_loading: HashSet::new(),
+            runs: Vec::new(),
+            task_log: None,
         };
         shell.rebuild_tree();
         if shell
@@ -387,8 +404,10 @@ impl Shell {
                     Err(error) => Outcome::Failed(error.to_string()),
                 });
             }
-            // The other events belong to screens not ported yet.
-            _ => {}
+            // The tasks' events, then those of screens not ported yet.
+            other => {
+                self.task_event(other);
+            }
         }
     }
 
@@ -667,6 +686,7 @@ impl Shell {
                     ),
             )
             .child(div().flex_1().min_h(0.0).px(6.0).pb(8.0).child(tree))
+            .children(self.task_panel(cx))
             .child(menu)
     }
 
@@ -693,6 +713,30 @@ impl Shell {
         let copy = |label: &'static str, value: String| {
             MenuItem::action(label, move |_: &mut Self, cx| cx.clipboard_set_text(&value))
                 .icon("copy")
+        };
+        let redis = self.services.backend.language(id) == Some(violet_core::Language::Redis);
+        // Backup and restore, on all of the connection or on `objects`; a
+        // Redis restore runs on the server's side, not over a connection.
+        let archive = move |backup: &'static str, objects: Vec<violet_core::ObjectRef>| {
+            let mut items = vec![
+                MenuItem::separator(),
+                MenuItem::action(backup, {
+                    let objects = objects.clone();
+                    move |shell: &mut Self, _| {
+                        shell.open_task(id, violet_core::TaskKind::Backup, objects.clone());
+                    }
+                })
+                .icon("archive"),
+            ];
+            if !redis {
+                items.push(
+                    MenuItem::action("Restore…", move |shell: &mut Self, _| {
+                        shell.open_task(id, violet_core::TaskKind::Restore, Vec::new());
+                    })
+                    .icon("archive-restore"),
+                );
+            }
+            items
         };
         let manage = || {
             vec![
@@ -726,6 +770,7 @@ impl Shell {
                     MenuItem::separator(),
                     copy("Copy name", self.name(id)),
                 ];
+                items.extend(archive("Backup…", Vec::new()));
                 items.extend(manage());
                 items
             }
@@ -743,7 +788,12 @@ impl Shell {
                 items.extend(manage());
                 items
             }
-            NodeKey::Schema(_, schema) => vec![
+            NodeKey::Schema(_, schema) => {
+                let target = violet_core::ObjectRef {
+                    schema: schema.clone(),
+                    name: None,
+                };
+                let mut items = vec![
                 new_editor(String::new()),
                 MenuItem::action("Refresh", {
                     let schema = schema.clone();
@@ -754,7 +804,10 @@ impl Shell {
                 .icon("refresh-cw"),
                 MenuItem::separator(),
                 copy("Copy name", schema),
-            ],
+            ];
+                items.extend(archive("Backup schema…", vec![target]));
+                items
+            }
             NodeKey::Object(_, object) => {
                 let mut items = Vec::new();
                 if object.kind.is_relation() {
@@ -780,6 +833,15 @@ impl Shell {
                         quote_ident(&object.name)
                     ),
                 ));
+                if object.kind.is_relation() {
+                    items.extend(archive(
+                        "Backup table…",
+                        vec![violet_core::ObjectRef {
+                            schema: object.schema.clone(),
+                            name: Some(object.name.clone()),
+                        }],
+                    ));
+                }
                 items
             }
         }
@@ -925,6 +987,7 @@ impl Shell {
 
 impl View for Shell {
     fn render(&mut self, cx: &mut RenderCx<'_, Self>) -> Element<Self> {
+        self.sync_task();
         let theme = cx.theme().clone();
         let active = self.active.min(self.tabs.len().saturating_sub(1));
         let syntax = theme::syntax(&theme);
@@ -1015,6 +1078,7 @@ impl View for Shell {
         .render(cx);
         let mut dialogs = self.connection_dialogs(cx);
         dialogs.push(self.vault_dialog(cx));
+        dialogs.extend(self.task_dialogs(cx));
         let toaster =
             Toaster::new("toasts", &self.toasts, |shell: &mut Self| &mut shell.toasts).render(cx);
         div()
