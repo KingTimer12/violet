@@ -5,6 +5,7 @@
 mod grid;
 mod icons;
 mod theme;
+mod tree;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -12,8 +13,8 @@ use std::time::Duration;
 
 use higanbana_gpui::code::{CodeEditorState, Language as Lexer};
 use higanbana_gpui::components::{
-    Button, CodeEditor, Component, Panel, PanelSize, Splitter, SplitterState, Toast, Toaster,
-    Toasts, Variant,
+    Button, CodeEditor, Component, ContextMenu, MenuItem, MenuState, NodeId, Panel, PanelSize,
+    Splitter, SplitterState, Toast, Toaster, Toasts, TreeState, TreeView, Variant,
 };
 use higanbana_gpui::prelude::*;
 use higanbana_gpui::{Decorations, size};
@@ -26,6 +27,7 @@ use crate::settings::Settings;
 use crate::{Startup, Wake, read_settings, start};
 
 use grid::ResultGrid;
+use tree::{NodeKey, TreeModel};
 
 /// Opens the window and runs until it closes.
 pub fn run(
@@ -83,7 +85,6 @@ enum Link {
 /// A schema in the tree, with its objects once listed.
 #[derive(Debug, Default)]
 struct SchemaNode {
-    expanded: bool,
     objects: Option<Vec<DbObject>>,
 }
 
@@ -91,7 +92,6 @@ struct SchemaNode {
 #[derive(Debug)]
 struct ConnectionNode {
     link: Link,
-    expanded: bool,
     schemas: Option<Vec<String>>,
     schema_nodes: HashMap<String, SchemaNode>,
 }
@@ -100,7 +100,6 @@ impl Default for ConnectionNode {
     fn default() -> Self {
         Self {
             link: Link::Offline,
-            expanded: false,
             schemas: None,
             schema_nodes: HashMap::new(),
         }
@@ -160,6 +159,13 @@ pub struct Shell {
     split_editor: SplitterState,
     /// A splitter moved since the settings were last written.
     layout_dirty: bool,
+    /// The sidebar's tree: its data, bumped on each rebuild, and its state.
+    tree: TreeModel,
+    tree_generation: u64,
+    tree_state: TreeState,
+    /// The sidebar's context menu and the node it was opened on.
+    menu: MenuState,
+    menu_node: Option<NodeId>,
 }
 
 impl Shell {
@@ -179,7 +185,13 @@ impl Shell {
             split_main: SplitterState::default(),
             split_editor: SplitterState::default(),
             layout_dirty: false,
+            tree: TreeModel::default(),
+            tree_generation: 0,
+            tree_state: TreeState::new(),
+            menu: MenuState::default(),
+            menu_node: None,
         };
+        shell.rebuild_tree();
         shell.open_tab(selected, "");
         shell
     }
@@ -211,6 +223,7 @@ impl Shell {
         for event in events {
             self.handle(event);
         }
+        self.rebuild_tree();
         cx.notify();
     }
 
@@ -219,11 +232,11 @@ impl Shell {
             Event::Connected { id, server } => {
                 let name = self.name(id);
                 self.toasts.push_success(format!("Connected to {name}"));
-                let node = self.node(id);
-                node.link = Link::Online {
+                self.node(id).link = Link::Online {
                     database: server.database,
                 };
-                node.expanded = true;
+                self.rebuild_tree();
+                self.expand(self.tree.connection_node(id));
                 self.services.backend.load_schemas(id);
                 let ready: Vec<u64> = self
                     .tabs
@@ -239,6 +252,8 @@ impl Shell {
             Event::ConnectFailed { id, error } => {
                 let name = self.name(id);
                 self.node(id).link = Link::Failed(error.to_string());
+                self.rebuild_tree();
+                self.expand(self.tree.connection_node(id));
                 let waiting: Vec<u64> = self
                     .tabs
                     .iter()
@@ -251,16 +266,22 @@ impl Shell {
             }
             Event::Disconnected { id } => {
                 *self.node(id) = ConnectionNode::default();
+                self.rebuild_tree();
+                if let Some(node) = self.tree.connection_node(id) {
+                    self.tree_state.collapse(node);
+                }
             }
             Event::Schemas { id, result } => match result {
                 Ok(schemas) => {
                     let node = self.node(id);
                     // Open `public` the first time, as the egui tree does.
-                    if node.schemas.is_none() && schemas.iter().any(|s| s == "public") {
-                        node.schema_nodes.entry("public".to_owned()).or_default().expanded = true;
+                    let first = node.schemas.is_none() && schemas.iter().any(|s| s == "public");
+                    self.node(id).schemas = Some(schemas);
+                    if first {
+                        self.rebuild_tree();
+                        self.expand(self.tree.schema_node(id, "public"));
                         self.services.backend.load_objects(id, "public".to_owned());
                     }
-                    self.node(id).schemas = Some(schemas);
                 }
                 Err(error) => {
                     self.toasts
@@ -315,25 +336,81 @@ impl Shell {
             return;
         };
         self.node(id).link = Link::Connecting;
+        self.rebuild_tree();
         self.services.backend.connect_to(id, profile, None);
     }
 
-    fn toggle_connection(&mut self, id: ConnectionId) {
-        self.selected = Some(id);
-        match self.link(id) {
-            Link::Online { .. } => {
-                let node = self.node(id);
-                node.expanded = !node.expanded;
-            }
-            _ => self.connect(id),
+    /// Rebuilds the sidebar's tree data after the connections, schemas or
+    /// objects changed.
+    fn rebuild_tree(&mut self) {
+        self.tree_generation += 1;
+        let connections: Vec<_> = self
+            .services
+            .profiles
+            .all()
+            .iter()
+            .map(|profile| (profile.id, profile.display_name()))
+            .collect();
+        self.tree = TreeModel::build(&connections, &self.nodes, self.tree_generation);
+    }
+
+    fn expand(&mut self, node: Option<NodeId>) {
+        if let Some(node) = node {
+            self.tree_state.expand(node);
         }
     }
 
-    fn toggle_schema(&mut self, id: ConnectionId, schema: String) {
-        let node = self.node(id).schema_nodes.entry(schema.clone()).or_default();
-        node.expanded = !node.expanded;
-        if node.expanded && node.objects.is_none() {
+    /// Reloads a connection's schemas and the objects of those listed.
+    fn refresh_connection(&mut self, id: ConnectionId) {
+        self.services.backend.load_schemas(id);
+        let listed: Vec<String> = self
+            .nodes
+            .get(&id)
+            .map(|node| {
+                node.schema_nodes
+                    .iter()
+                    .filter(|(_, schema)| schema.objects.is_some())
+                    .map(|(name, _)| name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for schema in listed {
             self.services.backend.load_objects(id, schema);
+        }
+    }
+
+    /// A node was opened or closed in the tree.
+    fn tree_toggled(&mut self, node: NodeId, open: bool) {
+        if !open {
+            return;
+        }
+        match self.tree.key(node).cloned() {
+            Some(NodeKey::Connection(id)) => self.connect(id),
+            Some(NodeKey::Schema(id, schema)) => {
+                let listed = self
+                    .nodes
+                    .get(&id)
+                    .and_then(|n| n.schema_nodes.get(&schema))
+                    .is_some_and(|s| s.objects.is_some());
+                if !listed {
+                    self.services.backend.load_objects(id, schema);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Enter or a double click on a node.
+    fn tree_activated(&mut self, node: NodeId) {
+        match self.tree.key(node).cloned() {
+            Some(NodeKey::Connection(id)) => {
+                self.selected = Some(id);
+                if matches!(self.link(id), Link::Online { .. }) {
+                    self.open_tab(Some(id), "");
+                }
+            }
+            Some(NodeKey::Object(id, object)) if browsable(&object) => self.browse(id, &object),
+            _ => {}
         }
     }
 
@@ -433,104 +510,45 @@ impl Shell {
 
     // ---- view ---------------------------------------------------------
 
-    fn sidebar(&self, theme: &Theme) -> Element<Self> {
-        let mut rows: Vec<Element<Self>> = Vec::new();
-        for profile in self.services.profiles.all() {
-            let id = profile.id;
-            let node = self.nodes.get(&id);
-            let link = node.map_or(Link::Offline, |n| n.link.clone());
-            let expanded = node.is_some_and(|n| n.expanded);
-            let (dot, status) = match &link {
-                Link::Offline => (theme.muted_foreground.alpha(0.5), String::new()),
-                Link::Connecting => (theme.warning, "connecting…".to_owned()),
-                Link::Online { database } => (theme.success, database.clone()),
-                Link::Failed(_) => (theme.destructive, "failed".to_owned()),
-            };
-            let selected = self.selected == Some(id);
-            rows.push(
-                tree_row(theme, 0, selected)
-                    .id(format!("conn-{id}"))
-                    .child(icon(if expanded { "chevron-down" } else { "chevron-right" }).size(14.0))
-                    .child(div().size(8.0).rounded_full().bg(dot).flex_shrink_0())
-                    .child(text(profile.display_name()).whitespace_nowrap())
-                    .child(
-                        text(status)
-                            .text_size(11.0)
-                            .text_color(theme.muted_foreground)
-                            .whitespace_nowrap(),
-                    )
-                    .on_click(move |shell: &mut Self, _, cx| {
-                        shell.toggle_connection(id);
-                        cx.notify();
-                    })
-                    .on_double_click(move |shell: &mut Self, _, cx| {
-                        shell.selected = Some(id);
-                        shell.open_tab(Some(id), "");
-                        cx.notify();
-                    }),
-            );
-            let Some(node) = node.filter(|n| n.expanded) else {
-                continue;
-            };
-            let Some(schemas) = &node.schemas else {
-                rows.push(hint(theme, 1, "Loading…"));
-                continue;
-            };
-            for schema in schemas {
-                let schema_node = node.schema_nodes.get(schema);
-                let open = schema_node.is_some_and(|s| s.expanded);
-                let name = schema.clone();
-                rows.push(
-                    tree_row(theme, 1, false)
-                        .id(format!("schema-{id}-{schema}"))
-                        .child(icon(if open { "chevron-down" } else { "chevron-right" }).size(14.0))
-                        .child(icon("layers").size(14.0))
-                        .child(text(schema.clone()).whitespace_nowrap())
-                        .on_click(move |shell: &mut Self, _, cx| {
-                            shell.toggle_schema(id, name.clone());
-                            cx.notify();
-                        }),
-                );
-                if !open {
-                    continue;
-                }
-                match schema_node.and_then(|s| s.objects.as_ref()) {
-                    None => rows.push(hint(theme, 2, "Loading…")),
-                    Some(objects) if objects.is_empty() => rows.push(hint(theme, 2, "Empty")),
-                    Some(objects) => {
-                        for object in objects {
-                            let kind = match object.kind {
-                                ObjectKind::View | ObjectKind::MaterializedView => "eye",
-                                ObjectKind::Function => "braces",
-                                ObjectKind::Sequence => "hash",
-                                ObjectKind::Key => "key",
-                                ObjectKind::Table | ObjectKind::ForeignTable => "table",
-                            };
-                            let browsable = !matches!(
-                                object.kind,
-                                ObjectKind::Function | ObjectKind::Sequence
-                            );
-                            let target = object.clone();
-                            rows.push(
-                                tree_row(theme, 2, false)
-                                    .id(format!("obj-{id}-{}-{}", object.schema, object.name))
-                                    .child(icon(kind).size(14.0))
-                                    .child(text(object.name.clone()).whitespace_nowrap())
-                                    .when(browsable, |row| {
-                                        row.on_double_click(move |shell: &mut Self, _, cx| {
-                                            shell.browse(id, &target);
-                                            cx.notify();
-                                        })
-                                    }),
-                            );
-                        }
-                    }
-                }
+    fn sidebar(&self, cx: &mut RenderCx<'_, Self>) -> Element<Self> {
+        let theme = cx.theme().clone();
+        let model = &self.tree;
+        let tree = TreeView::new(
+            "sidebar-tree",
+            &self.tree_state,
+            |shell: &mut Self| &mut shell.tree_state,
+            &model.roots,
+            |id| model.children(id),
+            |id| model.name(id).into(),
+        )
+        .generation(model.generation)
+        .icon(|id| model.icon(id))
+        .status(|id| model.status(id))
+        .empty(
+            text("No saved connections yet.")
+                .text_color(theme.muted_foreground)
+                .italic(),
+        )
+        .on_toggle(|shell: &mut Self, node, open, _| shell.tree_toggled(node, open))
+        .on_activate(|shell: &mut Self, node, _| shell.tree_activated(node))
+        .on_retry(|shell: &mut Self, node, _| {
+            if let Some(NodeKey::Connection(id)) = shell.tree.key(node).cloned() {
+                shell.connect(id);
             }
-        }
-        if self.services.profiles.all().is_empty() {
-            rows.push(hint(theme, 0, "No saved connections yet."));
-        }
+        })
+        .on_select(|shell: &mut Self, selected, _| {
+            if let Some(key) = selected.first().and_then(|node| shell.tree.key(*node)) {
+                shell.selected = Some(key.connection());
+            }
+        })
+        .on_context_menu(|shell: &mut Self, node, point, _| {
+            shell.menu_node = Some(node);
+            shell.menu.open_at(point);
+        })
+        .render(cx);
+        let menu = ContextMenu::new("sidebar-menu", &self.menu, |shell: &mut Self| &mut shell.menu)
+            .items(self.menu_items())
+            .render(cx);
 
         div()
             .size_full()
@@ -545,7 +563,92 @@ impl Shell {
                     .justify_between()
                     .child(text("Connections").font_bold().text_color(theme.foreground)),
             )
-            .child(scroll("tree").flex_1().px(6.0).pb(8.0).gap(1.0).children(rows))
+            .child(div().flex_1().min_h(0.0).px(6.0).pb(8.0).child(tree))
+            .child(menu)
+    }
+
+    /// The context menu of the node it was opened on: the actions the egui
+    /// sidebar has that this shell can run.
+    fn menu_items(&self) -> Vec<MenuItem<Self>> {
+        let Some(key) = self.menu_node.and_then(|node| self.tree.key(node)).cloned() else {
+            return Vec::new();
+        };
+        let id = key.connection();
+        let online = matches!(self.link(id), Link::Online { .. });
+        let editor = self
+            .services
+            .backend
+            .language(id)
+            .map_or("SQL editor", crate::lang::editor_name);
+        let new_editor = |sql: String| {
+            MenuItem::action(format!("New {editor}"), move |shell: &mut Self, _| {
+                shell.selected = Some(id);
+                shell.open_tab(Some(id), &sql);
+            })
+            .icon("terminal")
+        };
+        let copy = |label: &'static str, value: String| {
+            MenuItem::action(label, move |_: &mut Self, cx| cx.clipboard_set_text(&value))
+                .icon("copy")
+        };
+        match key {
+            NodeKey::Connection(_) if online => vec![
+                new_editor(String::new()),
+                MenuItem::action("Refresh", move |shell: &mut Self, _| {
+                    shell.refresh_connection(id);
+                })
+                .icon("refresh-cw"),
+                MenuItem::action("Disconnect", move |shell: &mut Self, _| {
+                    shell.services.backend.disconnect(id);
+                })
+                .icon("power"),
+                MenuItem::separator(),
+                copy("Copy name", self.name(id)),
+            ],
+            NodeKey::Connection(_) => vec![
+                MenuItem::action("Connect", move |shell: &mut Self, _| {
+                    shell.connect(id);
+                    let node = shell.tree.connection_node(id);
+                    shell.expand(node);
+                })
+                .icon("plug"),
+                MenuItem::separator(),
+                copy("Copy name", self.name(id)),
+            ],
+            NodeKey::Schema(_, schema) => vec![
+                new_editor(String::new()),
+                MenuItem::action("Refresh", {
+                    let schema = schema.clone();
+                    move |shell: &mut Self, _| shell.services.backend.load_objects(id, schema.clone())
+                })
+                .icon("refresh-cw"),
+                MenuItem::separator(),
+                copy("Copy name", schema),
+            ],
+            NodeKey::Object(_, object) => {
+                let mut items = Vec::new();
+                if object.kind.is_relation() {
+                    let target = object.clone();
+                    items.push(
+                        MenuItem::action("View data", move |shell: &mut Self, _| {
+                            shell.browse(id, &target);
+                        })
+                        .icon("rows"),
+                    );
+                    items.push(new_editor(format!(
+                        "SELECT *\nFROM {}.{}\nLIMIT 100;\n",
+                        quote_ident(&object.schema),
+                        quote_ident(&object.name)
+                    )));
+                }
+                items.push(copy("Copy name", object.name.clone()));
+                items.push(copy(
+                    "Copy qualified name",
+                    format!("{}.{}", quote_ident(&object.schema), quote_ident(&object.name)),
+                ));
+                items
+            }
+        }
     }
 
     fn tab_strip(&self, theme: &Theme) -> Element<Self> {
@@ -723,7 +826,7 @@ impl View for Shell {
         };
 
         self.save_layout();
-        let sidebar = self.sidebar(&theme);
+        let sidebar = self.sidebar(cx);
         let main = div()
             .size_full()
             .flex_col()
@@ -787,30 +890,9 @@ impl Shell {
     }
 }
 
-fn tree_row(theme: &Theme, depth: u8, selected: bool) -> Element<Shell> {
-    div()
-        .h(26.0)
-        .pl(6.0 + f32::from(depth) * 16.0)
-        .pr(8.0)
-        .gap(6.0)
-        .items_center()
-        .rounded(6.0)
-        .flex_shrink_0()
-        .overflow_hidden()
-        .cursor_pointer()
-        .when(selected, |e| e.bg(theme.list_active).text_color(theme.foreground))
-        .hover({ let c = theme.list_hover; move |s| s.bg(c) })
-}
-
-fn hint(theme: &Theme, depth: u8, label: &str) -> Element<Shell> {
-    div()
-        .h(24.0)
-        .pl(28.0 + f32::from(depth) * 16.0)
-        .items_center()
-        .flex_shrink_0()
-        .text_color(theme.muted_foreground.alpha(0.7))
-        .italic()
-        .child(text(label.to_owned()))
+/// Whether double clicking an object opens its rows.
+fn browsable(object: &DbObject) -> bool {
+    !matches!(object.kind, ObjectKind::Function | ObjectKind::Sequence)
 }
 
 fn message(label: &str, color: Color) -> Element<Shell> {
