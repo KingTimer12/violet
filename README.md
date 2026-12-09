@@ -442,28 +442,6 @@ had failed, Violet says so instead of reporting a commit.
 cargo run --release
 ```
 
-### Linux and WSL: the keychain
-
-On Linux, saved passwords go to the Secret Service over D-Bus. GNOME and
-KDE desktops run one; WSL, minimal window managers and headless sessions
-usually do not, and saving a connection fails with:
-
-```
-Keychain: Platform secure storage failure: DBus error: The name
-org.freedesktop.secrets was not provided by any .service files
-```
-
-Install `gnome-keyring`, then start it with a default keyring, unlocked
-(the password you pipe in becomes the keyring's):
-
-```sh
-sudo apt install gnome-keyring
-echo -n '<keyring password>' | gnome-keyring-daemon --replace --unlock --components=secrets -d
-```
-
-On WSL the daemon does not survive a restart: run the second line again
-before starting Violet, or add it to your shell's startup file.
-
 ### Releases
 
 `.github/workflows/release.yml` builds Violet for every platform, and the
@@ -481,13 +459,12 @@ any other, as installed copies compare the two.
 | Windows x64 | `violet-<tag>-x86_64-pc-windows-msvc.msi` | Run it: installs for this user (no administrator) into `%LOCALAPPDATA%\Programs\Violet`, with a Start menu shortcut |
 | Windows x64, portable | `violet-<tag>-x86_64-pc-windows-msvc.zip` | Unzip and run `violet.exe`; keep `violet-portable.txt` beside it, or it cannot update itself |
 | macOS 11+ (Apple silicon and Intel) | `violet-<tag>-macos-universal.dmg` | Drag Violet to Applications; the first time, right click it > Open (the app is not notarized) |
-| Linux x86_64 / aarch64 | `violet-<tag>-<arch>-unknown-linux-gnu.tar.gz` | Unpack and run `./install.sh` (to `~/.local`), or `./violet` in place |
 
 Each comes with its SHA-256 (`.sha256`). At the release's top level sit
 `providers.json` and each provider's `.wasm`, where Violet's default
 catalogue URL finds them. Running the workflow by hand builds the same
 files as artifacts without publishing. The packages are made by
-`scripts/package-{macos,linux}.sh` and `scripts/package-windows.ps1`
+`scripts/package-macos.sh` and `scripts/package-windows.ps1`
 (the `.msi` from `packaging/windows/violet.wxs`, with the WiX Toolset 5),
 which work the same locally; the app
 icons come from `assets/app/violet.svg` (`scripts/app-icons.sh`).

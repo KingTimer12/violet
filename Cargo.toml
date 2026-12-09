@@ -85,12 +85,16 @@ anyhow = "1"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 serde_json.workspace = true
+# The new interface (feature `gpui`), replacing egui/eframe/fastframe.
+higanbana-gpui = { git = "https://github.com/KingTimer12/higanbana-client", rev = "a51616a1692197eba870a0143a9e26d9d4d86b6d", optional = true }
 
 [build-dependencies]
 # The Windows executable's icon (build.rs).
 winresource = "0.1"
 
 [features]
+# The higanbana-gpui interface (Windows and macOS), under migration from egui.
+gpui = ["dep:higanbana-gpui"]
 # `cargo run --features hotpath`: times the hot paths (frames, queries,
 # provider calls, downloads) and prints a report on exit; meanwhile the
 # `hotpath` TUI shows it live. `hotpath-alloc` adds allocations.

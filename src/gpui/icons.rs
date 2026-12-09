@@ -1,0 +1,18 @@
+//! Violet's own icons, added to the Lucide set higanbana-gpui ships. Both
+//! are white masks tinted at paint time.
+
+use higanbana_gpui::IconSet;
+
+macro_rules! icons {
+    ($($name:literal),* $(,)?) => {
+        IconSet::new()
+            $(.add($name, include_bytes!(concat!("../../assets/icons/", $name, ".svg"))))*
+    };
+}
+
+pub fn set() -> IconSet {
+    icons![
+        "database", "table", "key", "layers", "file-code", "braces", "hash", "box", "server",
+        "plug", "power", "terminal", "stop", "rows", "columns",
+    ]
+}
