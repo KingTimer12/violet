@@ -12,7 +12,8 @@ use std::time::Duration;
 
 use higanbana_gpui::code::{CodeEditorState, Language as Lexer};
 use higanbana_gpui::components::{
-    Button, CodeEditor, Component, Toast, Toaster, Toasts, Variant,
+    Button, CodeEditor, Component, Panel, PanelSize, Splitter, SplitterState, Toast, Toaster,
+    Toasts, Variant,
 };
 use higanbana_gpui::prelude::*;
 use higanbana_gpui::{Decorations, size};
@@ -21,6 +22,7 @@ use violet_core::{ConnectionId, DbObject, ObjectKind};
 use violet_storage::AppDirs;
 
 use crate::ui::Services;
+use crate::settings::Settings;
 use crate::{Startup, Wake, read_settings, start};
 
 use grid::ResultGrid;
@@ -39,13 +41,14 @@ pub fn run(
     let wake: Wake = Arc::new(move || {
         mailbox.send(|shell: &mut Shell, cx| shell.drain(cx));
     });
+    let saved = settings.clone();
     let Startup {
         services,
         errors,
         ..
     } = start(dirs, launch, settings, wake).map_err(|error| error.to_string())?;
 
-    let mut shell = Shell::new(services);
+    let mut shell = Shell::new(services, saved);
     for (title, detail) in errors {
         shell.toasts.push(error_toast(title, detail));
     }
@@ -150,10 +153,17 @@ pub struct Shell {
     /// Tabs waiting for their connection to open before they run.
     queued: HashSet<u64>,
     toasts: Toasts,
+    settings: Settings,
+    /// Sidebar | main area.
+    split_main: SplitterState,
+    /// Editor | results, inside the main area.
+    split_editor: SplitterState,
+    /// A splitter moved since the settings were last written.
+    layout_dirty: bool,
 }
 
 impl Shell {
-    fn new(services: Services) -> Self {
+    fn new(services: Services, settings: Settings) -> Self {
         let selected = services.profiles.all().first().map(|profile| profile.id);
         let mut shell = Self {
             services,
@@ -165,6 +175,10 @@ impl Shell {
             requests: HashMap::new(),
             queued: HashSet::new(),
             toasts: Toasts::new().max_visible(4),
+            settings,
+            split_main: SplitterState::default(),
+            split_editor: SplitterState::default(),
+            layout_dirty: false,
         };
         shell.open_tab(selected, "");
         shell
@@ -519,10 +533,8 @@ impl Shell {
         }
 
         div()
-            .w(260.0)
-            .h_full()
+            .size_full()
             .flex_col()
-            .flex_shrink_0()
             .bg(theme.sidebar)
             .text_color(theme.sidebar_foreground)
             .child(
@@ -641,8 +653,7 @@ impl Shell {
             Some(Outcome::Rows(grid)) => grid.render(cx, tab.id),
         };
         div()
-            .flex_1()
-            .min_h(120.0)
+            .size_full()
             .flex_col()
             .border(1.0, theme.border)
             .bg(theme.background)
@@ -677,17 +688,66 @@ impl View for Shell {
                 .render(cx);
                 let toolbar = self.toolbar(cx, tab);
                 let results = self.results(cx, tab);
+                let share = f64::from(self.settings.results_share).clamp(0.1, 0.9) as f32;
+                let split = Splitter::vertical("split-editor", &self.split_editor, |shell: &mut Self| {
+                    &mut shell.split_editor
+                })
+                .panel(
+                    Panel::new(div().size_full().flex_col().child(editor))
+                        .size(PanelSize::Fraction(1.0 - share))
+                        .min(120.0),
+                )
+                .panel(
+                    Panel::new(results)
+                        .size(PanelSize::Fraction(share))
+                        .min(96.0)
+                        .collapsible(),
+                )
+                .on_resize(|shell: &mut Self, sizes, _| {
+                    let total: f32 = sizes.iter().sum();
+                    if sizes.len() == 2 && total > 0.0 && sizes[1] > 1.0 {
+                        shell.settings.results_share = sizes[1] / total;
+                        shell.layout_dirty = true;
+                    }
+                })
+                .render(cx);
                 div()
                     .flex_1()
                     .flex_col()
                     .min_w(0.0)
+                    .min_h(0.0)
                     .child(toolbar)
-                    .child(div().h(pct(45.0)).min_h(120.0).flex_col().child(editor))
-                    .child(results)
+                    .child(div().flex_1().min_h(0.0).child(split))
             }
             None => div().flex_1(),
         };
 
+        self.save_layout();
+        let sidebar = self.sidebar(&theme);
+        let main = div()
+            .size_full()
+            .flex_col()
+            .min_w(0.0)
+            .child(self.tab_strip(&theme))
+            .child(editor_area);
+        let split = Splitter::horizontal("split-main", &self.split_main, |shell: &mut Self| {
+            &mut shell.split_main
+        })
+        .panel(
+            Panel::new(sidebar)
+                .size(PanelSize::Px(self.settings.sidebar_width.clamp(160.0, 520.0)))
+                .min(160.0)
+                .max(520.0)
+                .collapsible(),
+        )
+        .panel(Panel::new(main).flex().min(360.0))
+        .on_resize(|shell: &mut Self, sizes, _| {
+            if let Some(&width) = sizes.first().filter(|width| **width >= 160.0) {
+                shell.settings.sidebar_width = width;
+                shell.layout_dirty = true;
+            }
+        })
+        .render(cx);
         let toaster = Toaster::new("toasts", &self.toasts, |shell: &mut Self| &mut shell.toasts)
             .render(cx);
         div()
@@ -695,21 +755,28 @@ impl View for Shell {
             .bg(theme.background)
             .text_color(theme.foreground)
             .text_size(13.0)
-            .child(self.sidebar(&theme))
-            .child(div().w(1.0).h_full().bg(theme.border))
-            .child(
-                div()
-                    .flex_1()
-                    .flex_col()
-                    .min_w(0.0)
-                    .child(self.tab_strip(&theme))
-                    .child(editor_area),
-            )
+            .child(split)
             .child(toaster)
     }
 }
 
 impl Shell {
+    /// Writes the sizes the user dragged to once the drag ends, as the egui
+    /// shell does; sizes that change with the window are not saved.
+    fn save_layout(&mut self) {
+        if !self.layout_dirty
+            || self.split_main.dragging().is_some()
+            || self.split_editor.dragging().is_some()
+        {
+            return;
+        }
+        self.layout_dirty = false;
+        if let Err(error) = self.services.settings.write(&self.settings) {
+            self.toasts
+                .push(error_toast("Could not save settings", error.to_string()));
+        }
+    }
+
     /// The editor of tab `index`, or of the last one when tabs closed since.
     fn editor_at(&mut self, index: usize) -> &mut CodeEditorState {
         let index = index.min(self.tabs.len().saturating_sub(1));
