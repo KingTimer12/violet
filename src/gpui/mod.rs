@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use higanbana_gpui::code::{CodeEditorState, Language as Lexer};
 use higanbana_gpui::components::{
-    Button, CodeEditor, Component, ComponentSize, ContextMenu, DataGridState, IconButton, MenuItem,
+    Button, CodeEditor, DocTab, DocTabsState, DocumentTabs, Component, ComponentSize, ContextMenu, DataGridState, IconButton, MenuItem,
     MenuState, NodeId, Panel, PanelSize, Selection, Splitter, SplitterState, Toast, Toaster,
     Toasts, TreeState, TreeView, Variant,
 };
@@ -151,6 +151,8 @@ pub struct Shell {
     selected: Option<ConnectionId>,
     tabs: Vec<Tab>,
     active: usize,
+    /// The strip's order and active tab; `tabs` and `active` follow it.
+    doc_tabs: DocTabsState,
     next_tab: u64,
     /// Runs by request, to find their tab.
     requests: HashMap<RequestId, u64>,
@@ -204,6 +206,7 @@ impl Shell {
             selected,
             tabs: Vec::new(),
             active: 0,
+            doc_tabs: DocTabsState::new(),
             next_tab: 1,
             requests: HashMap::new(),
             queued: HashSet::new(),
@@ -512,7 +515,8 @@ impl Shell {
             None => format!("Query {id}"),
         };
         self.tabs.push(Tab::new(id, title, connection, sql));
-        self.active = self.tabs.len() - 1;
+        self.doc_tabs.open(id);
+        self.resync_tabs();
         id
     }
 
@@ -526,10 +530,31 @@ impl Shell {
             self.requests.remove(&request);
         }
         self.queued.remove(&tab.id);
+        self.doc_tabs.close(tab.id);
         if self.tabs.is_empty() {
             self.open_tab(self.selected, "");
         }
-        self.active = self.active.min(self.tabs.len() - 1);
+        self.resync_tabs();
+    }
+
+    fn close_tab_id(&mut self, id: u64) {
+        if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
+            self.close_tab(index);
+        }
+    }
+
+    /// Puts `tabs` in the strip's order and `active` on its active tab: the
+    /// strip reorders and selects by itself.
+    fn resync_tabs(&mut self) {
+        let order = &self.doc_tabs.order;
+        self.tabs
+            .sort_by_key(|tab| order.iter().position(|id| *id == tab.id).unwrap_or(usize::MAX));
+        self.active = self
+            .doc_tabs
+            .active
+            .and_then(|id| self.tabs.iter().position(|tab| tab.id == id))
+            .unwrap_or(0)
+            .min(self.tabs.len().saturating_sub(1));
     }
 
     /// Opens a relation's rows in a new tab.
@@ -847,53 +872,31 @@ impl Shell {
         }
     }
 
-    fn tab_strip(&self, theme: &Theme) -> Element<Self> {
-        let tabs = self.tabs.iter().enumerate().map(|(index, tab)| {
-            let active = index == self.active;
-            div()
-                .id(("tab", index))
-                .h(32.0)
-                .pl(12.0)
-                .pr(6.0)
-                .gap(6.0)
-                .items_center()
-                .rounded(6.0)
-                .flex_shrink_0()
-                .cursor_pointer()
-                .when(active, |e| {
-                    e.bg(theme.secondary).text_color(theme.foreground)
-                })
-                .when(!active, |e| {
-                    e.hover({
-                        let c = theme.list_hover;
-                        move |s| s.bg(c)
-                    })
-                })
-                .on_click(move |shell: &mut Self, _, cx| {
-                    shell.active = index;
-                    cx.notify();
-                })
-                .child(icon("file-code").size(14.0))
-                .child(text(tab.title.clone()).whitespace_nowrap())
-                .child(
-                    div()
-                        .id(("close", index))
-                        .size(18.0)
-                        .rounded(4.0)
-                        .items_center()
-                        .justify_center()
-                        .hover({
-                            let c = theme.accent;
-                            move |s| s.bg(c)
-                        })
-                        .on_click(move |shell: &mut Self, _, cx| {
-                            shell.close_tab(index);
-                            cx.stop_propagation();
-                            cx.notify();
-                        })
-                        .child(icon("x").size(12.0)),
-                )
-        });
+    fn tab_strip(&self, cx: &mut RenderCx<'_, Self>) -> Element<Self> {
+        let theme = cx.theme().clone();
+        let tabs = DocumentTabs::new("doc-tabs", &self.doc_tabs, |shell: &mut Self| {
+            &mut shell.doc_tabs
+        })
+        .tabs(self.tabs.iter().map(|tab| {
+            DocTab::new(tab.id, tab.title.clone())
+                .icon("file-code")
+                .loading(tab.running.is_some() || self.queued.contains(&tab.id))
+        }))
+        .on_select(|shell: &mut Self, _, _| shell.resync_tabs())
+        .on_close(|shell: &mut Self, id, _| {
+            shell.close_tab_id(id);
+            true
+        })
+        .on_reorder(|shell: &mut Self, _, _, _| shell.resync_tabs())
+        .on_rename(|shell: &mut Self, id, name, _| {
+            let name = name.trim();
+            if let Some(tab) = shell.tabs.iter_mut().find(|tab| tab.id == id)
+                && !name.is_empty()
+            {
+                tab.title = name.to_owned();
+            }
+        })
+        .render(cx);
         div()
             .h(44.0)
             .px(8.0)
@@ -902,13 +905,7 @@ impl Shell {
             .flex_shrink_0()
             .bg(theme.sidebar)
             .text_color(theme.muted_foreground)
-            .child(
-                scroll_x("tabs")
-                    .flex_1()
-                    .gap(4.0)
-                    .items_center()
-                    .children(tabs),
-            )
+            .child(div().flex_1().min_w(0.0).child(tabs))
             .child(
                 div()
                     .id("new-tab")
@@ -988,6 +985,7 @@ impl Shell {
 impl View for Shell {
     fn render(&mut self, cx: &mut RenderCx<'_, Self>) -> Element<Self> {
         self.sync_task();
+        self.resync_tabs();
         let theme = cx.theme().clone();
         let active = self.active.min(self.tabs.len().saturating_sub(1));
         let syntax = theme::syntax(&theme);
@@ -1054,7 +1052,7 @@ impl View for Shell {
             .size_full()
             .flex_col()
             .min_w(0.0)
-            .child(self.tab_strip(&theme))
+            .child(self.tab_strip(cx))
             .child(editor_area);
         let split = Splitter::horizontal("split-main", &self.split_main, |shell: &mut Self| {
             &mut shell.split_main
