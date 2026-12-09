@@ -356,7 +356,13 @@ impl Shell {
             .services
             .backend
             .browse_sql(id, &object.schema, &object.name, None, None, object.subtype.as_deref())
-            .unwrap_or_else(|| format!("SELECT * FROM {}.{}", object.schema, object.name));
+            .unwrap_or_else(|| {
+                format!(
+                    "SELECT * FROM {}.{}",
+                    quote_ident(&object.schema),
+                    quote_ident(&object.name)
+                )
+            });
         let tab = self.open_tab(Some(id), &sql);
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab) {
             tab.title.clone_from(&object.name);
@@ -745,4 +751,9 @@ fn message(label: &str, color: Color) -> Element<Shell> {
         .p(16.0)
         .text_color(color)
         .child(text(label.to_owned()))
+}
+
+/// Quotes an SQL identifier: wraps it in double quotes and doubles any embedded `"`.
+fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
 }
