@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use higanbana_gpui::code::{CodeEditorState, Language as Lexer};
 use higanbana_gpui::components::{
-    Button, CodeEditor, Component, ContextMenu, MenuItem, MenuState, NodeId, Panel, PanelSize,
-    Splitter, SplitterState, Toast, Toaster, Toasts, TreeState, TreeView, Variant,
+    Button, CodeEditor, Component, ContextMenu, DataGridState, MenuItem, MenuState, NodeId, Panel, PanelSize,
+    Selection, Splitter, SplitterState, Toast, Toaster, Toasts, TreeState, TreeView, Variant,
 };
 use higanbana_gpui::prelude::*;
 use higanbana_gpui::{Decorations, size};
@@ -166,6 +166,11 @@ pub struct Shell {
     /// The sidebar's context menu and the node it was opened on.
     menu: MenuState,
     menu_node: Option<NodeId>,
+    /// The results grid's context menu: the tab and selection it opened on.
+    grid_menu: MenuState,
+    grid_menu_for: Option<(u64, Selection)>,
+    /// Stands in for a grid's state when its tab has none.
+    spare_grid: DataGridState,
 }
 
 impl Shell {
@@ -190,6 +195,9 @@ impl Shell {
             tree_state: TreeState::new(),
             menu: MenuState::default(),
             menu_node: None,
+            grid_menu: MenuState::default(),
+            grid_menu_for: None,
+            spare_grid: DataGridState::new(),
         };
         shell.rebuild_tree();
         shell.open_tab(selected, "");
@@ -755,12 +763,18 @@ impl Shell {
             Some(Outcome::Failed(error)) => message(error, theme.destructive),
             Some(Outcome::Rows(grid)) => grid.render(cx, tab.id),
         };
+        let menu = ContextMenu::new("grid-menu", &self.grid_menu, |shell: &mut Self| {
+            &mut shell.grid_menu
+        })
+        .items(self.grid_menu_items())
+        .render(cx);
         div()
             .size_full()
             .flex_col()
             .border(1.0, theme.border)
             .bg(theme.background)
             .child(body)
+            .child(menu)
     }
 }
 
@@ -878,6 +892,76 @@ impl Shell {
             self.toasts
                 .push(error_toast("Could not save settings", error.to_string()));
         }
+    }
+
+    fn result_grid(&self, tab: u64) -> Option<&ResultGrid> {
+        match &self.tabs.iter().find(|t| t.id == tab)?.outcome {
+            Some(Outcome::Rows(grid)) => Some(grid),
+            _ => None,
+        }
+    }
+
+    /// The state of the grid of tab `tab`, for `DataGrid`'s lens.
+    fn grid_state(&mut self, tab: u64) -> &mut DataGridState {
+        let found = self
+            .tabs
+            .iter()
+            .position(|t| t.id == tab && matches!(t.outcome, Some(Outcome::Rows(_))));
+        match found.map(|index| &mut self.tabs[index].outcome) {
+            Some(Some(Outcome::Rows(grid))) => &mut grid.state,
+            _ => &mut self.spare_grid,
+        }
+    }
+
+    fn result_cell(&self, tab: u64, row: usize, column: usize) -> Option<String> {
+        self.result_grid(tab)?.cell(row, column).map(str::to_owned)
+    }
+
+    fn sort_results(&mut self, tab: u64, sort: Option<(usize, higanbana_gpui::components::SortDir)>) {
+        if let Some(Outcome::Rows(grid)) = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == tab)
+            .and_then(|t| t.outcome.as_mut())
+        {
+            grid.sort(sort);
+        }
+    }
+
+    fn copy_results(&mut self, tab: u64, selection: &Selection, headers: bool, cx: &mut EventCx) {
+        let Some(grid) = self.result_grid(tab) else {
+            return;
+        };
+        let item = grid.copy_item(selection, headers);
+        cx.clipboard_write(&item);
+        let cells = selection.len();
+        self.toasts.push_success(format!(
+            "Copied {cells} cell{}",
+            if cells == 1 { "" } else { "s" }
+        ));
+    }
+
+    fn open_grid_menu(&mut self, tab: u64, selection: &Selection, point: higanbana_gpui::Point) {
+        self.grid_menu_for = Some((tab, selection.clone()));
+        self.grid_menu.open_at(point);
+    }
+
+    fn grid_menu_items(&self) -> Vec<MenuItem<Self>> {
+        let Some((tab, selection)) = self.grid_menu_for.clone() else {
+            return Vec::new();
+        };
+        let other = selection.clone();
+        vec![
+            MenuItem::action("Copy", move |shell: &mut Self, cx| {
+                shell.copy_results(tab, &selection, false, cx);
+            })
+            .icon("copy")
+            .shortcut("cmd-c"),
+            MenuItem::action("Copy with headers", move |shell: &mut Self, cx| {
+                shell.copy_results(tab, &other, true, cx);
+            })
+            .icon("copy"),
+        ]
     }
 
     /// The editor of tab `index`, or of the last one when tabs closed since.
