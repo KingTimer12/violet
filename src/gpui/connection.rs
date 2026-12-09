@@ -301,7 +301,10 @@ impl Shell {
         };
         let saved = profile.save_password
             && matches!(
-                self.services.profiles.secrets().get(id, &profile.secret_target()),
+                self.services
+                    .profiles
+                    .secrets()
+                    .get(id, &profile.secret_target()),
                 Ok(SavedSecret::Found(_))
             );
         let drivers = self.services.backend.registry().infos();
@@ -363,8 +366,10 @@ impl Shell {
                 }
             }
             Err(error) => {
-                self.toasts
-                    .push(error_toast("Could not save the connection", error.to_string()));
+                self.toasts.push(error_toast(
+                    "Could not save the connection",
+                    error.to_string(),
+                ));
             }
         }
     }
@@ -388,8 +393,10 @@ impl Shell {
                 self.rebuild_tree();
             }
             Err(error) => {
-                self.toasts
-                    .push(error_toast("Could not delete the connection", error.to_string()));
+                self.toasts.push(error_toast(
+                    "Could not delete the connection",
+                    error.to_string(),
+                ));
             }
         }
     }
@@ -430,7 +437,9 @@ impl Shell {
         };
         if driver.id != dialog.profile.driver {
             if dialog.editing {
-                let current = dialog.driver().map_or("another database", |d| d.name.as_str());
+                let current = dialog
+                    .driver()
+                    .map_or("another database", |d| d.name.as_str());
                 dialog.error = Some((
                     Spot::Other,
                     format!(
@@ -585,7 +594,11 @@ impl Shell {
             } else {
                 "New connection"
             })
-            .description(d.driver().map_or("Unknown driver", |driver| driver.name.as_str()).to_owned())
+            .description(
+                d.driver()
+                    .map_or("Unknown driver", |driver| driver.name.as_str())
+                    .to_owned(),
+            )
             .size(DialogSize::Lg)
             .on_open_change(|shell: &mut Self, open, cx| {
                 if !open {
@@ -630,9 +643,11 @@ impl Shell {
         }
 
         if !file_based {
-            let uri = Input::new("conn-uri", &d.uri, |shell: &mut Self| &mut shell.connection.uri)
-                .placeholder("Paste one, e.g. rediss://user:pass@host:6380/0")
-                .render(cx);
+            let uri = Input::new("conn-uri", &d.uri, |shell: &mut Self| {
+                &mut shell.connection.uri
+            })
+            .placeholder("Paste one, e.g. rediss://user:pass@host:6380/0")
+            .render(cx);
             let fill = Button::new("conn-fill", "Fill")
                 .variant(Variant::Secondary)
                 .icon(icon("link"))
@@ -641,13 +656,19 @@ impl Shell {
                     cx.notify();
                 })
                 .render(cx);
-            let row = div().gap(8.0).items_center().child(div().flex_1().child(uri)).child(fill);
+            let row = div()
+                .gap(8.0)
+                .items_center()
+                .child(div().flex_1().child(uri))
+                .child(fill);
             form = form.field(Field::new("Connection string", row));
         }
 
-        let name = Input::new("conn-name", &d.name, |shell: &mut Self| &mut shell.connection.name)
-            .placeholder("Production, Local dev…")
-            .render(cx);
+        let name = Input::new("conn-name", &d.name, |shell: &mut Self| {
+            &mut shell.connection.name
+        })
+        .placeholder("Production, Local dev…")
+        .render(cx);
         form = form.field(Field::new("Name", name).control_id("conn-name"));
 
         if file_based {
@@ -690,12 +711,20 @@ impl Shell {
                         .required(true)
                         .error(d.spot_error(Spot::Host)),
                 )
-                .child(div().gap(12.0).items_center().child(create).child(read_only));
+                .child(
+                    div()
+                        .gap(12.0)
+                        .items_center()
+                        .child(create)
+                        .child(read_only),
+                );
         } else {
-            let host = Input::new("conn-host", &d.host, |shell: &mut Self| &mut shell.connection.host)
-                .placeholder("localhost")
-                .invalid(d.spot_error(Spot::Host).is_some())
-                .render(cx);
+            let host = Input::new("conn-host", &d.host, |shell: &mut Self| {
+                &mut shell.connection.host
+            })
+            .placeholder("localhost")
+            .invalid(d.spot_error(Spot::Host).is_some())
+            .render(cx);
             let port = NumberInput::new("conn-port", &d.port, |shell: &mut Self| {
                 &mut shell.connection.port
             })
@@ -761,15 +790,14 @@ impl Shell {
                 );
             }
             if password_login != Login::None {
-                let password = PasswordInput::new(
-                    "conn-password",
-                    &d.password,
-                    |shell: &mut Self| &mut shell.connection.password,
-                )
-                .placeholder("Password")
-                .saved(d.has_saved_password)
-                .remask_on_blur(true)
-                .render(cx);
+                let password =
+                    PasswordInput::new("conn-password", &d.password, |shell: &mut Self| {
+                        &mut shell.connection.password
+                    })
+                    .placeholder("Password")
+                    .saved(d.has_saved_password)
+                    .remask_on_blur(true)
+                    .render(cx);
                 let label = if password_login == Login::Optional && user_login != Login::Required {
                     "Password (only if the server asks for one)"
                 } else {
@@ -831,7 +859,14 @@ impl Shell {
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .border(2.0, if picked { theme.foreground } else { theme.border })
+                .border(
+                    2.0,
+                    if picked {
+                        theme.foreground
+                    } else {
+                        theme.border
+                    },
+                )
                 .on_click(move |shell: &mut Self, _, cx| {
                     shell.connection.profile.color = tag;
                     cx.notify();
@@ -842,13 +877,22 @@ impl Shell {
             .gap(8.0)
             .items_center()
             .child(swatch(0, None))
-            .children(TAGS.iter().enumerate().map(|(i, tag)| swatch(i + 1, Some(*tag))));
+            .children(
+                TAGS.iter()
+                    .enumerate()
+                    .map(|(i, tag)| swatch(i + 1, Some(*tag))),
+            );
         form = form.field(Field::new("Color", swatches));
 
         if !d.folders.is_empty() {
             let query = d.folder_query.to_lowercase();
             let items: Vec<ComboItem> = std::iter::once((0, "(root)".to_owned()))
-                .chain(d.folders.iter().enumerate().map(|(i, f)| (i + 1, f.clone())))
+                .chain(
+                    d.folders
+                        .iter()
+                        .enumerate()
+                        .map(|(i, f)| (i + 1, f.clone())),
+                )
                 .filter(|(_, label)| label.to_lowercase().contains(&query))
                 .map(|(i, label)| ComboItem::new(i, label).icon("folder"))
                 .collect();
@@ -879,7 +923,9 @@ impl Shell {
         match &d.test {
             TestState::Idle => {}
             TestState::Running(_) => {
-                form = form.child(Callout::<Self>::new(CalloutKind::Info, "Testing connection…").render(cx));
+                form = form.child(
+                    Callout::<Self>::new(CalloutKind::Info, "Testing connection…").render(cx),
+                );
             }
             TestState::Passed(server) => {
                 form = form.child(
@@ -894,9 +940,8 @@ impl Shell {
                 );
             }
             TestState::Failed(message) => {
-                form = form.child(
-                    Callout::<Self>::new(CalloutKind::Error, message.clone()).render(cx),
-                );
+                form = form
+                    .child(Callout::<Self>::new(CalloutKind::Error, message.clone()).render(cx));
             }
         }
         if let Some((Spot::Other, message)) = &d.error {

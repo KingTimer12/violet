@@ -12,8 +12,30 @@ macro_rules! icons {
 
 pub fn set() -> IconSet {
     icons![
-        "database", "table", "key", "layers", "file-code", "braces", "hash", "box", "server",
-        "plug", "power", "terminal", "stop", "rows", "columns", "lock", "pencil", "trash-2", "zap",
-        "link", "download", "folder-open", "archive", "archive-restore", "activity",
+        "database",
+        "table",
+        "key",
+        "layers",
+        "file-code",
+        "braces",
+        "hash",
+        "box",
+        "server",
+        "plug",
+        "power",
+        "terminal",
+        "stop",
+        "rows",
+        "columns",
+        "lock",
+        "pencil",
+        "trash-2",
+        "zap",
+        "link",
+        "download",
+        "folder-open",
+        "archive",
+        "archive-restore",
+        "activity",
     ]
 }

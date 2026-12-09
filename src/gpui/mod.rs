@@ -7,6 +7,7 @@ mod grid;
 mod icons;
 mod theme;
 mod tree;
+mod vault;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -14,8 +15,9 @@ use std::time::Duration;
 
 use higanbana_gpui::code::{CodeEditorState, Language as Lexer};
 use higanbana_gpui::components::{
-    Button, CodeEditor, Component, ComponentSize, ContextMenu, IconButton, DataGridState, MenuItem, MenuState, NodeId, Panel, PanelSize,
-    Selection, Splitter, SplitterState, Toast, Toaster, Toasts, TreeState, TreeView, Variant,
+    Button, CodeEditor, Component, ComponentSize, ContextMenu, DataGridState, IconButton, MenuItem,
+    MenuState, NodeId, Panel, PanelSize, Selection, Splitter, SplitterState, Toast, Toaster,
+    Toasts, TreeState, TreeView, Variant,
 };
 use higanbana_gpui::prelude::*;
 use higanbana_gpui::{Decorations, size};
@@ -23,13 +25,14 @@ use violet_app::{CachePolicy, Event, ExecOptions, RequestId};
 use violet_core::{ConnectionId, DbObject, ObjectKind};
 use violet_storage::AppDirs;
 
-use crate::ui::Services;
 use crate::settings::Settings;
+use crate::ui::Services;
 use crate::{Startup, Wake, read_settings, start};
 
 use connection::{ConnectionDialog, PasswordPrompt};
 use grid::ResultGrid;
 use tree::{NodeKey, TreeModel};
+use vault::VaultDialog;
 
 /// Opens the window and runs until it closes.
 pub fn run(
@@ -47,9 +50,7 @@ pub fn run(
     });
     let saved = settings.clone();
     let Startup {
-        services,
-        errors,
-        ..
+        services, errors, ..
     } = start(dirs, launch, settings, wake).map_err(|error| error.to_string())?;
 
     let mut shell = Shell::new(services, saved);
@@ -179,6 +180,8 @@ pub struct Shell {
     confirm_delete: Option<ConnectionId>,
     /// Asks for the password of a connection that was refused.
     password_prompt: Option<PasswordPrompt>,
+    /// The master password dialog, always there.
+    vault: VaultDialog,
 }
 
 impl Shell {
@@ -209,8 +212,17 @@ impl Shell {
             connection: ConnectionDialog::default(),
             confirm_delete: None,
             password_prompt: None,
+            vault: VaultDialog::default(),
         };
         shell.rebuild_tree();
+        if shell
+            .services
+            .vault
+            .as_ref()
+            .is_some_and(|vault| vault.is_locked())
+        {
+            shell.vault = VaultDialog::unlocking();
+        }
         shell.open_tab(selected, "");
         shell
     }
@@ -335,13 +347,19 @@ impl Shell {
                     }
                 }
                 Err(error) => {
-                    self.toasts
-                        .push(error_toast("Schemas could not be listed", error.to_string()));
+                    self.toasts.push(error_toast(
+                        "Schemas could not be listed",
+                        error.to_string(),
+                    ));
                 }
             },
             Event::Objects { id, schema, result } => match result {
                 Ok(objects) => {
-                    self.node(id).schema_nodes.entry(schema).or_default().objects = Some(objects);
+                    self.node(id)
+                        .schema_nodes
+                        .entry(schema)
+                        .or_default()
+                        .objects = Some(objects);
                 }
                 Err(error) => {
                     self.toasts.push(error_toast(
@@ -363,10 +381,7 @@ impl Shell {
                         let elapsed = output.elapsed;
                         match output.sets.into_iter().rev().find(|set| set.has_rows()) {
                             Some(set) => Outcome::Rows(ResultGrid::new(set, elapsed)),
-                            None => Outcome::Done(format!(
-                                "Done in {} ms",
-                                elapsed.as_millis()
-                            )),
+                            None => Outcome::Done(format!("Done in {} ms", elapsed.as_millis())),
                         }
                     }
                     Err(error) => Outcome::Failed(error.to_string()),
@@ -503,7 +518,14 @@ impl Shell {
         let sql = self
             .services
             .backend
-            .browse_sql(id, &object.schema, &object.name, None, None, object.subtype.as_deref())
+            .browse_sql(
+                id,
+                &object.schema,
+                &object.name,
+                None,
+                None,
+                object.subtype.as_deref(),
+            )
             .unwrap_or_else(|| {
                 format!(
                     "SELECT * FROM {}.{}",
@@ -602,9 +624,11 @@ impl Shell {
             shell.menu.open_at(point);
         })
         .render(cx);
-        let menu = ContextMenu::new("sidebar-menu", &self.menu, |shell: &mut Self| &mut shell.menu)
-            .items(self.menu_items())
-            .render(cx);
+        let menu = ContextMenu::new("sidebar-menu", &self.menu, |shell: &mut Self| {
+            &mut shell.menu
+        })
+        .items(self.menu_items())
+        .render(cx);
 
         div()
             .size_full()
@@ -619,13 +643,27 @@ impl Shell {
                     .justify_between()
                     .child(text("Connections").font_bold().text_color(theme.foreground))
                     .child(
-                        IconButton::new("new-connection", "plus")
-                            .size(ComponentSize::Sm)
-                            .on_click(|shell: &mut Self, _, cx| {
-                                shell.new_connection();
-                                cx.notify();
-                            })
-                            .render(cx),
+                        div()
+                            .gap(2.0)
+                            .items_center()
+                            .children(self.services.vault.as_ref().map(|_| {
+                                IconButton::new("master-password", "lock")
+                                    .size(ComponentSize::Sm)
+                                    .on_click(|shell: &mut Self, _, cx| {
+                                        shell.open_vault();
+                                        cx.notify();
+                                    })
+                                    .render(cx)
+                            }))
+                            .child(
+                                IconButton::new("new-connection", "plus")
+                                    .size(ComponentSize::Sm)
+                                    .on_click(|shell: &mut Self, _, cx| {
+                                        shell.new_connection();
+                                        cx.notify();
+                                    })
+                                    .render(cx),
+                            ),
                     ),
             )
             .child(div().flex_1().min_h(0.0).px(6.0).pb(8.0).child(tree))
@@ -676,32 +714,32 @@ impl Shell {
         match key {
             NodeKey::Connection(_) if online => {
                 let mut items = vec![
-                new_editor(String::new()),
-                MenuItem::action("Refresh", move |shell: &mut Self, _| {
-                    shell.refresh_connection(id);
-                })
-                .icon("refresh-cw"),
-                MenuItem::action("Disconnect", move |shell: &mut Self, _| {
-                    shell.services.backend.disconnect(id);
-                })
-                .icon("power"),
-                MenuItem::separator(),
-                copy("Copy name", self.name(id)),
-            ];
+                    new_editor(String::new()),
+                    MenuItem::action("Refresh", move |shell: &mut Self, _| {
+                        shell.refresh_connection(id);
+                    })
+                    .icon("refresh-cw"),
+                    MenuItem::action("Disconnect", move |shell: &mut Self, _| {
+                        shell.services.backend.disconnect(id);
+                    })
+                    .icon("power"),
+                    MenuItem::separator(),
+                    copy("Copy name", self.name(id)),
+                ];
                 items.extend(manage());
                 items
             }
             NodeKey::Connection(_) => {
                 let mut items = vec![
-                MenuItem::action("Connect", move |shell: &mut Self, _| {
-                    shell.connect(id);
-                    let node = shell.tree.connection_node(id);
-                    shell.expand(node);
-                })
-                .icon("plug"),
-                MenuItem::separator(),
-                copy("Copy name", self.name(id)),
-            ];
+                    MenuItem::action("Connect", move |shell: &mut Self, _| {
+                        shell.connect(id);
+                        let node = shell.tree.connection_node(id);
+                        shell.expand(node);
+                    })
+                    .icon("plug"),
+                    MenuItem::separator(),
+                    copy("Copy name", self.name(id)),
+                ];
                 items.extend(manage());
                 items
             }
@@ -709,7 +747,9 @@ impl Shell {
                 new_editor(String::new()),
                 MenuItem::action("Refresh", {
                     let schema = schema.clone();
-                    move |shell: &mut Self, _| shell.services.backend.load_objects(id, schema.clone())
+                    move |shell: &mut Self, _| {
+                        shell.services.backend.load_objects(id, schema.clone())
+                    }
                 })
                 .icon("refresh-cw"),
                 MenuItem::separator(),
@@ -734,7 +774,11 @@ impl Shell {
                 items.push(copy("Copy name", object.name.clone()));
                 items.push(copy(
                     "Copy qualified name",
-                    format!("{}.{}", quote_ident(&object.schema), quote_ident(&object.name)),
+                    format!(
+                        "{}.{}",
+                        quote_ident(&object.schema),
+                        quote_ident(&object.name)
+                    ),
                 ));
                 items
             }
@@ -754,8 +798,15 @@ impl Shell {
                 .rounded(6.0)
                 .flex_shrink_0()
                 .cursor_pointer()
-                .when(active, |e| e.bg(theme.secondary).text_color(theme.foreground))
-                .when(!active, |e| e.hover({ let c = theme.list_hover; move |s| s.bg(c) }))
+                .when(active, |e| {
+                    e.bg(theme.secondary).text_color(theme.foreground)
+                })
+                .when(!active, |e| {
+                    e.hover({
+                        let c = theme.list_hover;
+                        move |s| s.bg(c)
+                    })
+                })
                 .on_click(move |shell: &mut Self, _, cx| {
                     shell.active = index;
                     cx.notify();
@@ -769,7 +820,10 @@ impl Shell {
                         .rounded(4.0)
                         .items_center()
                         .justify_center()
-                        .hover({ let c = theme.accent; move |s| s.bg(c) })
+                        .hover({
+                            let c = theme.accent;
+                            move |s| s.bg(c)
+                        })
                         .on_click(move |shell: &mut Self, _, cx| {
                             shell.close_tab(index);
                             cx.stop_propagation();
@@ -786,7 +840,13 @@ impl Shell {
             .flex_shrink_0()
             .bg(theme.sidebar)
             .text_color(theme.muted_foreground)
-            .child(scroll_x("tabs").flex_1().gap(4.0).items_center().children(tabs))
+            .child(
+                scroll_x("tabs")
+                    .flex_1()
+                    .gap(4.0)
+                    .items_center()
+                    .children(tabs),
+            )
             .child(
                 div()
                     .id("new-tab")
@@ -795,7 +855,10 @@ impl Shell {
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .hover({ let c = theme.list_hover; move |s| s.bg(c) })
+                    .hover({
+                        let c = theme.list_hover;
+                        move |s| s.bg(c)
+                    })
                     .on_click(|shell: &mut Self, _, cx| {
                         shell.open_tab(shell.selected, "");
                         cx.notify();
@@ -888,28 +951,29 @@ impl View for Shell {
                 let toolbar = self.toolbar(cx, tab);
                 let results = self.results(cx, tab);
                 let share = f64::from(self.settings.results_share).clamp(0.1, 0.9) as f32;
-                let split = Splitter::vertical("split-editor", &self.split_editor, |shell: &mut Self| {
-                    &mut shell.split_editor
-                })
-                .panel(
-                    Panel::new(div().size_full().flex_col().child(editor))
-                        .size(PanelSize::Fraction(1.0 - share))
-                        .min(120.0),
-                )
-                .panel(
-                    Panel::new(results)
-                        .size(PanelSize::Fraction(share))
-                        .min(96.0)
-                        .collapsible(),
-                )
-                .on_resize(|shell: &mut Self, sizes, _| {
-                    let total: f32 = sizes.iter().sum();
-                    if sizes.len() == 2 && total > 0.0 && sizes[1] > 1.0 {
-                        shell.settings.results_share = sizes[1] / total;
-                        shell.layout_dirty = true;
-                    }
-                })
-                .render(cx);
+                let split =
+                    Splitter::vertical("split-editor", &self.split_editor, |shell: &mut Self| {
+                        &mut shell.split_editor
+                    })
+                    .panel(
+                        Panel::new(div().size_full().flex_col().child(editor))
+                            .size(PanelSize::Fraction(1.0 - share))
+                            .min(120.0),
+                    )
+                    .panel(
+                        Panel::new(results)
+                            .size(PanelSize::Fraction(share))
+                            .min(96.0)
+                            .collapsible(),
+                    )
+                    .on_resize(|shell: &mut Self, sizes, _| {
+                        let total: f32 = sizes.iter().sum();
+                        if sizes.len() == 2 && total > 0.0 && sizes[1] > 1.0 {
+                            shell.settings.results_share = sizes[1] / total;
+                            shell.layout_dirty = true;
+                        }
+                    })
+                    .render(cx);
                 div()
                     .flex_1()
                     .flex_col()
@@ -934,7 +998,9 @@ impl View for Shell {
         })
         .panel(
             Panel::new(sidebar)
-                .size(PanelSize::Px(self.settings.sidebar_width.clamp(160.0, 520.0)))
+                .size(PanelSize::Px(
+                    self.settings.sidebar_width.clamp(160.0, 520.0),
+                ))
                 .min(160.0)
                 .max(520.0)
                 .collapsible(),
@@ -947,9 +1013,10 @@ impl View for Shell {
             }
         })
         .render(cx);
-        let dialogs = self.connection_dialogs(cx);
-        let toaster = Toaster::new("toasts", &self.toasts, |shell: &mut Self| &mut shell.toasts)
-            .render(cx);
+        let mut dialogs = self.connection_dialogs(cx);
+        dialogs.push(self.vault_dialog(cx));
+        let toaster =
+            Toaster::new("toasts", &self.toasts, |shell: &mut Self| &mut shell.toasts).render(cx);
         div()
             .size_full()
             .bg(theme.background)
@@ -1001,7 +1068,11 @@ impl Shell {
         self.result_grid(tab)?.cell(row, column).map(str::to_owned)
     }
 
-    fn sort_results(&mut self, tab: u64, sort: Option<(usize, higanbana_gpui::components::SortDir)>) {
+    fn sort_results(
+        &mut self,
+        tab: u64,
+        sort: Option<(usize, higanbana_gpui::components::SortDir)>,
+    ) {
         if let Some(Outcome::Rows(grid)) = self
             .tabs
             .iter_mut()
