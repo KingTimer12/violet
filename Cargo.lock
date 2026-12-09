@@ -2390,7 +2390,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 [[package]]
 name = "higanbana-gpui"
 version = "0.1.0"
-source = "git+https://github.com/KingTimer12/higanbana-client?rev=a51616a1692197eba870a0143a9e26d9d4d86b6d#a51616a1692197eba870a0143a9e26d9d4d86b6d"
+source = "git+https://github.com/KingTimer12/higanbana-client?rev=b2faa639b51a40125cd3bd7a298fb4b350fb7e3c#b2faa639b51a40125cd3bd7a298fb4b350fb7e3c"
 dependencies = [
  "higanbana-gpui-sys",
  "naga",
@@ -2398,12 +2398,13 @@ dependencies = [
  "serde_json",
  "taffy",
  "unicode-segmentation",
+ "zeroize",
 ]
 
 [[package]]
 name = "higanbana-gpui-sys"
 version = "0.1.0"
-source = "git+https://github.com/KingTimer12/higanbana-client?rev=a51616a1692197eba870a0143a9e26d9d4d86b6d#a51616a1692197eba870a0143a9e26d9d4d86b6d"
+source = "git+https://github.com/KingTimer12/higanbana-client?rev=b2faa639b51a40125cd3bd7a298fb4b350fb7e3c#b2faa639b51a40125cd3bd7a298fb4b350fb7e3c"
 dependencies = [
  "bindgen",
  "cc",

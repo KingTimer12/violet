@@ -55,6 +55,7 @@ pub fn run(
         min_size: Some(size(880.0, 560.0)),
         resizable: true,
         decorations: Decorations::Native,
+        ..WindowOptions::default()
     };
     app.run(options, shell)?;
     Ok(())
