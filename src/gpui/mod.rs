@@ -63,7 +63,10 @@ pub fn run(
     let settings = read_settings(&dirs);
     let theme = theme::for_choice(settings.theme);
     shortcuts::apply(&settings.shortcuts);
-    let mut app = App::new().theme(theme).icons(icons::set());
+    let mut app = App::new()
+        .theme(theme)
+        .icons(icons::set())
+        .labels(higanbana_gpui::Labels::en());
     for (command, stroke) in keys::bindings() {
         app = app.bind(&stroke, move |shell: &mut Shell, cx| {
             shell.command(command, cx);

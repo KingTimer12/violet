@@ -86,7 +86,7 @@ ureq = { version = "3", default-features = false, features = ["rustls"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 serde_json.workspace = true
 # The new interface (feature `gpui`), replacing egui/eframe/fastframe.
-higanbana-gpui = { git = "https://github.com/KingTimer12/higanbana-client", rev = "b2faa639b51a40125cd3bd7a298fb4b350fb7e3c", optional = true }
+higanbana-gpui = { git = "https://github.com/KingTimer12/higanbana-client", rev = "cfad5a3c654ad53c45e31f5093b91a1c83fe7bd9", optional = true }
 
 [build-dependencies]
 # The Windows executable's icon (build.rs).
