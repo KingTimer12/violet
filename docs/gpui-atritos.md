@@ -122,3 +122,93 @@ Form, Dialog, PasswordInput, Progress/RunTimer e DocumentTabs.
   ali; ao fechar a última, o app abre outra dentro do próprio `on_close`.
 - Sem "não salva": o editor SQL não tem esse conceito; só `loading` (consulta rodando).
 - Atalhos (`bind_keys`: Ctrl+Tab, Cmd+W, Cmd+1..9) não foram ligados.
+
+## F4 (primeira parte)
+
+Atalhos, execução por instrução, plano de execução e saúde do servidor.
+
+### TreeTable / FlameGraph
+
+- **Não usados.** Os rótulos ("Operação", "Custo", "Tempo", "Abrir tudo") são fixos em português e a
+  UI do Violet é em inglês. Também faltam: mais de uma raiz, linhas de detalhe por nó (condições),
+  avisos (`Warning`) e custo/tempo ausentes (`Option`). O plano foi desenhado com `div`s
+  (`plan.rs`). Rótulos configuráveis e um `.detail_lines(..)`/`.badge(..)` permitiriam trocar.
+- O passo sob o mouse no flame graph aparece abaixo do gráfico: `Tooltip` exige um `TooltipState`
+  por barra.
+
+### Atalhos
+
+- **`App::bind` roda antes dos elementos**, então o `ShortcutRecorder` nunca recebe uma combinação já
+  ligada. O app solta todos os atalhos ao abrir o diálogo e religa ao fechar. O recorder poderia
+  suspender o mapa enquanto grava.
+- **`ShortcutRecorder` ignora teclas sem modificador**: F1..F24 não podem ser gravadas (no egui
+  podem). O padrão F5/F4 volta pelo botão de restaurar.
+- **`App::bind` também dispara com um `Dialog` modal aberto**; o app confere `dialog_open()`.
+- **Id do campo de busca do `CodeEditor` é privado.** Abrir a busca por atalho do app exige repetir a
+  derivação (`("code-find", id)`) para focar. Falta um `CodeEditor::find_id(id)`.
+
+### DataGrid
+
+- **Sem `on_select`**: a linha escolhida na saúde do servidor é lida da seleção a cada render.
+
+## F4 (segunda parte)
+
+Catálogo (colunas e chaves estrangeiras), Ask AI e painel do agente. O `Shell` passou a usar o
+`Explorer` do egui como estado do catálogo; a lógica de Ask AI, do protocolo do agente e das
+ferramentas MCP é uma só para as duas interfaces (`Workbench`, em `ui/mcp_flow.rs`).
+
+### ChatPanel
+
+- **Não usado.** Os textos ("Copiar", "Inserir no editor", "Enviar", "Parar", "código") são fixos em
+  português, e a conversa só tem usuário e assistente: faltam chamadas de ferramenta, plano,
+  pensamento e avisos. "Inserir no editor" também aparece em bloco que não é SQL. O painel foi
+  desenhado com `div`s, então perde o markdown e a lista virtualizada. Rótulos configuráveis e uma
+  mensagem com conteúdo próprio (`.entry(|cx| ..)`) permitiriam trocar.
+
+### Texto
+
+- **`text()` não é selecionável.** No egui a resposta podia ser selecionada com o mouse; aqui há só o
+  botão de copiar. Um texto somente leitura exige um `RichTextState` por trecho.
+
+### Atalhos
+
+- **Cmd+Enter no `TextArea` nunca chega** quando a combinação está ligada com `App::bind`. O app
+  desvia o comando para o diálogo de Ask AI enquanto ele está aberto.
+
+### Ícones
+
+- Um nome inexistente não falha nem avisa: o ícone some. Um teste confere os nomes usados.
+
+## F4 (terceira parte)
+
+Scripts salvos (`script_flow`) e histórico de versões (`revisions_flow`). Onde o script é gravado, o
+que se move junto e o diff são os do egui; `gpui/scripts.rs` e `gpui/revisions.rs` só desenham.
+
+### DiffView
+
+- **Não usado.** "Unificado", "Lado a lado", "Expandir tudo" e "linhas iguais (clique para expandir)"
+  são fixos em português; a barra pode ser escondida, a linha recolhida não. O diff foi desenhado com
+  `scroll_xy` e `Axis1D`, sem expandir trechos nem marcar palavras. Rótulos configuráveis permitiriam
+  trocar.
+
+### TreeView
+
+- **Um nó mostra filhos, ou carregando, ou erro.** Uma conexão com falha ainda tem scripts para abrir;
+  a falha virou uma linha própria ao lado deles. Faltam linhas de estado junto dos filhos.
+- **Sem detalhe à direita do nome** (contagem, banco): o banco de um script de outro banco vai no nome.
+
+### Dialog
+
+- **O foco inicial é sempre o botão de fechar.** Focar um campo ao abrir exige um `spawn_timer`, porque
+  o `autofocus` do diálogo roda depois do `cx.focus`. Falta um `.initial_focus(id)`.
+
+### DocumentTabs
+
+- **O menu de contexto da aba não aceita itens do app**: salvar e histórico ficaram no menu "Script" da
+  barra.
+- "Fechar outras" chama `on_close` uma vez por aba; o app junta os vetos numa pergunta só.
+
+### Falta portar
+
+- A F4 está completa. Sem a sessão restaurada, o texto de abas nunca salvas se perde ao fechar a janela,
+  sem pergunta: ela só cobre scripts com arquivo.
