@@ -82,6 +82,12 @@ impl Tracker {
         self.computed = None;
     }
 
+    /// Whether the text last shown stood still and was read.
+    #[cfg(feature = "gpui")]
+    pub fn settled(&self) -> bool {
+        self.fresh
+    }
+
     /// How long until the text counts as settled, while it does not yet.
     pub fn wait(&self, now: Instant) -> Option<Duration> {
         if self.fresh {

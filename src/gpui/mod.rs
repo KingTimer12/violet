@@ -42,6 +42,7 @@ use violet_storage::{AppDirs, SavedScript, ScriptFolder};
 use crate::settings::Settings;
 use crate::ui::Services;
 use crate::ui::action::RunScope;
+use crate::ui::hints_flow;
 use crate::ui::plan_view::View as PlanView;
 use crate::ui::shortcuts::{self, Command};
 use crate::ui::state::{Explorer, Link, Loadable};
@@ -135,6 +136,8 @@ struct Tab {
     plan_runs: Vec<crate::ui::workspace::PlanRun>,
     /// The problems found in the text.
     diagnostics: crate::diagnostics::Tracker,
+    /// Performance hints on the text.
+    hints: crate::ui::hints_flow::Hints,
     /// The step of the flame graph under the mouse.
     flame_hover: Option<Vec<usize>>,
 }
@@ -162,6 +165,7 @@ impl Tab {
             plan_view: PlanView::default(),
             plan_runs: Vec::new(),
             diagnostics: crate::diagnostics::Tracker::default(),
+            hints: crate::ui::hints_flow::Hints::default(),
             flame_hover: None,
         }
     }
@@ -221,6 +225,10 @@ pub struct Shell {
     health: Option<health::Health>,
     health_requests: HashMap<RequestId, (u64, crate::ui::health_flow::Asked)>,
     health_generation: u64,
+    /// Index lists being read for the performance hints, by request.
+    index_requests: HashMap<RequestId, crate::ui::state::RelationKey>,
+    /// A tab was opened: the cursor goes to its editor.
+    focus_editor: bool,
     toasts: Toasts,
     settings: Settings,
     /// Sidebar | main area.
@@ -294,6 +302,8 @@ impl Shell {
             health: None,
             health_requests: HashMap::new(),
             health_generation: 0,
+            index_requests: HashMap::new(),
+            focus_editor: false,
             toasts: Toasts::new().max_visible(4),
             settings,
             split_main: SplitterState::default(),
@@ -356,6 +366,9 @@ impl Shell {
         self.ai_step(cx);
         self.schedule_session(cx);
         self.schedule_problems(cx);
+        if let Some(editor) = self.editor_to_focus() {
+            cx.focus(editor);
+        }
         cx.notify();
     }
 
@@ -472,6 +485,10 @@ impl Shell {
             Event::QueryFinished { request, result } => {
                 if let Some((generation, asked)) = self.health_requests.remove(&request) {
                     self.health_answered(generation, asked, result);
+                    return;
+                }
+                if let Some(table) = self.index_requests.remove(&request) {
+                    hints_flow::store_indexes(&mut self.explorer, table, &result);
                     return;
                 }
                 if let Some((connection, sent)) = self.explains.remove(&request)
@@ -678,7 +695,18 @@ impl Shell {
         self.tabs.push(Tab::new(id, title, connection, sql));
         self.doc_tabs.open(id);
         self.resync_tabs();
+        // Only an event can move the focus.
+        self.focus_editor = true;
+        (self.wake)();
         id
+    }
+
+    /// The editor of a tab just opened, once: where the cursor goes, unless
+    /// a dialog has it.
+    fn editor_to_focus(&mut self) -> Option<higanbana_gpui::ElementId> {
+        let asked = std::mem::take(&mut self.focus_editor);
+        let tab = self.tabs.get(self.active)?;
+        (asked && !self.dialog_open()).then(|| ("editor", tab.id as usize).into())
     }
 
     /// Closes a tab, whatever its script holds; `ask_close` asks first.

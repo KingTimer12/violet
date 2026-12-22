@@ -155,7 +155,7 @@ pub fn bindings() -> impl Iterator<Item = (Command, String)> {
 
 impl Shell {
     /// Whether a dialog is over the window: shortcuts then do nothing.
-    fn dialog_open(&self) -> bool {
+    pub(super) fn dialog_open(&self) -> bool {
         self.connection.open
             || self.vault.open
             || self.keys.open

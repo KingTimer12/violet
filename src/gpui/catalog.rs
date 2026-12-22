@@ -70,6 +70,8 @@ impl Shell {
     /// something needs them.
     pub(super) fn refresh_connection(&mut self, id: ConnectionId) {
         self.explorer.columns.retain(|(owner, ..), _| *owner != id);
+        self.explorer.indexes.retain(|(owner, ..), _| *owner != id);
+        self.explorer.hint_rev += 1;
         self.explorer
             .foreign_keys
             .retain(|(owner, _), _| *owner != id);

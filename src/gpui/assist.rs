@@ -17,9 +17,11 @@ use violet_core::{ConnectionId, Language, SqlDialect};
 
 use super::session::Pending;
 use super::{Shell, Tab};
-use crate::completion::{Completion, History, Item, Kind};
+use crate::completion::{Completion, History, Item, Kind, Need};
 use crate::diagnostics::{self, Diagnostic, Severity};
+use crate::hints::Hint;
 use crate::ui::assist::{Assist, Source, lists_after_edit};
+use crate::ui::hints_flow::request_indexes;
 use crate::ui::workspace::error_offset;
 
 /// The list on show, as completion made it.
@@ -283,7 +285,8 @@ impl Shell {
     }
 
     /// The problems to mark in a tab: where its last run failed, then what
-    /// was found reading it, less what the cursor is in the middle of.
+    /// was found reading it, less what the cursor is in the middle of, then
+    /// what may be slow.
     pub(super) fn marks(&self, tab: &Tab) -> Vec<Mark> {
         let caret = tab.editor.caret();
         let found = self
@@ -298,7 +301,15 @@ impl Shell {
                 };
                 Mark::new(problem.range.clone(), level, problem.message.clone())
             });
-        run_error(tab).into_iter().chain(found).collect()
+        let hints = self.hints(tab).iter().take(200).map(|hint| {
+            let message = format!("{}: {}", hint.kind.label(), hint.message);
+            Mark::new(hint.range.clone(), Level::Info, message)
+        });
+        run_error(tab)
+            .into_iter()
+            .chain(found)
+            .chain(hints)
+            .collect()
     }
 
     // ---- each frame ---------------------------------------------------
@@ -308,6 +319,7 @@ impl Shell {
     pub(super) fn assist_step(&mut self) {
         self.refresh_list();
         self.find_problems();
+        self.find_hints();
     }
 
     fn refresh_list(&mut self) {
@@ -378,6 +390,43 @@ impl Shell {
         }
     }
 
+    /// Makes the active text's performance hints again once it stands still,
+    /// and loads the indexes and columns they lack.
+    fn find_hints(&mut self) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let Some(connection) = self.assisted(tab) else {
+            return;
+        };
+        if self.tab_language(tab) != Language::Sql || !tab.diagnostics.settled() {
+            return;
+        }
+        let family = self.family(connection);
+        let tab = &mut self.tabs[self.active];
+        let lacking = tab
+            .hints
+            .refresh(tab.editor.text(), connection, &self.explorer, family);
+        for table in lacking {
+            if let Some(request) =
+                request_indexes(&self.services.backend, &mut self.explorer, family, &table)
+            {
+                self.index_requests.insert(request, table.clone());
+            }
+            let (_, schema, name) = table;
+            self.load_needs(connection, vec![Need::Columns(schema, name)]);
+        }
+    }
+
+    /// The performance hints on a tab's text as it stands.
+    fn hints<'a>(&self, tab: &'a Tab) -> &'a [Hint] {
+        if self.tab_language(tab) == Language::Sql && self.online(self.assisted(tab)) {
+            tab.hints.on(tab.editor.text())
+        } else {
+            &[]
+        }
+    }
+
     /// Starts the timer a frame asked for.
     pub(super) fn schedule_problems(&mut self, cx: &mut EventCx) {
         if self.assist.timer != Pending::Asked {
@@ -405,6 +454,7 @@ impl Shell {
                 | Event::Objects { .. }
                 | Event::Columns { .. }
         ) {
+            self.explorer.hint_rev += 1;
             for tab in &mut self.tabs {
                 tab.diagnostics.expire();
             }

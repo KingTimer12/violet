@@ -243,7 +243,11 @@ linguagem está em `ui/assist.rs`, usado pelas duas interfaces.
 - **O item escolhido não volta ao primeiro** quando a palavra cresce; o app chama
   `completion_select(0)` no `on_change`.
 
+- **O tooltip de um `Diagnostic` só tem a mensagem**: ele vence o `.hover(..)` do app, então o tipo da dica
+  de desempenho vai no começo do texto. Um `detail` como o do `HoverInfo` resolveria.
+- **Sem foco pelo `render` nem por quem não tem `EventCx`**: para uma aba nova receber o cursor, o app
+  marca o pedido, acorda pela `Mailbox` e foca no evento.
+
 ### Falta portar
 
-- Dicas de desempenho (`hints_flow`), que dependem de ler os índices das tabelas.
 - Realce de Redis e MongoDB: o editor ainda usa o léxico de SQL nas três linguagens.

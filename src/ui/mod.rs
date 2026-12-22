@@ -20,7 +20,7 @@ mod editor;
 mod export_flow;
 mod fonts;
 pub(crate) mod health_flow;
-mod hints_flow;
+pub(crate) mod hints_flow;
 mod history;
 pub mod icons;
 mod key_flow;
@@ -896,7 +896,7 @@ impl VioletApp {
                     return;
                 }
                 if let Some(table) = self.index_requests.remove(&request) {
-                    self.indexes_read(table, &result);
+                    hints_flow::store_indexes(&mut self.explorer, table, &result);
                     return;
                 }
                 if let Some(connection) = self.ping_requests.remove(&request) {

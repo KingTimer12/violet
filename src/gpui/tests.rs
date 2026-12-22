@@ -1002,3 +1002,117 @@ fn a_click_in_the_editor_takes_the_typing() {
     assert!(tree.char_input('x', shell, &mut cx));
     assert_eq!(shell.tabs[shell.active].editor.text(), "x");
 }
+
+#[test]
+fn slow_filters_are_hinted_once_the_indexes_arrive() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    connect(shell, id);
+    let text = "SELECT * FROM orders WHERE total = 1;\n";
+    shell.open_tab(Some(id), text);
+    let active = shell.active;
+    shell.tabs[active].editor.set_caret(text.len(), false);
+    draw(shell);
+    assert!(shell.index_requests.is_empty(), "the text still moves");
+    std::thread::sleep(crate::diagnostics::Tracker::SETTLE);
+    draw(shell);
+    // Asked for once, however many frames are drawn.
+    let key = (id, "public".to_owned(), "orders".to_owned());
+    assert_eq!(shell.index_requests.len(), 1);
+    assert!(shell.explorer.indexes[&key].is_loading());
+    assert!(shell.explorer.columns[&key].is_loading());
+    assert!(shell.marks(&shell.tabs[active]).is_empty());
+
+    let indexes = |column: &str| {
+        let mut set = violet_core::ResultSet::default();
+        set.rows.push([Some("orders_index"), Some(column)]);
+        violet_core::QueryOutput {
+            sets: vec![set],
+            ..Default::default()
+        }
+    };
+    let request = *shell.index_requests.keys().next().expect("a request");
+    columns_arrive(shell, id);
+    shell.handle(Event::QueryFinished {
+        request,
+        result: Ok(indexes("id")),
+    });
+    draw(shell);
+    let marks = shell.marks(&shell.tabs[active]);
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    assert_eq!(&text[marks[0].range.clone()], "total");
+    assert!(marks[0].message.starts_with("No index: "), "{marks:?}");
+    assert_eq!(marks[0].severity, higanbana_gpui::code::Severity::Info);
+
+    // Another text is not marked with this one's hints.
+    type_in(shell, "x");
+    assert!(shell.marks(&shell.tabs[active]).is_empty());
+    type_in(shell, text);
+
+    // The catalog read again, the indexes are too: now one serves.
+    shell.refresh_connection(id);
+    draw(shell);
+    std::thread::sleep(crate::diagnostics::Tracker::SETTLE);
+    draw(shell);
+    let request = *shell.index_requests.keys().next().expect("a request");
+    columns_arrive(shell, id);
+    shell.handle(Event::QueryFinished {
+        request,
+        result: Ok(indexes("total")),
+    });
+    draw(shell);
+    assert!(shell.marks(&shell.tabs[active]).is_empty());
+
+    // An answer that comes after the connection closed is dropped.
+    let shell = &mut fixture.shell;
+    shell.explorer.forget(id);
+    crate::ui::hints_flow::store_indexes(&mut shell.explorer, key.clone(), &Ok(indexes("id")));
+    assert!(!shell.explorer.indexes.contains_key(&key));
+}
+
+#[test]
+fn a_big_table_read_whole_is_hinted() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    connect(shell, id);
+    let mut big = table("orders");
+    big.estimated_rows = Some(crate::hints::LARGE_ROWS);
+    shell.handle(Event::Objects {
+        id,
+        schema: "public".into(),
+        result: Ok(vec![big]),
+    });
+    shell.open_tab(Some(id), "SELECT * FROM orders;\n");
+    let active = shell.active;
+    draw(shell);
+    std::thread::sleep(crate::diagnostics::Tracker::SETTLE);
+    draw(shell);
+    let marks = shell.marks(&shell.tabs[active]);
+    let told: Vec<_> = marks
+        .iter()
+        .map(|mark| mark.message.split(':').next().unwrap_or_default())
+        .collect();
+    assert_eq!(marks.len(), 2, "{told:?}");
+    assert_eq!(told[0], "No LIMIT");
+}
+
+#[test]
+fn a_new_tab_takes_the_cursor() {
+    let mut fixture = fixture();
+    let shell = &mut fixture.shell;
+    shell.editor_to_focus();
+    let tab = shell.open_tab(None, "");
+    let editor = shell.editor_to_focus().expect("the new editor");
+    assert_eq!(editor, ("editor", tab as usize).into());
+    let mut tree = draw(shell);
+    tree.focus(editor);
+    assert!(tree.char_input('x', shell, &mut EventCx::default()));
+    assert_eq!(shell.tabs[shell.active].editor.text(), "x");
+    // Once only, and never from under a dialog.
+    assert!(shell.editor_to_focus().is_none());
+    shell.open_tab(None, "");
+    shell.connection.open = true;
+    assert!(shell.editor_to_focus().is_none());
+}
