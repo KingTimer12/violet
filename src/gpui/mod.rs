@@ -14,6 +14,7 @@ mod plan;
 mod revisions;
 mod run;
 mod scripts;
+mod session;
 mod theme;
 mod tasks;
 #[cfg(test)]
@@ -193,6 +194,8 @@ pub struct Shell {
     close_confirm: Option<scripts::CloseConfirm>,
     /// A script's earlier versions, always there.
     revisions: revisions::RevisionsDialog,
+    /// What of the open editors is on disk.
+    session: session::SessionWatch,
     /// Runs by request, to find their tab.
     requests: HashMap<RequestId, u64>,
     /// Tabs waiting for their connection to open before they run.
@@ -273,6 +276,7 @@ impl Shell {
             script_prompt: scripts::ScriptPrompt::default(),
             close_confirm: None,
             revisions: revisions::RevisionsDialog::default(),
+            session: session::SessionWatch::default(),
             requests: HashMap::new(),
             queued: HashMap::new(),
             explains: HashMap::new(),
@@ -307,6 +311,7 @@ impl Shell {
             runs: Vec::new(),
             task_log: None,
         };
+        shell.restore_session();
         shell.reload_scripts();
         if shell
             .services
@@ -316,7 +321,6 @@ impl Shell {
         {
             shell.vault = VaultDialog::unlocking();
         }
-        shell.open_tab(selected, "");
         shell
     }
 
@@ -342,6 +346,7 @@ impl Shell {
         }
         self.poll_agent(cx);
         self.ai_step(cx);
+        self.schedule_session(cx);
         cx.notify();
     }
 
@@ -631,10 +636,15 @@ impl Shell {
     fn open_tab(&mut self, connection: Option<ConnectionId>, sql: &str) -> u64 {
         let id = self.next_tab;
         self.next_tab += 1;
-        let title = match connection {
-            Some(connection) => format!("{} · {id}", self.name(connection)),
-            None => format!("Query {id}"),
-        };
+        // Editors of the last session keep the numbers they had.
+        let name = connection.map(|connection| self.name(connection));
+        let title = (id..)
+            .map(|number| match &name {
+                Some(name) => format!("{name} · {number}"),
+                None => format!("Query {number}"),
+            })
+            .find(|title| !self.tabs.iter().any(|tab| tab.title == *title))
+            .unwrap_or_default();
         self.tabs.push(Tab::new(id, title, connection, sql));
         self.doc_tabs.open(id);
         self.resync_tabs();
@@ -1295,6 +1305,7 @@ impl View for Shell {
         };
 
         self.save_layout();
+        self.watch_session();
         let main = div()
             .size_full()
             .flex_col()

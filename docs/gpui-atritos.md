@@ -210,5 +210,16 @@ que se move junto e o diff são os do egui; `gpui/scripts.rs` e `gpui/revisions.
 
 ### Falta portar
 
-- A F4 está completa. Sem a sessão restaurada, o texto de abas nunca salvas se perde ao fechar a janela,
-  sem pergunta: ela só cobre scripts com arquivo.
+- A F4 está completa. A sessão foi portada depois (abaixo).
+
+## Sessão
+
+As abas abertas e o texto delas, em `gpui/session.rs`, no mesmo `session.json` do egui: gravadas 2 s
+depois de uma mudança e ao fechar a janela.
+
+### View e EventCx
+
+- **`RenderCx` não cria timer.** Quem percebe a mudança é o `render`, porque ela pode vir do editor, das
+  abas ou de um comando; ele acorda o app pela `Mailbox`, e só o evento chama `spawn_timer`. Um
+  `cx.defer(..)` no `RenderCx` ou um `View::after_event` evitaria a volta.
+- **`cx.quit()` não passa por `on_close`**: todo caminho que encerra tem de gravar a sessão antes.

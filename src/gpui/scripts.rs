@@ -133,7 +133,9 @@ impl Shell {
             .map(|tab| tab.id)
             .collect();
         if tabs.is_empty() {
-            return true;
+            let closes = self.keep_session(false);
+            cx.notify();
+            return closes;
         }
         self.close_confirm = Some(CloseConfirm { tabs, quit: true });
         cx.notify();
@@ -156,8 +158,11 @@ impl Shell {
                 self.close_tab_id(*id);
             }
         }
+        // Discarded, the editors reopen next time as their files are.
+        let discard = matches!(answer, CloseAnswer::Discard);
         if confirm.quit
-            && (matches!(answer, CloseAnswer::Discard) || !self.tabs.iter().any(Tab::unsaved))
+            && (discard || !self.tabs.iter().any(Tab::unsaved))
+            && self.keep_session(discard)
         {
             cx.quit();
         }

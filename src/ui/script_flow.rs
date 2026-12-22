@@ -541,11 +541,8 @@ impl VioletApp {
             .filter_map(|tab| Some((tab.id, tab.file.as_ref()?.path.clone())))
             .collect();
         for (tab_id, path) in files {
-            let saved = scripts::read(&path).ok();
-            let connection = self
-                .scripts
-                .locate(&path)
-                .and_then(|saved| self.database_session(saved.connection, &saved.database));
+            let (saved, connection) =
+                reattach(&self.scripts, &self.profiles, &mut self.explorer, &path);
             let Some(tab) = self.workspace.get_mut(tab_id) else {
                 continue;
             };
@@ -609,6 +606,20 @@ pub(crate) fn database_session(
         explorer.opened.insert(id, (parent, database.to_owned()));
         id
     }))
+}
+
+/// What the file of a restored editor holds, `None` when it is gone, and
+/// the session of its database when it is in the scripts folder.
+pub(crate) fn reattach(
+    store: &ScriptStore,
+    profiles: &ProfileService,
+    explorer: &mut Explorer,
+    path: &Path,
+) -> (Option<String>, Option<ConnectionId>) {
+    let session = store
+        .locate(path)
+        .and_then(|saved| database_session(profiles, explorer, saved.connection, &saved.database));
+    (scripts::read(path).ok(), session)
 }
 
 /// `connection · database`, as the user knows them.

@@ -45,7 +45,22 @@ pub(super) fn fixture() -> Fixture {
         std::process::id(),
         COUNT.fetch_add(1, Ordering::Relaxed)
     ));
-    let dirs = AppDirs::at(&root);
+    let mut services = services(&root);
+    let mut profile = ConnectionProfile::new(violet_core::DriverId::new("postgres"), 5432);
+    profile.name = "Shop".into();
+    profile.database = "shop".into();
+    let id = profile.id;
+    services.profiles.upsert(profile, None).expect("it saves");
+    Fixture {
+        shell: Shell::new(services, Settings::default(), Arc::new(|| {})),
+        id,
+        root,
+    }
+}
+
+/// What a launch on the files of `root` starts with.
+fn services(root: &std::path::Path) -> Services {
+    let dirs = AppDirs::at(root);
     let project = dirs.project(None);
     let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
     let wasm = violet_wasm::Runtime::new(None).expect("a wasm runtime");
@@ -59,12 +74,8 @@ pub(super) fn fixture() -> Fixture {
     )
     .expect("a backend");
     let repository = violet_storage::JsonProfileRepository::new(&project.profiles_file);
-    let (mut profiles, _) = violet_app::ProfileService::load(Arc::new(repository), secrets);
-    let mut profile = ConnectionProfile::new(violet_core::DriverId::new("postgres"), 5432);
-    profile.name = "Shop".into();
-    let id = profile.id;
-    profiles.upsert(profile, None).expect("it saves");
-    let services = Services {
+    let (profiles, _) = violet_app::ProfileService::load(Arc::new(repository), secrets);
+    Services {
         backend,
         profiles,
         settings: JsonFile::new(dirs.settings_file()),
@@ -79,12 +90,13 @@ pub(super) fn fixture() -> Fixture {
         updates: None,
         update_receipt: None,
         vault: None,
-    };
-    Fixture {
-        shell: Shell::new(services, Settings::default(), Arc::new(|| {})),
-        id,
-        root,
     }
+}
+
+/// Violet opened again on the same files.
+fn relaunch(fixture: &Fixture) -> Shell {
+    let services = services(&fixture.root);
+    Shell::new(services, Settings::default(), Arc::new(|| {}))
 }
 
 fn table(name: &str) -> DbObject {
@@ -607,6 +619,120 @@ fn an_earlier_version_is_shown_commented_and_restored() {
     );
     assert!(tab.editor.undo());
     assert_eq!(tab.editor.text(), "SELECT 2;\n-- same");
+}
+
+#[test]
+fn the_open_editors_come_back() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    connect(&mut fixture.shell, id);
+    type_in(&mut fixture.shell, "SELECT 1;");
+    let path = save_as(&mut fixture.shell, "report", "");
+    type_in(&mut fixture.shell, "SELECT 2;");
+    let shell = &mut fixture.shell;
+    shell.open_tab(Some(id), "never saved");
+    let last = shell.open_tab(None, "third");
+    let first = shell.tabs[0].id;
+    shell.doc_tabs.select(first);
+    shell.resync_tabs();
+    assert!(shell.keep_session(false));
+
+    let again = relaunch(&fixture);
+    let texts: Vec<_> = again.tabs.iter().map(|tab| tab.editor.text()).collect();
+    assert_eq!(texts, ["SELECT 2;", "never saved", "third"]);
+    assert_eq!(again.active, 0);
+    let titles =
+        |shell: &Shell| -> Vec<String> { shell.tabs.iter().map(|tab| tab.title.clone()).collect() };
+    assert_eq!(titles(&again), titles(&fixture.shell));
+    // The script still knows its file, and that it differs from it.
+    let file = again.tabs[0].file.as_ref().expect("a file");
+    assert_eq!((&file.path, file.saved.as_str()), (&path, "SELECT 1;"));
+    assert!(again.tabs[0].unsaved());
+    assert_eq!(again.tabs[0].connection, Some(id));
+    assert_eq!((again.selected, again.tabs[2].connection), (Some(id), None));
+
+    // A new editor takes no title in use.
+    fixture.shell.close_tab_id(first);
+    fixture.shell.close_tab_id(last);
+    assert!(fixture.shell.keep_session(false));
+    let mut again = relaunch(&fixture);
+    again.open_tab(Some(id), "");
+    let names = titles(&again);
+    assert_ne!(names[0], names[1]);
+
+    // The script's file is gone: its text stays, with no file.
+    let shell = &mut fixture.shell;
+    shell.open_script(path.clone());
+    type_in(shell, "only here");
+    assert!(shell.keep_session(false));
+    std::fs::remove_file(&path).expect("it was there");
+    let again = relaunch(&fixture);
+    let tab = &again.tabs[again.active];
+    assert_eq!((tab.editor.text(), tab.file.is_none()), ("only here", true));
+}
+
+#[test]
+fn changes_not_saved_can_be_dropped_on_closing() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    connect(&mut fixture.shell, id);
+    type_in(&mut fixture.shell, "SELECT 1;");
+    save_as(&mut fixture.shell, "report", "");
+    type_in(&mut fixture.shell, "SELECT 2;");
+    let shell = &mut fixture.shell;
+    shell.open_tab(None, "never saved");
+    let mut cx = EventCx::default();
+    assert!(!shell.closes_window(&mut cx));
+    shell.answer_close(super::scripts::CloseAnswer::Discard, &mut cx);
+    let again = relaunch(&fixture);
+    let texts: Vec<_> = again.tabs.iter().map(|tab| tab.editor.text()).collect();
+    assert_eq!(texts, ["SELECT 1;", "never saved"]);
+}
+
+#[test]
+fn an_edit_asks_for_one_write() {
+    use super::session::Pending;
+    let mut fixture = fixture();
+    let shell = &mut fixture.shell;
+    draw(shell);
+    assert_eq!(shell.session.pending, Pending::None);
+    type_in(shell, "SELECT 1;");
+    draw(shell);
+    assert_eq!(shell.session.pending, Pending::Asked);
+    let mut cx = EventCx::default();
+    shell.schedule_session(&mut cx);
+    draw(shell);
+    assert_eq!(shell.session.pending, Pending::Waiting);
+    assert!(shell.keep_session(false));
+    let kept = shell.services.session.read().expect("it reads");
+    assert_eq!(kept.expect("a session").tabs[0].sql, "SELECT 1;");
+}
+
+#[test]
+fn editors_that_cannot_be_kept_hold_the_window_once() {
+    let mut fixture = fixture();
+    let shell = &mut fixture.shell;
+    type_in(shell, "only here");
+    // A folder where the file goes: it cannot be replaced.
+    let path = shell.services.session.path().to_owned();
+    std::fs::create_dir_all(path.join("in the way")).expect("a folder");
+    let mut cx = EventCx::default();
+    assert!(!shell.closes_window(&mut cx));
+    assert!(shell.closes_window(&mut cx));
+}
+
+#[test]
+fn a_session_that_cannot_be_read_is_set_aside() {
+    let fixture = fixture();
+    let path = fixture.shell.services.session.path().to_owned();
+    std::fs::create_dir_all(path.parent().expect("a folder")).expect("a folder");
+    std::fs::write(&path, "{ not json").expect("it writes");
+    let mut again = relaunch(&fixture);
+    assert_eq!(again.tabs.len(), 1);
+    type_in(&mut again, "new");
+    assert!(again.keep_session(false));
+    let aside = std::fs::read_to_string(path.with_extension("broken.json"));
+    assert_eq!(aside.expect("a copy"), "{ not json");
 }
 
 #[test]
