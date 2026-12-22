@@ -9,7 +9,7 @@ use higanbana_gpui::prelude::*;
 use violet_core::{ConnectionId, ConnectionProfile, DbObject, Language};
 
 use super::{Shell, error_toast};
-use crate::completion::Need;
+use crate::completion::{self, Need};
 use crate::ui::mcp_flow::{EditorText, Workbench};
 use crate::ui::state::{Explorer, LoadKey, Loadable};
 
@@ -73,6 +73,11 @@ impl Shell {
         self.explorer
             .foreign_keys
             .retain(|(owner, _), _| *owner != id);
+        // Keys list again when the editor asks for them.
+        self.explorer.keys.retain(|(owner, _), _| *owner != id);
+        self.explorer
+            .key_matches
+            .retain(|(owner, ..), _| *owner != id);
         self.services.backend.load_schemas(id);
         let listed: Vec<String> = self
             .explorer
@@ -112,8 +117,28 @@ impl Shell {
                         self.services.backend.load_foreign_keys(id, schema);
                     }
                 }
-                // Only completion asks for keys, and it is not here yet.
-                Need::Keys(_) | Need::KeysMatching(..) => {}
+                Need::Keys(schema) => {
+                    let keys = self.explorer.keys.entry((id, schema.clone())).or_default();
+                    if !keys.listed && !keys.loading {
+                        keys.loading = true;
+                        let glob = keys.glob();
+                        self.services.backend.load_entries(id, schema, glob, None);
+                    }
+                }
+                Need::KeysMatching(schema, prefix) => {
+                    let key = (id, schema.clone(), prefix.clone());
+                    if let Entry::Vacant(entry) = self.explorer.key_matches.entry(key) {
+                        entry.insert(Loadable::Loading);
+                        let glob = completion::key_glob(&prefix);
+                        self.services.backend.match_keys(
+                            id,
+                            schema,
+                            prefix,
+                            glob,
+                            completion::KEY_LOOKUP,
+                        );
+                    }
+                }
             }
         }
     }

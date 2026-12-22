@@ -292,17 +292,26 @@ impl QueryTab {
         let Some(Outcome::Failed { error, executed }) = &self.outcome else {
             return None;
         };
-        let position = usize::try_from(error.position?).ok()?;
-        let mut chars = executed.sql.char_indices().skip(executed.shift);
-        let start = chars
-            .clone()
-            .next()
-            .map_or(executed.sql.len(), |(at, _)| at);
-        let within = chars
-            .nth(position.saturating_sub(executed.shift + 1))
-            .map_or(executed.sql.len(), |(at, _)| at);
-        Some(executed.offset + within.max(start) - start)
+        error_offset(
+            &executed.sql,
+            executed.shift,
+            executed.offset,
+            error.position?,
+        )
     }
+}
+
+/// Where the server's `position` of an error is in the editor: `sql` was
+/// sent, `shift` characters of it Violet's, and the rest starts at byte
+/// `offset` of the text.
+pub(crate) fn error_offset(sql: &str, shift: usize, offset: usize, position: u32) -> Option<usize> {
+    let position = usize::try_from(position).ok()?;
+    let mut chars = sql.char_indices().skip(shift);
+    let start = chars.clone().next().map_or(sql.len(), |(at, _)| at);
+    let within = chars
+        .nth(position.saturating_sub(shift + 1))
+        .map_or(sql.len(), |(at, _)| at);
+    Some(offset + within.max(start) - start)
 }
 
 /// The SQL editors open when Violet closed, to open them again.

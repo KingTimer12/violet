@@ -735,6 +735,245 @@ fn a_session_that_cannot_be_read_is_set_aside() {
     assert_eq!(aside.expect("a copy"), "{ not json");
 }
 
+/// The active editor under the keyboard: keys go through the window's tree.
+struct Typist<'a> {
+    shell: &'a mut Shell,
+    tree: Tree<Shell>,
+    cx: EventCx,
+}
+
+impl<'a> Typist<'a> {
+    fn new(shell: &'a mut Shell) -> Self {
+        let mut typist = Self {
+            tree: draw(shell),
+            shell,
+            cx: EventCx::default(),
+        };
+        typist.draw();
+        typist
+    }
+
+    fn draw(&mut self) {
+        self.tree = draw(self.shell);
+        let id = self.shell.tabs[self.shell.active].id;
+        let editor = higanbana_gpui::ElementId::from(("editor", id as usize));
+        self.tree.focus(editor);
+    }
+
+    fn write(&mut self, text: &str) {
+        for c in text.chars() {
+            assert!(self.tree.char_input(c, self.shell, &mut self.cx));
+            self.draw();
+        }
+    }
+
+    fn press(&mut self, stroke: &str) {
+        let stroke = higanbana_gpui::Keystroke::parse(stroke).expect("a stroke");
+        let event = higanbana_gpui::KeyEvent {
+            key: stroke.key,
+            mods: higanbana_gpui::Modifiers {
+                ctrl: stroke.ctrl,
+                shift: stroke.shift,
+                alt: stroke.alt,
+                ..Default::default()
+            },
+            repeat: false,
+        };
+        self.tree.key_down(&event, self.shell, &mut self.cx);
+        self.draw();
+    }
+
+    fn list(&self) -> Vec<String> {
+        let editor = &self.shell.tabs[self.shell.active].editor;
+        editor
+            .completion_items()
+            .map(|(item, ..)| item.label.clone())
+            .collect()
+    }
+
+    fn text(&self) -> &str {
+        self.shell.tabs[self.shell.active].editor.text()
+    }
+}
+
+fn column(name: &str) -> ColumnInfo {
+    ColumnInfo {
+        name: name.into(),
+        data_type: "integer".into(),
+        nullable: false,
+        default: None,
+        primary_key: false,
+        comment: None,
+    }
+}
+
+fn columns_arrive(shell: &mut Shell, id: ConnectionId) {
+    let event = Event::Columns {
+        id,
+        schema: "public".into(),
+        relation: "orders".into(),
+        result: Ok(vec![column("id"), column("total")]),
+    };
+    shell.catalog_moved(&event);
+    shell.handle(event);
+}
+
+#[test]
+fn the_list_follows_the_typing_and_the_catalog() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    connect(&mut fixture.shell, id);
+    let mut typist = Typist::new(&mut fixture.shell);
+    // A table goes after `FROM `: the list opens by itself.
+    typist.write("SELECT * FROM ");
+    assert!(
+        typist.list().contains(&"orders o".to_owned()),
+        "{:?}",
+        typist.list()
+    );
+    typist.write("or");
+    assert_eq!(typist.list()[0], "orders o");
+    typist.press("enter");
+    assert!(
+        typist.text().starts_with("SELECT * FROM orders o"),
+        "{}",
+        typist.text()
+    );
+    assert!(typist.list().is_empty());
+
+    // The columns are not loaded: they are asked for, and come in.
+    let end = typist.text().len();
+    let active = typist.shell.active;
+    typist.shell.tabs[active].editor.set_caret(end, false);
+    typist.write(" WHERE o.");
+    assert!(typist.shell.tabs[active].editor.completion_loading());
+    let key = (id, "public".to_owned(), "orders".to_owned());
+    assert!(typist.shell.explorer.columns[&key].is_loading());
+    columns_arrive(typist.shell, id);
+    typist.draw();
+    assert!(
+        typist.list().contains(&"total".to_owned()),
+        "{:?}",
+        typist.list()
+    );
+    assert!(!typist.shell.tabs[active].editor.completion_loading());
+    // The choice goes back to the best match as the word grows.
+    typist.press("down");
+    typist.write("to");
+    assert_eq!(typist.list(), ["total"]);
+    typist.press("tab");
+    assert!(
+        typist.text().ends_with("WHERE o.total"),
+        "{}",
+        typist.text()
+    );
+
+    // Nothing in a string; Escape closes, Ctrl+Space opens.
+    typist.write(" = 1 AN");
+    assert!(!typist.list().is_empty());
+    typist.press("escape");
+    assert!(typist.list().is_empty());
+    typist.press("ctrl-space");
+    assert!(typist.list().contains(&"AND".to_owned()));
+    typist.press("escape");
+    typist.write("D 'or");
+    assert!(typist.list().is_empty());
+}
+
+#[test]
+fn what_was_accepted_comes_first() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    connect(&mut fixture.shell, id);
+    let mut typist = Typist::new(&mut fixture.shell);
+    typist.write("s");
+    let before = typist.list();
+    typist.press("down");
+    typist.press("enter");
+    typist.shell.open_tab(Some(id), "");
+    typist.draw();
+    typist.write("s");
+    assert_eq!(typist.list()[0], before[1], "{before:?}");
+}
+
+#[test]
+fn insert_columns_fit_inside_the_closed_parenthesis() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    connect(&mut fixture.shell, id);
+    columns_arrive(&mut fixture.shell, id);
+    let mut typist = Typist::new(&mut fixture.shell);
+    typist.write("INSERT INTO orders (");
+    assert_eq!(typist.text(), "INSERT INTO orders ()");
+    assert!(!typist.list().is_empty());
+    typist.press("enter");
+    let (open, close) = (
+        typist.text().matches('(').count(),
+        typist.text().matches(')').count(),
+    );
+    assert_eq!(open, close, "{}", typist.text());
+}
+
+#[test]
+fn problems_are_marked_once_the_text_stands_still() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    connect(shell, id);
+    shell.open_tab(Some(id), "SELECT * FROM nope;\n");
+    let active = shell.active;
+    draw(shell);
+    assert!(shell.marks(&shell.tabs[active]).is_empty());
+    std::thread::sleep(crate::diagnostics::Tracker::SETTLE);
+    draw(shell);
+    let marks = shell.marks(&shell.tabs[active]);
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    assert_eq!(marks[0].range, 14..18);
+    let tab = shell.tabs[active].id;
+    let text = "SELECT * FROM nope;\n";
+    let hover = shell.hover(tab, text, 15).expect("a tooltip");
+    assert_eq!(hover.title, marks[0].message);
+    // The one the cursor is in is left alone, but still told.
+    shell.tabs[active].editor.set_caret(16, false);
+    assert!(shell.marks(&shell.tabs[active]).is_empty());
+    assert!(shell.hover(tab, text, 15).is_some());
+    shell.tabs[active].editor.set_caret(0, false);
+    // The table is there after all.
+    let event = Event::Objects {
+        id,
+        schema: "public".into(),
+        result: Ok(vec![table("orders"), table("nope")]),
+    };
+    shell.catalog_moved(&event);
+    shell.handle(event);
+    draw(shell);
+    assert!(shell.marks(&shell.tabs[active]).is_empty());
+}
+
+#[test]
+fn a_failed_run_marks_where_it_failed() {
+    let mut fixture = fixture();
+    let shell = &mut fixture.shell;
+    let active = shell.active;
+    type_in(shell, "-- é\nSELECT nope;");
+    let tab = &mut shell.tabs[active];
+    tab.origin = (6, "SELECT nope;".into());
+    tab.sent = "EXPLAIN SELECT nope".into();
+    let mut error = DbError::new(ErrorKind::Query, "no such column");
+    error.position = Some(16);
+    tab.outcome = Some(Outcome::Failed(error));
+    let marks = shell.marks(&shell.tabs[active]);
+    assert_eq!(marks.len(), 1);
+    assert_eq!(
+        &shell.tabs[active].editor.text()[marks[0].range.clone()],
+        "nope"
+    );
+    assert_eq!(marks[0].message, "no such column");
+    // Once that text is changed the place means nothing.
+    type_in(shell, "-- é\nSELECT 1;");
+    assert!(shell.marks(&shell.tabs[active]).is_empty());
+}
+
 #[test]
 fn a_click_in_the_editor_takes_the_typing() {
     let mut fixture = fixture();

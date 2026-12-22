@@ -87,7 +87,7 @@ impl Shell {
         self.toasts.push(error_toast(title, why));
     }
 
-    fn tab(&self, id: u64) -> Option<&Tab> {
+    pub(super) fn tab(&self, id: u64) -> Option<&Tab> {
         self.tabs.iter().find(|tab| tab.id == id)
     }
 

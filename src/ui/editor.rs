@@ -10,12 +10,13 @@ use egui::{CornerRadius, Id, Key, Modifiers, Sense, Stroke, TextFormat, Ui, Vec2
 use violet_core::{ConnectionId, Language};
 
 use super::action::Action;
+use super::assist::{Assist, lists_after_edit};
 use super::icons::Icon;
 use super::shortcuts::{self, Command};
 use super::theme::{self, Palette};
 use super::widgets::{self, Tone};
 use super::workspace::QueryTab;
-use crate::completion::{self, Catalog, Completion, Item, Kind};
+use crate::completion::{self, Completion, Item, Kind};
 use crate::diagnostics::{self, Diagnostic, Severity};
 use crate::editing::{self, CharIndex, Edited, Snippet};
 use crate::sql::{self, TokenKind};
@@ -439,17 +440,6 @@ fn tab_picks(list_open: bool, stops_left: bool) -> Tab {
     }
 }
 
-/// What completion knows about the editor's connection.
-pub struct Assist<'a> {
-    pub connection: Option<ConnectionId>,
-    pub language: Language,
-    pub catalog: &'a dyn Catalog,
-    pub options: completion::Options<'a>,
-    /// For a key-value store: the database the editor is on, and its keys
-    /// known so far.
-    pub keys: Option<completion::Keyspace<'a>>,
-}
-
 const ROW_HEIGHT: f32 = 24.0;
 const VISIBLE_ROWS: usize = 10;
 
@@ -792,15 +782,7 @@ pub fn show(ui: &mut Ui, tab: &mut QueryTab, assist: &Assist<'_>, actions: &mut 
                     let signature = if !output.response.has_focus() {
                         None
                     } else {
-                        match assist.language {
-                            Language::Redis => completion::redis_signature(sql, selection.start),
-                            Language::Sql => completion::sql_signature(
-                                sql,
-                                selection.start,
-                                assist.options.family,
-                            ),
-                            Language::Mongodb => None,
-                        }
+                        assist.signature(sql, selection.start)
                     };
                     if let Some(signature) = signature {
                         let at = sql[..selection.start].chars().count();
@@ -932,11 +914,7 @@ fn hovered_word(
                 detail: hint.message.clone(),
             })
     };
-    let hint = problem.or_else(tip).or_else(|| match assist.language {
-        Language::Redis => completion::redis_hover(sql, offset),
-        Language::Sql => completion::hover(sql, offset, assist.catalog, &assist.options),
-        Language::Mongodb => completion::mongo_hover(sql, offset),
-    })?;
+    let hint = problem.or_else(tip).or_else(|| assist.hover(sql, offset))?;
     // The nearest character is not the one under the pointer past a row's
     // end or off its word.
     let chars = |at: usize| sql[..at].chars().count();
@@ -1057,19 +1035,7 @@ fn follow(
     }
     if changed {
         // Typing a name or a dot opens it, anything else closes it.
-        let typed = sql[..cursor.min(sql.len())].chars().next_back();
-        // Redis words go on through `:`, `-` and `.`, as in `user:1:name`.
-        let word = |c: char| {
-            if language == Language::Redis {
-                completion::redis_word(c)
-            } else {
-                c.is_alphanumeric() || c == '_' || c == '.'
-            }
-        };
-        // SQL also opens it where a table or column is sure to follow.
-        let sql_slot = !matches!(language, Language::Redis | Language::Mongodb)
-            && completion::opens_by_itself(sql, cursor);
-        if typed.is_some_and(word) || sql_slot {
+        if lists_after_edit(language, sql, cursor) {
             popup.open = true;
             popup.completion = None;
         } else {
@@ -1116,17 +1082,7 @@ fn refresh(
         || popup.connection != assist.connection;
     popup.cursor = cursor;
     popup.connection = assist.connection;
-    let completed = match (assist.language, assist.keys) {
-        (Language::Redis, _) => {
-            completion::complete_redis(sql, cursor, assist.keys.as_ref(), assist.options.history)
-        }
-        (Language::Mongodb, _) => {
-            let schema = assist.options.search.first().map(String::as_str);
-            let collections = schema.and_then(|schema| assist.catalog.objects(schema));
-            completion::complete_mongo(sql, cursor, schema, collections)
-        }
-        _ => completion::complete(sql, cursor, assist.catalog, &assist.options),
-    };
+    let completed = assist.complete(sql, cursor);
     let Some(completion) = completed else {
         popup.close();
         return;
@@ -1550,7 +1506,7 @@ mod tests {
 
     use std::cell::Cell;
 
-    use crate::completion::{History, Need, Options};
+    use crate::completion::{Catalog, History, Need, Options};
     use crate::dialect::Family;
     use crate::settings::KeywordCase;
     use violet_core::{ColumnInfo, DbObject, ForeignKey};

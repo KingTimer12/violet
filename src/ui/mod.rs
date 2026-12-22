@@ -5,6 +5,7 @@
 pub(crate) mod action;
 pub(crate) mod agent_flow;
 pub(crate) mod ai_flow;
+pub(crate) mod assist;
 mod backup_flow;
 pub(crate) mod catalog_flow;
 mod cells;
@@ -68,7 +69,7 @@ use crate::sql;
 use action::{Action, ExplainFlag, RunScope};
 use connection_form::{ConnectionForm, PasswordPrompt, TestState};
 use shortcuts::Command;
-use state::{ConnectionCatalog, Explorer, Link, LoadKey, Loadable, NodeKey};
+use state::{Explorer, Link, LoadKey, Loadable, NodeKey};
 use theme::Palette;
 use toasts::{Toast, Toasts};
 use workspace::{
@@ -2832,74 +2833,18 @@ impl VioletApp {
                 crate::dialect::Family::of(profile.driver.as_str())
             });
         hints_flow::refresh(tab, explorer, language, family, actions);
-        let search = tab
-            .connection
-            .map(|id| explorer.search_path(id, family))
-            .unwrap_or_default();
-        let quote = |name: &str| violet_core::Dialect::quote_ident(&dialect, name);
-        let connected = match tab.connection.map(|id| explorer.link(id)) {
-            Some(state::Link::Online(server)) => Some(server.database.clone()),
-            _ => None,
-        };
-        // A key-value store's editor completes the keys of its database.
-        let database = match tab.connection.map(|id| explorer.link(id)) {
-            Some(state::Link::Online(server)) if language == Language::Redis => {
-                Some(server.database.clone())
-            }
-            _ => None,
-        };
-        let found: Vec<(&str, Option<&[violet_core::DbObject]>)> = match (tab.connection, &database)
-        {
-            (Some(id), Some(database)) => explorer
-                .key_matches
-                .iter()
-                .filter(|((owner, schema, _), _)| *owner == id && schema == database)
-                .map(|((_, _, prefix), keys)| {
-                    let keys = match keys {
-                        Loadable::Ready(keys) => Some(&**keys),
-                        _ => None,
-                    };
-                    (prefix.as_str(), keys)
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
-        let keys = database.as_ref().map(|database| {
-            let tree = tab
-                .connection
-                .and_then(|id| explorer.keys.get(&(id, database.clone())))
-                .filter(|keys| keys.listed);
-            completion::Keyspace {
-                schema: database.as_str(),
-                listed: tree.map(|keys| &*keys.list),
-                whole: tree.is_some_and(|keys| keys.next.is_none() && keys.applied == "*"),
-                found: &found,
-            }
-        });
-        let no_history = completion::History::default();
-        let assist = editor::Assist {
+        let source = assist::Source {
+            explorer,
             connection: tab.connection,
             language,
-            catalog: &ConnectionCatalog {
-                explorer,
-                id: tab.connection,
-            },
-            options: completion::Options {
-                search: &search,
-                database: connected.as_deref(),
-                quote: &quote,
-                family,
-                case: keyword_case,
-                history: tab
-                    .connection
-                    .and_then(|id| completion_history.get(&id))
-                    .unwrap_or(&no_history),
-            },
-            keys,
+            family,
+            dialect,
+            case: keyword_case,
+            history: tab.connection.and_then(|id| completion_history.get(&id)),
         };
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(palette.window))
-            .show(ui, |ui| editor::show(ui, tab, &assist, actions));
+            .show(ui, |ui| source.with(|assist| editor::show(ui, tab, assist, actions)));
     }
 
     fn modals(&mut self, ctx: &egui::Context) {

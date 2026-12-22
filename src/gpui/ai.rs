@@ -100,7 +100,7 @@ impl AiDialog {
 }
 
 /// The failure a tab's last run left, to fix.
-fn failure(tab: &Tab) -> Option<Failure<'_>> {
+pub(super) fn failure(tab: &Tab) -> Option<Failure<'_>> {
     let Some(Outcome::Failed(error)) = &tab.outcome else {
         return None;
     };

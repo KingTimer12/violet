@@ -138,29 +138,8 @@ impl VioletApp {
         more: bool,
         result: Result<violet_core::EntryPage>,
     ) {
-        if !more {
-            // Listed afresh: keys looked up before may be stale.
-            self.explorer
-                .key_matches
-                .retain(|(owner, of, _), _| *owner != connection || *of != schema);
-        }
-        let keys = self.explorer.keys.entry((connection, schema)).or_default();
-        keys.loading = false;
-        keys.listed = true;
-        match result {
-            Ok(page) => {
-                let mut list: Vec<_> = if more { keys.list.to_vec() } else { Vec::new() };
-                // A SCAN may hand a key out twice.
-                let seen: std::collections::HashSet<String> =
-                    list.iter().map(|object| object.name.clone()).collect();
-                list.extend(page.objects.into_iter().filter(|o| !seen.contains(&o.name)));
-                list.sort_by(|a, b| a.name.cmp(&b.name));
-                keys.list = list.into();
-                keys.next = page.next;
-                keys.applied = pattern;
-            }
-            Err(error) => keys.error = Some(error.message),
-        }
+        self.explorer
+            .keys_listed(connection, schema, pattern, more, result);
     }
 
     pub(super) fn open_key_dialog(

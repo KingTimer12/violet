@@ -223,3 +223,27 @@ depois de uma mudança e ao fechar a janela.
   abas ou de um comando; ele acorda o app pela `Mailbox`, e só o evento chama `spawn_timer`. Um
   `cx.defer(..)` no `RenderCx` ou um `View::after_event` evitaria a volta.
 - **`cx.quit()` não passa por `on_close`**: todo caminho que encerra tem de gravar a sessão antes.
+
+## Autocompletar e diagnósticos
+
+Lista, dica do mouse, assinatura e problemas sublinhados, em `gpui/assist.rs`. O que oferecer por
+linguagem está em `ui/assist.rs`, usado pelas duas interfaces.
+
+### CodeEditor
+
+- **O provedor recebe `&V`**: não dá para pedir ao backend o que falta nem guardar o item original. O
+  app anota num `RefCell` e o quadro seguinte carrega. Um `&mut V` evitaria isso.
+- **Sem versão assíncrona da lista**: quando o catálogo chega, o app refaz a lista e chama
+  `set_completion` com o cursor de antes.
+- **Snippet só como texto com `${1:x}`**: `$` tem de ser escapado e um valor com `}` não cabe. Aceitar
+  as paradas como intervalos seria mais simples.
+- **Sem altura própria**: o elemento de `render` precisa de `.flex_1().min_h(0.0)` do app, senão fica
+  com 0 px e some, sem aviso. `DataGrid` e `TreeView` já vêm com `size_full`.
+- **`on_accept` devolve o `CompletionItem`**, sem chave do app: o item é achado por igualdade.
+- **O item escolhido não volta ao primeiro** quando a palavra cresce; o app chama
+  `completion_select(0)` no `on_change`.
+
+### Falta portar
+
+- Dicas de desempenho (`hints_flow`), que dependem de ler os índices das tabelas.
+- Realce de Redis e MongoDB: o editor ainda usa o léxico de SQL nas três linguagens.

@@ -4,6 +4,7 @@
 
 mod agent;
 mod ai;
+mod assist;
 mod catalog;
 mod connection;
 mod grid;
@@ -132,6 +133,8 @@ struct Tab {
     plan_view: PlanView,
     /// The plans this tab's explains returned, oldest first, to compare.
     plan_runs: Vec<crate::ui::workspace::PlanRun>,
+    /// The problems found in the text.
+    diagnostics: crate::diagnostics::Tracker,
     /// The step of the flame graph under the mouse.
     flame_hover: Option<Vec<usize>>,
 }
@@ -145,7 +148,7 @@ impl Tab {
             editor: CodeEditorState::with_text(sql)
                 .language(Lexer::sql())
                 .placeholder(format!(
-                    "-- Write SQL, then {} to run",
+                    "-- Write SQL, then {} to run, ⌃Space completes",
                     keys::hint(Command::RunStatement)
                 )),
             running: None,
@@ -158,6 +161,7 @@ impl Tab {
             plan: None,
             plan_view: PlanView::default(),
             plan_runs: Vec::new(),
+            diagnostics: crate::diagnostics::Tracker::default(),
             flame_hover: None,
         }
     }
@@ -194,6 +198,8 @@ pub struct Shell {
     close_confirm: Option<scripts::CloseConfirm>,
     /// A script's earlier versions, always there.
     revisions: revisions::RevisionsDialog,
+    /// What the editors' completion keeps between frames.
+    assist: assist::AssistUi,
     /// What of the open editors is on disk.
     session: session::SessionWatch,
     /// Runs by request, to find their tab.
@@ -276,6 +282,7 @@ impl Shell {
             script_prompt: scripts::ScriptPrompt::default(),
             close_confirm: None,
             revisions: revisions::RevisionsDialog::default(),
+            assist: assist::AssistUi::default(),
             session: session::SessionWatch::default(),
             requests: HashMap::new(),
             queued: HashMap::new(),
@@ -339,6 +346,7 @@ impl Shell {
         let events = self.services.backend.drain();
         if !events.is_empty() {
             for event in events {
+                self.catalog_moved(&event);
                 self.handle(event);
             }
             self.rebuild_tree();
@@ -347,6 +355,7 @@ impl Shell {
         self.poll_agent(cx);
         self.ai_step(cx);
         self.schedule_session(cx);
+        self.schedule_problems(cx);
         cx.notify();
     }
 
@@ -520,6 +529,27 @@ impl Shell {
                 {
                     self.refresh_connection(id);
                 }
+            }
+            Event::Entries {
+                id,
+                schema,
+                pattern,
+                more,
+                result,
+            } => self
+                .explorer
+                .keys_listed(id, schema, pattern, more, result),
+            Event::KeysMatching {
+                id,
+                schema,
+                prefix,
+                result,
+            } => {
+                // A failed lookup counts as done, so it is not asked again.
+                let keys = result.map(|page| page.objects).unwrap_or_default();
+                self.explorer
+                    .key_matches
+                    .insert((id, schema, prefix), Loadable::Ready(keys.into()));
             }
             // The tasks' events, then those of screens not ported yet.
             other => {
@@ -1249,12 +1279,14 @@ impl View for Shell {
         self.sync_task();
         self.sync_health();
         self.resync_tabs();
+        self.assist_step();
         let theme = cx.theme().clone();
         let active = self.active.min(self.tabs.len().saturating_sub(1));
         let syntax = theme::syntax(&theme);
 
         let editor_area = match self.tabs.get(active) {
             Some(tab) => {
+                let id = tab.id;
                 let editor = CodeEditor::new(
                     ("editor", tab.id as usize),
                     &tab.editor,
@@ -1263,6 +1295,13 @@ impl View for Shell {
                 .syntax(syntax)
                 .font_size(13.0)
                 .gutter(true)
+                .completion_triggers(assist::triggers(self.tab_language(tab)))
+                .completion(move |shell: &Self, request| shell.complete(id, request))
+                .hover(move |shell: &Self, text, at| shell.hover(id, text, at))
+                .signature(move |shell: &Self, text, at| shell.signature(id, text, at))
+                .diagnostics(self.marks(tab))
+                .on_change(move |shell: &mut Self, _| shell.text_changed(id))
+                .on_accept(|shell: &mut Self, item, _| shell.completion_accepted(item))
                 .render(cx)
                 // The editor has no height of its own: without this it is 0 px tall.
                 .flex_1()

@@ -76,6 +76,12 @@ impl Tracker {
         self.computed = Some(now);
     }
 
+    /// Has the text read again: what the catalog says of it changed.
+    #[cfg(feature = "gpui")]
+    pub fn expire(&mut self) {
+        self.computed = None;
+    }
+
     /// How long until the text counts as settled, while it does not yet.
     pub fn wait(&self, now: Instant) -> Option<Duration> {
         if self.fresh {

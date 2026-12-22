@@ -350,6 +350,40 @@ impl Explorer {
         }
     }
 
+    /// Stores a page of a key-value database's keys, matching the glob
+    /// `pattern`; `more` when it follows the ones listed.
+    pub fn keys_listed(
+        &mut self,
+        connection: ConnectionId,
+        schema: String,
+        pattern: String,
+        more: bool,
+        result: violet_core::Result<violet_core::EntryPage>,
+    ) {
+        if !more {
+            // Listed afresh: keys looked up before may be stale.
+            self.key_matches
+                .retain(|(owner, of, _), _| *owner != connection || *of != schema);
+        }
+        let keys = self.keys.entry((connection, schema)).or_default();
+        keys.loading = false;
+        keys.listed = true;
+        match result {
+            Ok(page) => {
+                let mut list: Vec<_> = if more { keys.list.to_vec() } else { Vec::new() };
+                // A SCAN may hand a key out twice.
+                let seen: std::collections::HashSet<String> =
+                    list.iter().map(|object| object.name.clone()).collect();
+                list.extend(page.objects.into_iter().filter(|o| !seen.contains(&o.name)));
+                list.sort_by(|a, b| a.name.cmp(&b.name));
+                keys.list = list.into();
+                keys.next = page.next;
+                keys.applied = pattern;
+            }
+            Err(error) => keys.error = Some(error.message),
+        }
+    }
+
     /// Stores a schema's foreign keys as loaded. A failure is asked again
     /// (see [`Retries`]), staying loading meanwhile; returns the wait.
     pub fn foreign_keys_loaded(
