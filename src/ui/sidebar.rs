@@ -784,7 +784,7 @@ fn connection(
 
 /// The databases of a connection the user picked to see, all when none
 /// were. The connection's own is always among them.
-fn picked_databases<'a>(
+pub fn picked_databases<'a>(
     explorer: &Explorer,
     id: ConnectionId,
     all: &'a [String],
@@ -2009,7 +2009,7 @@ fn quote(ident: &str) -> String {
 }
 
 /// `1234567` as `1.2M`.
-fn compact_count(count: i64) -> String {
+pub fn compact_count(count: i64) -> String {
     #[allow(clippy::cast_precision_loss)]
     let value = count as f64;
     if count >= 1_000_000_000 {

@@ -83,6 +83,97 @@ pub struct DropPrompt {
     copied: Option<std::time::Instant>,
 }
 
+fn double(ident: &str) -> String {
+    format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+fn tick(ident: &str) -> String {
+    format!("`{}`", ident.replace('`', "``"))
+}
+
+/// The statement that renames the `kind` `schema.name` to `to`, when this
+/// database and kind of object have one.
+pub fn relation_rename_sql(
+    family: Family,
+    kind: ObjectKind,
+    schema: &str,
+    name: &str,
+    to: &str,
+) -> Option<String> {
+    match family {
+        Family::Postgres => {
+            let what = match kind {
+                ObjectKind::Table => "TABLE",
+                ObjectKind::View => "VIEW",
+                ObjectKind::MaterializedView => "MATERIALIZED VIEW",
+                ObjectKind::ForeignTable => "FOREIGN TABLE",
+                ObjectKind::Sequence => "SEQUENCE",
+                ObjectKind::Function | ObjectKind::Key => return None,
+            };
+            Some(format!(
+                "ALTER {what} {}.{} RENAME TO {}",
+                double(schema),
+                double(name),
+                double(to)
+            ))
+        }
+        Family::MySql => matches!(kind, ObjectKind::Table | ObjectKind::View).then(|| {
+            format!(
+                "RENAME TABLE {}.{} TO {}.{}",
+                tick(schema),
+                tick(name),
+                tick(schema),
+                tick(to)
+            )
+        }),
+        Family::Sqlite => matches!(kind, ObjectKind::Table).then(|| {
+            format!(
+                "ALTER TABLE {}.{} RENAME TO {}",
+                double(schema),
+                double(name),
+                double(to)
+            )
+        }),
+        Family::Other => None,
+    }
+}
+
+/// PostgreSQL's alone.
+pub fn rename_schema_sql(from: &str, to: &str) -> String {
+    format!("ALTER SCHEMA {} RENAME TO {}", double(from), double(to))
+}
+
+/// PostgreSQL's alone.
+pub fn rename_database_sql(from: &str, to: &str) -> String {
+    format!("ALTER DATABASE {} RENAME TO {}", double(from), double(to))
+}
+
+pub fn create_database_sql(family: Family, name: &str) -> String {
+    format!("CREATE DATABASE {}", database_ident(family, name))
+}
+
+pub fn drop_database_sql(family: Family, name: &str) -> String {
+    format!("DROP DATABASE {}", database_ident(family, name))
+}
+
+fn database_ident(family: Family, name: &str) -> String {
+    match family {
+        Family::MySql => tick(name),
+        _ => double(name),
+    }
+}
+
+/// What must be typed to delete database `name`: a number too, so that it
+/// never happens by a slip.
+pub fn drop_phrase(name: &str) -> String {
+    let number = std::hash::BuildHasher::hash_one(
+        &std::collections::hash_map::RandomState::new(),
+        name,
+    ) % 900_000
+        + 100_000;
+    format!("{name}-{number}")
+}
+
 impl VioletApp {
     pub(super) fn ask_rename(&mut self, ctx: &egui::Context, target: RenameTarget) {
         let text = match &target {
@@ -303,11 +394,10 @@ impl VioletApp {
                     prompt.error = Some("Connect first.".into());
                     return;
                 }
-                let double = |ident: &str| format!("\"{}\"", ident.replace('"', "\"\""));
                 let request = self.backend.execute_in(
                     connection,
                     None,
-                    format!("ALTER SCHEMA {} RENAME TO {}", double(&name), double(&to)),
+                    rename_schema_sql(&name, &to),
                     ExecOptions {
                         cache: CachePolicy::Off,
                         page: None,
@@ -337,11 +427,10 @@ impl VioletApp {
                 if let Some(session) = self.explorer.opened(connection, &name) {
                     self.actions.push(Action::Disconnect(session));
                 }
-                let double = |ident: &str| format!("\"{}\"", ident.replace('"', "\"\""));
                 let request = self.backend.execute_in(
                     connection,
                     None,
-                    format!("ALTER DATABASE {} RENAME TO {}", double(&name), double(&to)),
+                    rename_database_sql(&name, &to),
                     ExecOptions {
                         cache: CachePolicy::Off,
                         page: None,
@@ -363,14 +452,11 @@ impl VioletApp {
                     prompt.error = Some("Connect first.".into());
                     return;
                 }
-                let name = match self.family(connection) {
-                    Family::MySql => format!("`{}`", to.replace('`', "``")),
-                    _ => format!("\"{}\"", to.replace('"', "\"\"")),
-                };
+                let sql = create_database_sql(self.family(connection), &to);
                 let request = self.backend.execute_in(
                     connection,
                     None,
-                    format!("CREATE DATABASE {name}"),
+                    sql,
                     ExecOptions {
                         cache: CachePolicy::Off,
                         page: None,
@@ -415,13 +501,8 @@ impl VioletApp {
             );
             return;
         }
-        let number = std::hash::BuildHasher::hash_one(
-            &std::collections::hash_map::RandomState::new(),
-            &name,
-        ) % 900_000
-            + 100_000;
         self.drop_prompt = Some(DropPrompt {
-            phrase: format!("{name}-{number}"),
+            phrase: drop_phrase(&name),
             connection,
             name,
             text: String::new(),
@@ -449,14 +530,11 @@ impl VioletApp {
         if let Some(session) = self.explorer.opened(connection, &name) {
             self.actions.push(Action::Disconnect(session));
         }
-        let quoted = match self.family(connection) {
-            Family::MySql => format!("`{}`", name.replace('`', "``")),
-            _ => format!("\"{}\"", name.replace('"', "\"\"")),
-        };
+        let sql = drop_database_sql(self.family(connection), &name);
         let request = self.backend.execute_in(
             connection,
             None,
-            format!("DROP DATABASE {quoted}"),
+            sql,
             ExecOptions {
                 cache: CachePolicy::Off,
                 page: None,
@@ -515,44 +593,7 @@ impl VioletApp {
             _ => None,
         }
         .unwrap_or(ObjectKind::Table);
-        let double = |ident: &str| format!("\"{}\"", ident.replace('"', "\"\""));
-        let tick = |ident: &str| format!("`{}`", ident.replace('`', "``"));
-        match self.family(connection) {
-            Family::Postgres => {
-                let what = match kind {
-                    ObjectKind::Table => "TABLE",
-                    ObjectKind::View => "VIEW",
-                    ObjectKind::MaterializedView => "MATERIALIZED VIEW",
-                    ObjectKind::ForeignTable => "FOREIGN TABLE",
-                    ObjectKind::Sequence => "SEQUENCE",
-                    ObjectKind::Function | ObjectKind::Key => return None,
-                };
-                Some(format!(
-                    "ALTER {what} {}.{} RENAME TO {}",
-                    double(schema),
-                    double(name),
-                    double(to)
-                ))
-            }
-            Family::MySql => matches!(kind, ObjectKind::Table | ObjectKind::View).then(|| {
-                format!(
-                    "RENAME TABLE {}.{} TO {}.{}",
-                    tick(schema),
-                    tick(name),
-                    tick(schema),
-                    tick(to)
-                )
-            }),
-            Family::Sqlite => matches!(kind, ObjectKind::Table).then(|| {
-                format!(
-                    "ALTER TABLE {}.{} RENAME TO {}",
-                    double(schema),
-                    double(name),
-                    double(to)
-                )
-            }),
-            Family::Other => None,
-        }
+        relation_rename_sql(self.family(connection), kind, schema, name, to)
     }
 
     pub(super) fn renamed(
@@ -789,4 +830,32 @@ pub fn show_drop(ctx: &egui::Context, prompt: &mut DropPrompt, actions: &mut Vec
             });
         });
     open && !modal.should_close()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_quoted_in_what_changes_the_server() {
+        assert_eq!(
+            relation_rename_sql(Family::Postgres, ObjectKind::View, "a", "b\"c", "d").as_deref(),
+            Some("ALTER VIEW \"a\".\"b\"\"c\" RENAME TO \"d\"")
+        );
+        assert_eq!(
+            relation_rename_sql(Family::MySql, ObjectKind::Table, "s", "a", "b`c").as_deref(),
+            Some("RENAME TABLE `s`.`a` TO `s`.`b``c`")
+        );
+        assert!(
+            relation_rename_sql(Family::Postgres, ObjectKind::Function, "s", "f", "g").is_none()
+        );
+        assert_eq!(drop_database_sql(Family::MySql, "a`b"), "DROP DATABASE `a``b`");
+        assert_eq!(
+            create_database_sql(Family::Postgres, "a\"b"),
+            "CREATE DATABASE \"a\"\"b\""
+        );
+        let phrase = drop_phrase("shop");
+        let number = phrase.strip_prefix("shop-").expect("the name first");
+        assert_eq!(number.len(), 6);
+    }
 }

@@ -1,10 +1,12 @@
 //! The dialog that creates and edits connections, the delete confirmation
 //! and the password prompt, on the same services the egui form uses.
 
+use std::path::PathBuf;
+
 use higanbana_gpui::components::{
-    Button, Callout, CalloutKind, Checkbox, ComboItem, Combobox, ComboboxState, Component,
-    ConfirmDialog, Dialog, DialogSize, Field, FileField, Form, FormState, Input, NumberInput,
-    NumberState, PasswordInput, PasswordState, SegmentedControl, Variant,
+    Button, Callout, CalloutKind, Checkbox, ColorSwatches, ComboItem, Combobox, ComboboxState,
+    Component, ConfirmDialog, Dialog, DialogSize, Field, FileField, Form, FormState, Input,
+    NumberInput, NumberState, PasswordInput, PasswordState, SegmentedControl, Variant,
 };
 use higanbana_gpui::prelude::*;
 use violet_app::RequestId;
@@ -15,7 +17,7 @@ use violet_core::{
     is_loopback,
 };
 
-use super::{Link, Shell, error_toast};
+use super::{Link, Shell, answer_picker, error_toast};
 
 /// File extensions SQLite databases go by.
 const DATABASE_FILES: [&str; 5] = ["db", "sqlite", "sqlite3", "db3", "s3db"];
@@ -71,7 +73,6 @@ pub struct ConnectionDialog {
     uri: TextInputState,
     folders: Vec<String>,
     folder: ComboboxState,
-    folder_query: String,
     pub test: TestState,
     error: Option<(Spot, String)>,
 }
@@ -94,7 +95,6 @@ impl Default for ConnectionDialog {
             uri: TextInputState::default(),
             folders: Vec::new(),
             folder: ComboboxState::new(),
-            folder_query: String::new(),
             test: TestState::Idle,
             error: None,
         }
@@ -109,10 +109,6 @@ impl ConnectionDialog {
         drivers: Vec<DriverInfo>,
         folders: Vec<String>,
     ) -> Self {
-        let folder = match folders.iter().position(|f| *f == profile.folder) {
-            Some(index) => ComboboxState::with_selected(index + 1, profile.folder.clone()),
-            None => ComboboxState::with_selected(0, "(root)"),
-        };
         let mut dialog = Self::default();
         dialog.open = true;
         dialog.editing = editing;
@@ -122,7 +118,6 @@ impl ConnectionDialog {
         dialog.database = TextInputState::with_text(profile.database.clone());
         dialog.user = TextInputState::with_text(profile.username.clone());
         dialog.has_saved_password = has_saved_password;
-        dialog.folder = folder;
         dialog.folders = folders;
         dialog.drivers = drivers;
         dialog.profile = profile;
@@ -228,10 +223,6 @@ impl ConnectionDialog {
         } else {
             self.port.value() as u16
         };
-        profile.folder = match self.folder.selected() {
-            Some(index) if index > 0 => self.folders.get(index - 1).cloned().unwrap_or_default(),
-            _ => String::new(),
-        };
         if profile.is_file() {
             // Nothing to keep in the keychain for a file.
             profile.save_password = false;
@@ -280,12 +271,11 @@ pub struct PasswordPrompt {
 impl Shell {
     /// Opens the form on the first driver on offer.
     pub(super) fn new_connection(&mut self) {
-        let drivers = self.services.backend.registry().infos();
+        let drivers = self.drivers();
         let Some(driver) = drivers.first().cloned() else {
-            self.toasts.push(error_toast(
-                "No database provider",
-                "Install a provider before adding a connection.",
-            ));
+            // Nothing installed and no catalogue yet: opens once it arrives.
+            self.providers.awaiting_new_connection = true;
+            self.load_providers();
             return;
         };
         let mut profile = ConnectionProfile::new(driver.id.clone(), driver.default_port);
@@ -293,6 +283,24 @@ impl Shell {
         profile.username.clone_from(&driver.default_user);
         let folders = self.services.profiles.folders();
         self.connection = ConnectionDialog::with(profile, false, false, drivers, folders);
+    }
+
+    /// Opens the form on what a connection string says; `false` when no
+    /// driver on offer speaks it.
+    pub(super) fn connection_from(&mut self, parsed: ParsedUri) -> bool {
+        let drivers = self.drivers();
+        let Some(driver) = drivers
+            .iter()
+            .find(|driver| driver.id.as_str() == parsed.driver)
+            .cloned()
+        else {
+            return false;
+        };
+        let profile = ConnectionProfile::new(driver.id.clone(), driver.default_port);
+        let folders = self.services.profiles.folders();
+        self.connection = ConnectionDialog::with(profile, false, false, drivers, folders);
+        self.connection.apply_uri(parsed, &driver);
+        true
     }
 
     pub(super) fn edit_connection(&mut self, id: ConnectionId) {
@@ -307,7 +315,7 @@ impl Shell {
                     .get(id, &profile.secret_target()),
                 Ok(SavedSecret::Found(_))
             );
-        let drivers = self.services.backend.registry().infos();
+        let drivers = self.drivers();
         let folders = self.services.profiles.folders();
         self.connection = ConnectionDialog::with(profile, true, saved, drivers, folders);
     }
@@ -318,7 +326,7 @@ impl Shell {
         };
         profile.id = ConnectionId::new();
         profile.name = format!("{} copy", profile.display_name());
-        let drivers = self.services.backend.registry().infos();
+        let drivers = self.drivers();
         let folders = self.services.profiles.folders();
         self.connection = ConnectionDialog::with(profile, false, false, drivers, folders);
     }
@@ -463,30 +471,35 @@ impl Shell {
         dialog.apply_uri(parsed, &driver);
     }
 
-    fn pick_database_file(&mut self, create: bool) {
+    fn pick_database_file(&mut self, create: bool, cx: &mut EventCx) {
         let host = self.connection.host.text().trim().to_owned();
         let start = std::path::Path::new(&host)
             .parent()
             .filter(|folder| folder.is_dir())
             .map(std::path::Path::to_path_buf);
-        let mut picker = rfd::FileDialog::new()
+        let mut picker = rfd::AsyncFileDialog::new()
             .add_filter("SQLite database", &DATABASE_FILES)
             .add_filter("All files", &["*"]);
         if let Some(folder) = &start {
             picker = picker.set_directory(folder);
         }
-        let path = if create {
-            picker
+        let reply = cx.responder(|shell: &mut Self, path: Option<PathBuf>, cx| {
+            if let Some(path) = path {
+                shell
+                    .connection
+                    .host
+                    .set_text(path.to_string_lossy().into_owned());
+                cx.notify();
+            }
+        });
+        if create {
+            picker = picker
                 .set_title("Create a SQLite database")
-                .set_file_name("database.db")
-                .save_file()
+                .set_file_name("database.db");
+            answer_picker(picker.save_file(), reply);
         } else {
-            picker.set_title("Open a SQLite database").pick_file()
-        };
-        if let Some(path) = path {
-            self.connection
-                .host
-                .set_text(path.to_string_lossy().into_owned());
+            picker = picker.set_title("Open a SQLite database");
+            answer_picker(picker.pick_file(), reply);
         }
     }
 
@@ -618,7 +631,6 @@ impl Shell {
         if !d.open {
             return dialog.render(cx);
         }
-        let theme = cx.theme().clone();
         let file_based = d.file_based();
         let user_login = d.user_login();
         let password_login = d.password_login();
@@ -634,20 +646,19 @@ impl Shell {
 
         // Driver choice, when there is more than one.
         if d.drivers.len() > 1 && !d.editing {
-            let selected = d
-                .drivers
-                .iter()
-                .position(|x| x.id == d.profile.driver)
-                .unwrap_or(0);
-            let picker = SegmentedControl::new("driver", selected)
-                .items(d.drivers.iter().map(|x| x.name.clone()))
-                .on_change(|shell: &mut Self, index, cx| {
-                    if let Some(driver) = shell.connection.drivers.get(index).cloned() {
+            let picker = SegmentedControl::by_value(
+                "driver",
+                &d.profile.driver,
+                d.drivers.iter().map(|x| (x.id.clone(), x.name.clone())),
+                |shell: &mut Self, id, cx| {
+                    let drivers = &shell.connection.drivers;
+                    if let Some(driver) = drivers.iter().find(|x| x.id == id).cloned() {
                         shell.connection.switch_driver(&driver);
                     }
                     cx.notify();
-                })
-                .render(cx);
+                },
+            )
+            .render(cx);
             form = form.field(Field::new("Database", picker));
         }
 
@@ -688,16 +699,14 @@ impl Shell {
             .invalid(d.spot_error(Spot::Host).is_some())
             .button_label("Open…")
             .on_browse(|shell: &mut Self, cx| {
-                shell.pick_database_file(false);
-                cx.notify();
+                shell.pick_database_file(false, cx);
             })
             .render(cx);
             let create = Button::new("conn-file-new", "New file…")
                 .variant(Variant::Outline)
                 .icon(icon("plus"))
                 .on_click(|shell: &mut Self, _, cx| {
-                    shell.pick_database_file(true);
-                    cx.notify();
+                    shell.pick_database_file(true, cx);
                 })
                 .render(cx);
             let read_only = d.profile.options.get("read_only").map(String::as_str) == Some("true");
@@ -741,18 +750,16 @@ impl Shell {
             .width(140.0)
             .invalid(d.spot_error(Spot::Port).is_some())
             .render(cx);
-            form = form
-                .field(
-                    Field::new("Host", host)
-                        .control_id("conn-host")
-                        .required(true)
-                        .error(d.spot_error(Spot::Host)),
-                )
-                .field(
-                    Field::new("Port", port)
-                        .control_id("conn-port")
-                        .error(d.spot_error(Spot::Port)),
-                );
+            form = form.row([
+                Field::new("Host", host)
+                    .control_id("conn-host")
+                    .required(true)
+                    .error(d.spot_error(Spot::Host)),
+                Field::new("Port", port)
+                    .control_id("conn-port")
+                    .width(140.0)
+                    .error(d.spot_error(Spot::Port)),
+            ]);
             let default_database = chosen
                 .as_ref()
                 .map(|driver| driver.default_database.clone())
@@ -767,7 +774,8 @@ impl Shell {
             })
             .placeholder(default_database)
             .render(cx);
-            form = form.field(Field::new(database_label, database).control_id("conn-database"));
+            // The database and the user share a line.
+            let mut login = vec![Field::new(database_label, database).control_id("conn-database")];
             if user_login != Login::None {
                 let default_user = chosen
                     .as_ref()
@@ -791,13 +799,14 @@ impl Shell {
                 } else {
                     "User"
                 };
-                form = form.field(
+                login.push(
                     Field::new(label, user)
                         .control_id("conn-user")
                         .required(user_login == Login::Required)
                         .error(d.spot_error(Spot::User)),
                 );
             }
+            form = form.row(login);
             if password_login != Login::None {
                 let password =
                     PasswordInput::new("conn-password", &d.password, |shell: &mut Self| {
@@ -838,82 +847,52 @@ impl Shell {
 
         let tls = !file_based && chosen.as_ref().is_some_and(|x| x.capabilities.tls);
         if tls {
-            let selected = SslMode::ALL
-                .iter()
-                .position(|m| *m == d.profile.ssl)
-                .unwrap_or(0);
-            let ssl = SegmentedControl::new("conn-ssl", selected)
-                .items(SslMode::ALL.iter().map(|m| m.label()))
-                .on_change(|shell: &mut Self, index, cx| {
-                    if let Some(mode) = SslMode::ALL.get(index) {
-                        shell.connection.profile.ssl = *mode;
-                    }
+            let ssl = SegmentedControl::by_value(
+                "conn-ssl",
+                &d.profile.ssl,
+                SslMode::ALL.iter().map(|mode| (*mode, mode.label())),
+                |shell: &mut Self, mode, cx| {
+                    shell.connection.profile.ssl = mode;
                     cx.notify();
-                })
-                .render(cx);
+                },
+            )
+            .render(cx);
             form = form.field(Field::new("SSL", ssl));
         }
 
         // Colour tag.
-        let swatch = |index: usize, tag: Option<[u8; 3]>| {
-            let picked = d.profile.color == tag;
-            let color = match tag {
-                Some([r, g, b]) => rgb(u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b)),
-                None => theme.muted,
-            };
-            div()
-                .id(("conn-color", index))
-                .size(22.0)
-                .rounded(11.0)
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .border(
-                    2.0,
-                    if picked {
-                        theme.foreground
-                    } else {
-                        theme.border
-                    },
-                )
-                .on_click(move |shell: &mut Self, _, cx| {
-                    shell.connection.profile.color = tag;
-                    cx.notify();
-                })
-                .child(div().size(14.0).rounded(7.0).bg(color))
-        };
-        let swatches = div()
-            .gap(8.0)
-            .items_center()
-            .child(swatch(0, None))
-            .children(
-                TAGS.iter()
-                    .enumerate()
-                    .map(|(i, tag)| swatch(i + 1, Some(*tag))),
-            );
+        let tag = d
+            .profile
+            .color
+            .map(|[r, g, b]| rgb(u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b)));
+        let swatches = ColorSwatches::new("conn-color", tag)
+            .none()
+            .colors(TAGS)
+            .on_change(|shell: &mut Self, color, _| {
+                shell.connection.profile.color = color.map(|color| {
+                    let [r, g, b] = color.to_rgb8();
+                    [r, g, b]
+                });
+            })
+            .render(cx);
         form = form.field(Field::new("Color", swatches));
 
         if !d.folders.is_empty() {
-            let query = d.folder_query.to_lowercase();
-            let items: Vec<ComboItem> = std::iter::once((0, "(root)".to_owned()))
-                .chain(
-                    d.folders
-                        .iter()
-                        .enumerate()
-                        .map(|(i, f)| (i + 1, f.clone())),
-                )
-                .filter(|(_, label)| label.to_lowercase().contains(&query))
-                .map(|(i, label)| ComboItem::new(i, label).icon("folder"))
-                .collect();
-            let folder = Combobox::new("conn-folder", &d.folder, |shell: &mut Self| {
-                &mut shell.connection.folder
-            })
-            .items(items)
+            let folders = std::iter::once((String::new(), "(root)".to_owned()))
+                .chain(d.folders.iter().map(|f| (f.clone(), f.clone())))
+                .map(|(value, label)| (value, ComboItem::from(label).icon("folder")));
+            let folder = Combobox::by_value(
+                "conn-folder",
+                &d.folder,
+                |shell: &mut Self| &mut shell.connection.folder,
+                &d.profile.folder,
+                folders,
+                |shell: &mut Self, folder, cx| {
+                    shell.connection.profile.folder = folder;
+                    cx.notify();
+                },
+            )
             .search_placeholder("Find a folder…")
-            .on_query(|shell: &mut Self, query, cx| {
-                shell.connection.folder_query = query.to_owned();
-                cx.notify();
-            })
             .render(cx);
             form = form.field(Field::new("Folder", folder));
         }
@@ -965,8 +944,7 @@ impl Shell {
             .on_click(|shell: &mut Self, _, cx| {
                 shell.test_connection();
                 cx.notify();
-            })
-            .render(cx);
+            });
         let cancel = Button::new("conn-cancel", "Cancel")
             .variant(Variant::Ghost)
             .on_click(|shell: &mut Self, _, cx| {
@@ -986,16 +964,15 @@ impl Shell {
             .on_click(|shell: &mut Self, _, cx| {
                 shell.save_connection(true);
                 cx.notify();
-            })
-            .render(cx);
-        let footer = div()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .child(test)
-            .child(div().gap(8.0).child(cancel).child(save).child(save_connect));
+            });
 
-        dialog.child(form.render(cx)).footer(footer).render(cx)
+        dialog
+            .child(form.render(cx))
+            .secondary(test)
+            .footer(cancel)
+            .footer(save)
+            .primary(save_connect)
+            .render(cx)
     }
 }
 
@@ -1023,7 +1000,7 @@ mod tests {
         let mut dialog = form(5432);
         dialog.name.set_text(" Prod DB ");
         dialog.user.set_text(" app ");
-        dialog.folder.set_selected(Some(1), "Prod");
+        dialog.profile.folder = "Prod".into();
         let profile = dialog.finish().expect("valid");
         assert_eq!(profile.name, "Prod DB");
         assert_eq!(profile.username, "app");

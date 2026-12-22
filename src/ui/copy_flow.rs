@@ -69,14 +69,30 @@ fn picked(
     edits: &BTreeMap<(usize, usize), Option<String>>,
     selection: &Selection,
 ) -> ResultSet {
-    let (rows, columns): (Vec<usize>, Vec<usize>) = if selection.is_empty() {
-        (
+    if selection.is_empty() {
+        return block(
+            set,
+            edits,
             (0..set.rows.len()).collect(),
-            (0..set.columns.len()).collect(),
-        )
-    } else {
-        (selection.rows(), selection.columns())
-    };
+            &(0..set.columns.len()).collect::<Vec<_>>(),
+            |_| true,
+        );
+    }
+    let columns = selection.columns();
+    block(set, edits, selection.rows(), &columns, |cell| {
+        selection.contains(cell)
+    })
+}
+
+/// `rows` by `columns` of `set` with its `edits`, as a result set of its
+/// own; cells not `picked` are NULL.
+pub fn block(
+    set: &ResultSet,
+    edits: &BTreeMap<(usize, usize), Option<String>>,
+    rows: Vec<usize>,
+    columns: &[usize],
+    picked: impl Fn((usize, usize)) -> bool,
+) -> ResultSet {
     let mut out = ResultSet {
         columns: columns.iter().map(|c| set.columns[*c].clone()).collect(),
         ..ResultSet::default()
@@ -84,7 +100,7 @@ fn picked(
     for row in rows {
         out.rows.push(columns.iter().map(|column| {
             let cell = (row, *column);
-            if !selection.is_empty() && !selection.contains(cell) {
+            if !picked(cell) {
                 return None;
             }
             match edits.get(&cell) {
@@ -94,6 +110,14 @@ fn picked(
         }));
     }
     out
+}
+
+/// What a preview of `text` shows of it.
+pub fn preview(text: &str) -> String {
+    match text.char_indices().nth(PREVIEW) {
+        Some((end, _)) => format!("{}\n…", &text[..end]),
+        None => text.to_owned(),
+    }
 }
 
 impl CopyDialog {
@@ -190,10 +214,7 @@ pub fn show(ctx: &egui::Context, dialog: &mut CopyDialog, actions: &mut Vec<Acti
                         .auto_shrink([false, true])
                         .show(ui, |ui| match &text {
                             Ok(text) => {
-                                let preview = match text.char_indices().nth(PREVIEW) {
-                                    Some((end, _)) => format!("{}\n…", &text[..end]),
-                                    None => text.clone(),
-                                };
+                                let preview = preview(text);
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(preview)

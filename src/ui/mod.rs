@@ -6,45 +6,45 @@ pub(crate) mod action;
 pub(crate) mod agent_flow;
 pub(crate) mod ai_flow;
 pub(crate) mod assist;
-mod backup_flow;
+pub(crate) mod backup_flow;
 pub(crate) mod catalog_flow;
-mod cells;
-mod chrome;
+pub(crate) mod cells;
+pub(crate) mod chrome;
 mod connection_form;
-mod copy_flow;
-mod definition_flow;
+pub(crate) mod copy_flow;
+pub(crate) mod definition_flow;
 #[cfg(debug_assertions)]
 mod devtools;
-mod edit_flow;
+pub(crate) mod edit_flow;
 mod editor;
-mod export_flow;
+pub(crate) mod export_flow;
 mod fonts;
 pub(crate) mod health_flow;
 pub(crate) mod hints_flow;
-mod history;
+pub(crate) mod history;
 pub mod icons;
-mod key_flow;
+pub(crate) mod key_flow;
 pub(crate) mod keys_flow;
 pub(crate) mod mcp_flow;
-mod metrics_flow;
+pub(crate) mod metrics_flow;
 pub(crate) mod plan_view;
 mod project_flow;
 pub(crate) mod providers;
-mod reference;
-mod rename_flow;
-mod results;
+pub(crate) mod reference;
+pub(crate) mod rename_flow;
+pub(crate) mod results;
 pub(crate) mod revisions_flow;
 pub(crate) mod script_flow;
 mod selection;
 pub(crate) mod shortcuts;
-mod sidebar;
+pub mod sidebar;
 pub(crate) mod state;
-mod stats_flow;
+pub(crate) mod stats_flow;
 mod task_flow;
 pub(crate) mod tasks;
 pub mod theme;
 mod toasts;
-mod transaction_flow;
+pub(crate) mod transaction_flow;
 mod vault_flow;
 mod widgets;
 pub(crate) mod workspace;
@@ -282,7 +282,7 @@ pub(crate) fn session_profile(
 
 /// The saved connections, then the other databases opened, each as a
 /// connection of its own: what editors can run on.
-fn connections<'a>(
+pub(crate) fn connections<'a>(
     profiles: &'a ProfileService,
     explorer: &Explorer,
 ) -> Cow<'a, [ConnectionProfile]> {

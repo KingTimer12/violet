@@ -6,10 +6,11 @@
 //! warnings, nor for plans with several roots.
 
 use higanbana_gpui::components::{Component, SegmentedControl};
+use higanbana_gpui::element::CODE_FONT;
 use higanbana_gpui::prelude::*;
 use higanbana_gpui::{pct, scroll_xy};
 
-use super::{Shell, Tab};
+use super::{Shell, Tab, theme};
 use crate::compare::Change;
 use crate::plan::{Plan, PlanNode};
 use crate::ui::plan_view::{View, delta_text, facts, millis, pages};
@@ -52,7 +53,11 @@ pub fn body(cx: &RenderCx<'_, Shell>, tab: &Tab, plan: &Plan) -> Element<Shell> 
     let theme = cx.theme();
     let mut content = div()
         .flex_col()
-        .gap(2.0)
+        .gap(if tab.plan_view == View::Tree {
+            0.0
+        } else {
+            2.0
+        })
         .px(10.0)
         .pb(10.0)
         .min_w(pct(100.0));
@@ -93,9 +98,13 @@ pub fn body(cx: &RenderCx<'_, Shell>, tab: &Tab, plan: &Plan) -> Element<Shell> 
 
 fn line(label: String, color: Color) -> Element<Shell> {
     text(label)
-        .text_size(12.0)
+        .text_size(13.0)
         .text_color(color)
         .whitespace_nowrap()
+}
+
+fn mono(label: String, size: f32, color: Color) -> Element<Shell> {
+    line(label, color).text_size(size).font_family(CODE_FONT)
 }
 
 /// One step and the ones under it, added to `into`.
@@ -112,9 +121,10 @@ fn step(
         0.0
     };
     let flagged = !node.warnings.is_empty();
-    let mut title = div().gap(6.0).items_center().child(
+    let mut title = div().gap(8.0).items_center().child(
         text(node.label.clone())
-            .font_bold()
+            .font_weight(600)
+            .text_size(13.0)
             .whitespace_nowrap()
             .text_color(if flagged {
                 theme.warning
@@ -123,7 +133,7 @@ fn step(
             }),
     );
     if let Some(target) = &node.target {
-        title = title.child(line(target.clone(), theme.primary));
+        title = title.child(mono(target.clone(), 12.0, theme.primary));
     }
     for warning in &node.warnings {
         title = title
@@ -142,7 +152,7 @@ fn step(
         body = body.child(line(figures.join("  ·  "), theme.muted_foreground));
     }
     for detail in &node.details {
-        body = body.child(line(detail.clone(), theme.muted_foreground));
+        body = body.child(mono(detail.clone(), 11.0, theme::dim(theme)));
     }
     // The step's share of the heaviest one.
     body = body.child(div().w(BAR).h(4.0).rounded(2.0).bg(theme.border).child(
@@ -154,11 +164,13 @@ fn step(
     ));
     into = into.child(
         div()
-            .pl(INDENT * depth as f32)
+            .pl(18.0 + INDENT * depth as f32)
+            .pr(8.0)
             .py(5.0)
             .flex_shrink_0()
             .child(body),
     );
+    into = into.child(div().h(1.0).flex_shrink_0().bg(theme.border.alpha(0.5)));
     for child in &node.children {
         into = step(theme, child, depth + 1, scale, into);
     }

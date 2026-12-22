@@ -9,6 +9,7 @@ use std::time::Duration;
 use higanbana_gpui::anim::Animator;
 use higanbana_gpui::layout::TextMeasurer;
 use higanbana_gpui::prelude::*;
+use higanbana_gpui::testing::Headless;
 use higanbana_gpui::{Size, Stats, TextStyle, Tree, size};
 use violet_app::Event;
 use violet_core::ports::SecretStore;
@@ -23,7 +24,7 @@ use crate::completion::Need;
 use crate::settings::Settings;
 use crate::ui::Services;
 use crate::ui::mcp_flow::Workbench as _;
-use crate::ui::state::Link;
+use crate::ui::state::{Folder, Link, Loadable, TreeFilter};
 
 /// A shell on a folder of its own, with one saved connection.
 pub(super) struct Fixture {
@@ -51,8 +52,10 @@ pub(super) fn fixture() -> Fixture {
     profile.database = "shop".into();
     let id = profile.id;
     services.profiles.upsert(profile, None).expect("it saves");
+    let mut shell = Shell::new(services, Settings::default(), Arc::new(|| {}));
+    shell.open_tab(Some(id), "");
     Fixture {
-        shell: Shell::new(services, Settings::default(), Arc::new(|| {})),
+        shell,
         id,
         root,
     }
@@ -269,6 +272,36 @@ fn answers_go_in_the_editor_and_never_run() {
     assert!(shell.requests.is_empty() && shell.queued.is_empty());
 }
 
+fn composer() -> higanbana_gpui::ElementId {
+    higanbana_gpui::components::ChatPanel::<Shell>::input_id("agent-chat")
+}
+
+#[test]
+fn the_chat_says_what_the_agent_panel_holds() {
+    use crate::ui::agent_flow::Entry;
+    use higanbana_gpui::components::ChatRole;
+
+    let mut fixture = fixture();
+    let shell = &mut fixture.shell;
+    shell.agent.panel.open = true;
+    let entries = &mut shell.agent.panel.entries;
+    entries.push(Entry::User("list the orders".into()));
+    entries.push(Entry::Notice {
+        text: "one moment".into(),
+        error: false,
+    });
+    shell.sync_chat();
+    let roles: Vec<ChatRole> = shell.agent.chat.messages().iter().map(|m| m.role).collect();
+    assert_eq!(roles, [ChatRole::User, ChatRole::Entry(1)]);
+
+    // Another conversation in its place.
+    shell.agent.panel.entries = vec![Entry::User("and the lines".into())];
+    draw(shell);
+    let chat = &shell.agent.chat;
+    assert_eq!(chat.len(), 1);
+    assert_eq!(chat.messages()[0].text(), "and the lines");
+}
+
 #[test]
 fn the_window_draws_with_the_agent_and_a_failed_run() {
     let mut fixture = fixture();
@@ -276,14 +309,14 @@ fn the_window_draws_with_the_agent_and_a_failed_run() {
     let shell = &mut fixture.shell;
     connect(shell, id);
     let tree = draw(shell);
-    assert!(tree.find("run").is_some() && tree.find("agent-input").is_none());
+    assert!(tree.find("run").is_some() && tree.find(composer()).is_none());
     assert!(tree.find("fix-with-ai").is_none());
 
     shell.agent.panel.open = true;
     let active = shell.active;
     shell.tabs[active].outcome = Some(Outcome::Failed(DbError::new(ErrorKind::Query, "no")));
     let tree = draw(shell);
-    let panel = tree.rect(tree.find("agent-input").expect("the composer"));
+    let panel = tree.rect(tree.find(composer()).expect("the composer"));
     assert!(
         panel.size.width > 200.0 && panel.origin.x > 900.0,
         "{panel:?}"
@@ -307,6 +340,22 @@ fn every_icon_the_shell_names_exists() {
         include_str!("scripts.rs"),
         include_str!("revisions.rs"),
         include_str!("tree.rs"),
+        include_str!("folders.rs"),
+        include_str!("keyspace.rs"),
+        include_str!("chooser.rs"),
+        include_str!("server.rs"),
+        include_str!("data.rs"),
+        include_str!("edit.rs"),
+        include_str!("export.rs"),
+        include_str!("reference.rs"),
+        include_str!("results.rs"),
+        include_str!("grid.rs"),
+        include_str!("chrome.rs"),
+        include_str!("history.rs"),
+        include_str!("projects.rs"),
+        include_str!("providers.rs"),
+        include_str!("pulse.rs"),
+        include_str!("transactions.rs"),
     ];
     higanbana_gpui::icon::register(super::icons::set());
     for source in sources {
@@ -329,7 +378,7 @@ fn the_shortcuts_and_health_dialogs_draw() {
     let id = fixture.id;
     let shell = &mut fixture.shell;
     connect(shell, id);
-    shell.open_keys(&mut EventCx::default());
+    shell.open_keys();
     assert!(draw(shell).find("keys-done").is_some());
     shell.keys.open = false;
     shell.open_health(id);
@@ -339,13 +388,12 @@ fn the_shortcuts_and_health_dialogs_draw() {
 
 /// Saves the active editor as `name`, as the prompt does.
 fn save_as(shell: &mut Shell, name: &str, comment: &str) -> PathBuf {
-    let mut cx = EventCx::default();
-    shell.save_script(shell.tabs[shell.active].id, "", &mut cx);
+    shell.save_script(shell.tabs[shell.active].id, "");
     assert!(shell.script_prompt.is_open());
     assert!(draw(shell).find("script-name").is_some());
     shell.script_prompt.name.set_text(name);
     shell.script_prompt.comment.set_text(comment);
-    shell.submit_script_prompt(&mut cx);
+    shell.submit_script_prompt();
     assert!(
         !shell.script_prompt.is_open(),
         "{:?}",
@@ -384,7 +432,10 @@ fn a_script_is_saved_listed_and_opened_again() {
     assert!(!tab.unsaved());
 
     let root = shell.tree.connection_node(id).expect("the connection");
-    assert_eq!(labels(shell, root), ["Scripts", "public"]);
+    assert_eq!(
+        labels(shell, root),
+        ["Scripts", "Schemas", "Triggers", "Roles", "Extensions"]
+    );
     let scripts = shell.tree.scripts_node(id, "", "").expect("its scripts");
     assert_eq!(labels(shell, scripts), ["100% sales"]);
 
@@ -402,10 +453,9 @@ fn a_script_is_saved_listed_and_opened_again() {
 
     // Another script cannot take its name.
     shell.open_tab(Some(id), "SELECT 2;");
-    let mut cx = EventCx::default();
-    shell.save_script(shell.tabs[shell.active].id, "", &mut cx);
+    shell.save_script(shell.tabs[shell.active].id, "");
     shell.script_prompt.name.set_text("100% sales");
-    shell.submit_script_prompt(&mut cx);
+    shell.submit_script_prompt();
     assert!(shell.script_prompt.is_open() && shell.script_prompt.error.is_some());
     draw(shell);
 }
@@ -423,7 +473,11 @@ fn scripts_show_while_the_connection_fails() {
         .insert(id, Link::Failed("refused".into()));
     shell.rebuild_tree();
     let root = shell.tree.connection_node(id).expect("the connection");
-    assert_eq!(labels(shell, root), ["Scripts", "refused"]);
+    assert_eq!(labels(shell, root), ["Scripts"]);
+    assert_eq!(
+        shell.tree.child_state(root),
+        Some(higanbana_gpui::components::ChildState::Error("refused"))
+    );
     draw(shell);
 }
 
@@ -437,7 +491,11 @@ fn a_script_of_another_database_opens_a_session_there() {
     violet_storage::scripts::write(&path, "SELECT 1").expect("it is written");
     shell.reload_scripts();
     let scripts = shell.tree.scripts_node(id, "", "").expect("its scripts");
-    assert_eq!(labels(shell, scripts), ["log · audit"]);
+    assert_eq!(labels(shell, scripts), ["log"]);
+    let higanbana_gpui::components::Children::Nodes(kids) = shell.tree.children(scripts) else {
+        panic!("no scripts");
+    };
+    assert_eq!(shell.tree.detail(kids[0]), Some("audit"));
     shell.open_script(path);
     let session = shell.tabs[shell.active].connection.expect("a session");
     assert_ne!(session, id);
@@ -568,7 +626,7 @@ fn an_earlier_version_is_shown_commented_and_restored() {
     type_in(shell, "SELECT 2;\n-- same");
     let mut cx = EventCx::default();
     let tab = shell.tabs[active].id;
-    shell.save_script(tab, "second", &mut cx);
+    shell.save_script(tab, "second");
 
     shell.open_revisions(path.clone());
     let d = &shell.revisions;
@@ -586,12 +644,22 @@ fn an_earlier_version_is_shown_commented_and_restored() {
         restore.origin.y + restore.size.height <= 860.0,
         "{restore:?}"
     );
-    let diff = tree.rect(tree.find("revisions-diff").expect("the diff"));
+    let diff = tree.rect(
+        tree.find(higanbana_gpui::components::DiffView::<Shell>::scroll_id(
+            "revisions-diff",
+        ))
+        .expect("the diff"),
+    );
     assert!(
         diff.size.width > 400.0 && diff.size.height > 100.0,
         "{diff:?}"
     );
+    assert_eq!(shell.revisions.diff.stats(), (1, 1));
     shell.revisions.shown = crate::ui::revisions_flow::View::Full;
+    shell.compare_revision();
+    assert!(shell.revisions.diff.is_identical());
+    let lines = shell.revisions.diff.old_len();
+    assert_eq!(shell.revisions.diff.rows().len(), lines, "nothing folded");
     draw(shell);
 
     // A comment typed is kept when another version is picked.
@@ -619,6 +687,23 @@ fn an_earlier_version_is_shown_commented_and_restored() {
     );
     assert!(tab.editor.undo());
     assert_eq!(tab.editor.text(), "SELECT 2;\n-- same");
+}
+
+#[test]
+fn the_editors_are_written_a_moment_after_they_change() {
+    let mut fixture = fixture();
+    let shell = &mut fixture.shell;
+    let mut app = Headless::new(1360.0, 860.0);
+    app.settle(shell);
+    type_in(shell, "SELECT 1;");
+    app.update(shell, |_, cx| cx.notify());
+    let written = |shell: &Shell| {
+        let session = shell.services.session.read().expect("it reads");
+        session.is_some_and(|session| session.tabs.iter().any(|tab| tab.sql == "SELECT 1;"))
+    };
+    assert!(!written(shell));
+    app.advance(shell, Duration::from_secs(2));
+    assert!(written(shell));
 }
 
 #[test]
@@ -691,18 +776,14 @@ fn changes_not_saved_can_be_dropped_on_closing() {
 
 #[test]
 fn an_edit_asks_for_one_write() {
-    use super::session::Pending;
     let mut fixture = fixture();
     let shell = &mut fixture.shell;
+    assert!(shell.keep_session(false));
     draw(shell);
-    assert_eq!(shell.session.pending, Pending::None);
+    assert!(!shell.session.waiting);
     type_in(shell, "SELECT 1;");
     draw(shell);
-    assert_eq!(shell.session.pending, Pending::Asked);
-    let mut cx = EventCx::default();
-    shell.schedule_session(&mut cx);
-    draw(shell);
-    assert_eq!(shell.session.pending, Pending::Waiting);
+    assert!(shell.session.waiting);
     assert!(shell.keep_session(false));
     let kept = shell.services.session.read().expect("it reads");
     assert_eq!(kept.expect("a session").tabs[0].sql, "SELECT 1;");
@@ -728,8 +809,8 @@ fn a_session_that_cannot_be_read_is_set_aside() {
     std::fs::create_dir_all(path.parent().expect("a folder")).expect("a folder");
     std::fs::write(&path, "{ not json").expect("it writes");
     let mut again = relaunch(&fixture);
-    assert_eq!(again.tabs.len(), 1);
-    type_in(&mut again, "new");
+    assert!(again.tabs.is_empty());
+    again.open_tab(None, "new");
     assert!(again.keep_session(false));
     let aside = std::fs::read_to_string(path.with_extension("broken.json"));
     assert_eq!(aside.expect("a copy"), "{ not json");
@@ -1042,7 +1123,7 @@ fn slow_filters_are_hinted_once_the_indexes_arrive() {
     let marks = shell.marks(&shell.tabs[active]);
     assert_eq!(marks.len(), 1, "{marks:?}");
     assert_eq!(&text[marks[0].range.clone()], "total");
-    assert!(marks[0].message.starts_with("No index: "), "{marks:?}");
+    assert_eq!(marks[0].detail, "No index");
     assert_eq!(marks[0].severity, higanbana_gpui::code::Severity::Info);
 
     // Another text is not marked with this one's hints.
@@ -1090,10 +1171,7 @@ fn a_big_table_read_whole_is_hinted() {
     std::thread::sleep(crate::diagnostics::Tracker::SETTLE);
     draw(shell);
     let marks = shell.marks(&shell.tabs[active]);
-    let told: Vec<_> = marks
-        .iter()
-        .map(|mark| mark.message.split(':').next().unwrap_or_default())
-        .collect();
+    let told: Vec<_> = marks.iter().map(|mark| mark.detail.as_str()).collect();
     assert_eq!(marks.len(), 2, "{told:?}");
     assert_eq!(told[0], "No LIMIT");
 }
@@ -1133,7 +1211,7 @@ impl violet_core::Driver for Speaks {
             default_database: String::new(),
             default_user: String::new(),
             capabilities: violet_core::Capabilities {
-                databases: false,
+                databases: true,
                 schemas: true,
                 cancel: false,
                 tls: false,
@@ -1196,4 +1274,1132 @@ fn the_editor_reads_its_connections_language() {
     shell.tabs[active].connection = Some(fixture.id);
     draw(shell);
     assert_eq!(shell.tabs[active].language, Language::Sql);
+}
+
+#[test]
+fn a_script_prompt_opens_on_its_field() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    connect(shell, id);
+    let tab = shell.tabs[shell.active].id;
+    shell.save_script(tab, "");
+    assert!(shell.script_prompt.is_open());
+    assert_eq!(draw(shell).focused(), Some("script-name".into()));
+}
+
+#[test]
+fn connections_are_filed_in_folders() {
+    use higanbana_gpui::components::DropPosition;
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    let make = |shell: &mut Shell, parent: &str, name: &str| {
+        shell.ask_connection_folder(parent);
+        shell.script_prompt.name.set_text(name);
+        shell.submit_script_prompt();
+    };
+    make(shell, "", "Prod");
+    assert!(!shell.script_prompt.is_open());
+    make(shell, "Prod", "Clients");
+    // The name is taken: the dialog stays and says so.
+    make(shell, "", "Prod");
+    assert!(shell.script_prompt.is_open() && shell.script_prompt.error.is_some());
+    draw(shell);
+    shell.script_prompt = super::scripts::ScriptPrompt::default();
+
+    let node = |shell: &Shell, folder: &str| shell.tree.folder_node(folder).expect("a folder");
+    let clients = node(shell, "Prod/Clients");
+    let shop = shell.tree.connection_node(id).expect("the connection");
+    shell.drop_nodes(&[shop], clients, DropPosition::Inside);
+    let folder = |shell: &Shell| shell.services.profiles.get(id).expect("it").folder.clone();
+    assert_eq!(folder(shell), "Prod/Clients");
+    assert_eq!(shell.tree.roots, [node(shell, "Prod")]);
+    assert_eq!(shell.tree.detail(node(shell, "Prod")), Some("1"));
+    assert_eq!(labels(shell, clients), ["Shop"]);
+
+    // Renamed while open, it stays open.
+    shell.expand(Some(node(shell, "Prod")));
+    shell.ask_rename_folder("Prod");
+    shell.script_prompt.name.set_text("Live");
+    shell.submit_script_prompt();
+    assert_eq!(folder(shell), "Live/Clients");
+    assert!(shell.tree_state.is_expanded(node(shell, "Live")));
+
+    // Beside a folder at the top is the top level.
+    let shop = shell.tree.connection_node(id).expect("the connection");
+    shell.drop_nodes(&[shop], node(shell, "Live"), DropPosition::After);
+    assert_eq!(folder(shell), "");
+    draw(shell);
+}
+
+#[test]
+fn a_table_opens_into_its_columns() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    connect(shell, id);
+    let public = shell.tree.schema_node(id, "public").expect("the schema");
+    assert_eq!(labels(shell, public), ["Tables"]);
+    let only = |shell: &Shell, parent| match shell.tree.children(parent) {
+        higanbana_gpui::components::Children::Nodes([kid]) => *kid,
+        other => panic!("not one child: {other:?}"),
+    };
+    let orders = only(shell, only(shell, public));
+    shell.expand(Some(orders));
+    shell.tree_toggled(orders, true);
+    let key = (id, "public".to_owned(), "orders".to_owned());
+    assert!(shell.explorer.columns.contains_key(&key));
+    shell.handle(Event::Columns {
+        id,
+        schema: "public".into(),
+        relation: "orders".into(),
+        result: Ok(vec![ColumnInfo {
+            name: "id".into(),
+            data_type: "bigint".into(),
+            nullable: false,
+            default: None,
+            primary_key: true,
+            comment: None,
+        }]),
+    });
+    shell.rebuild_tree();
+    let column = only(shell, orders);
+    assert_eq!(shell.tree.name(column), "id");
+    assert_eq!(shell.tree.tip(column).as_deref(), Some("id bigint NOT NULL"));
+    assert_eq!(shell.tree.detail(column), Some("bigint"));
+    assert_eq!(shell.tree.icon(column, false), Some("key"));
+
+    // A refresh drops the columns; the open table asks for them again.
+    shell.refresh_connection(id);
+    assert!(!shell.explorer.columns.contains_key(&key));
+    shell.load_open_nodes();
+    assert!(shell.explorer.columns.contains_key(&key));
+}
+
+#[test]
+fn a_click_on_a_table_shows_its_data_once() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    let shop = shell.tree.connection_node(id).expect("the connection");
+    // Not connected, a click asks for it instead of opening the node.
+    assert!(!shell.tree.opens_on_click(shop));
+    shell.tree_clicked(shop);
+    assert!(matches!(shell.link(id), Link::Connecting));
+    assert!(shell.tree_state.is_expanded(shop));
+    connect(shell, id);
+    assert!(shell.tree.opens_on_click(shop));
+    assert!(shell.tree.tip(shop).is_some());
+
+    shell.tree_state.set_filter("orders");
+    draw(shell);
+    let rows = shell.tree_state.cached_rows().expect("rows");
+    let orders = rows.last().expect("the table").id;
+    assert_eq!(shell.tree.name(orders), "orders");
+    assert!(!shell.tree.opens_on_click(orders));
+    let before = shell.tabs.len();
+    shell.tree_clicked(orders);
+    assert_eq!(shell.tabs.len(), before + 1);
+    let shown = shell.tabs[shell.active].id;
+    assert_eq!(shell.tabs[shell.active].title, "orders");
+    // The second click of a double one, and a click from another tab, go
+    // to the same tab.
+    shell.tree_activated(orders);
+    shell.open_tab(Some(id), "");
+    shell.tree_clicked(orders);
+    assert_eq!(shell.tabs.len(), before + 2);
+    assert_eq!(shell.tabs[shell.active].id, shown);
+}
+
+/// The answer to a folder's query: rows of three columns.
+fn listed(rows: &[[Option<&str>; 3]]) -> violet_core::QueryOutput {
+    let column = |name: &str| violet_core::ColumnMeta {
+        name: name.into(),
+        type_name: None,
+        numeric: false,
+    };
+    let mut set = violet_core::ResultSet {
+        columns: vec![column("name"), column("schema"), column("table")],
+        ..Default::default()
+    };
+    for row in rows {
+        set.rows.push(*row);
+    }
+    violet_core::QueryOutput {
+        sets: vec![set],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_catalog_folder_lists_when_it_opens() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    connect(shell, id);
+    let triggers = shell.tree.catalog_node(id, Folder::Triggers).expect("it");
+    assert!(shell.folder_requests.is_empty());
+    let open = |shell: &mut Shell| {
+        shell.expand(Some(triggers));
+        shell.tree_toggled(triggers, true);
+        let request = *shell.folder_requests.keys().next().expect("a request");
+        assert_eq!(shell.folder_requests.len(), 1);
+        request
+    };
+    let request = open(shell);
+    // Opened again before the answer, it is not asked twice.
+    shell.tree_toggled(triggers, true);
+    assert_eq!(shell.folder_requests.len(), 1);
+    shell.handle(Event::QueryFinished {
+        request,
+        result: Ok(listed(&[[Some("audit"), Some("public"), Some("orders")]])),
+    });
+    shell.rebuild_tree();
+    assert_eq!(labels(shell, triggers), ["audit"]);
+    assert_eq!(shell.tree.detail(triggers), Some("1"));
+    let audit = match shell.tree.children(triggers) {
+        higanbana_gpui::components::Children::Nodes([kid]) => *kid,
+        other => panic!("not one trigger: {other:?}"),
+    };
+    assert_eq!(shell.tree.detail(audit), Some("orders"));
+    assert_eq!(shell.tree.tip(audit).as_deref(), Some("On public.orders"));
+
+    // A refresh lists it again, as it is open; nothing in it says so.
+    shell.refresh_connection(id);
+    shell.rebuild_tree();
+    shell.load_open_nodes();
+    let request = *shell.folder_requests.keys().next().expect("a request");
+    shell.handle(Event::QueryFinished {
+        request,
+        result: Ok(listed(&[])),
+    });
+    shell.rebuild_tree();
+    assert_eq!(labels(shell, triggers), ["None"]);
+    draw(shell);
+
+    // A failure stays until it is asked again.
+    shell.refresh_connection(id);
+    shell.rebuild_tree();
+    let request = open(shell);
+    shell.handle(Event::QueryFinished {
+        request,
+        result: Err(DbError::new(ErrorKind::Query, "permission denied")),
+    });
+    shell.rebuild_tree();
+    assert!(matches!(
+        shell.tree.children(triggers),
+        higanbana_gpui::components::Children::Error(error) if error.contains("denied")
+    ));
+    open(shell);
+}
+
+#[test]
+fn a_server_lists_its_databases() {
+    let mut fixture = fixture();
+    let shell = &mut fixture.shell;
+    let driver = Arc::new(Speaks(violet_core::Language::Sql));
+    shell.services.backend.registry().add(driver);
+    let mut profile = ConnectionProfile::new(violet_core::DriverId::new("spoken"), 1);
+    profile.name = "Server".into();
+    profile.database = "shop".into();
+    profile.show_all_databases = true;
+    let id = profile.id;
+    shell.services.profiles.upsert(profile, None).expect("saved");
+    let online = |shell: &mut Shell, id, database: &str| {
+        shell.handle(Event::Connected {
+            id,
+            server: ServerInfo {
+                version: "1".into(),
+                database: database.into(),
+                user: "me".into(),
+            },
+        });
+    };
+    online(shell, id, "shop");
+    let server = shell.tree.connection_node(id).expect("the connection");
+    assert_eq!(
+        shell.tree.children(server),
+        higanbana_gpui::components::Children::Loading
+    );
+    shell.handle(Event::Databases {
+        id,
+        result: Ok(vec!["logs".into(), "shop".into(), "template1".into()]),
+    });
+    shell.rebuild_tree();
+    assert_eq!(labels(shell, server), ["logs", "shop", "template1"]);
+
+    // Its own is on the connection's session.
+    let own = shell.tree.database_node(id, "shop").expect("its own");
+    assert!(shell.tree.opens_on_click(own));
+    assert_eq!(labels(shell, own), ["Schemas", "Triggers"]);
+    // Another gets a session of its own, and stays the same node.
+    let logs = shell.tree.database_node(id, "logs").expect("another");
+    assert_eq!(labels(shell, logs), [""; 0]);
+    assert!(!shell.tree.opens_on_click(logs));
+    shell.tree_clicked(logs);
+    let session = shell.explorer.opened(id, "logs").expect("a session");
+    assert!(matches!(shell.link(session), Link::Connecting));
+    assert!(shell.tree_state.is_expanded(logs));
+    online(shell, session, "logs");
+    shell.handle(Event::Schemas {
+        id: session,
+        result: Ok(vec!["public".into()]),
+    });
+    shell.rebuild_tree();
+    assert_eq!(shell.tree.session_node(session), Some(logs));
+    assert_eq!(labels(shell, logs), ["Schemas", "Triggers"]);
+    assert!(shell.tree.schema_node(session, "public").is_some());
+    draw(shell);
+
+    // Closed, it folds; the connection stays as it was.
+    shell.handle(Event::Disconnected { id: session });
+    assert!(!shell.tree_state.is_expanded(logs));
+    assert!(shell.link(id).is_online());
+    assert!(!shell.tree.opens_on_click(logs));
+
+    // The ones left out are counted, and can come back.
+    let scope = crate::ui::state::Explorer::database_scope(id);
+    let picked: std::collections::BTreeSet<String> = ["shop".to_owned()].into();
+    shell.settings.database_filters.insert(scope.clone(), picked.clone());
+    shell.explorer.database_filters.insert(scope.clone(), picked);
+    shell.rebuild_tree();
+    assert_eq!(labels(shell, server), ["shop", "2 hidden databases"]);
+    draw(shell);
+    shell.set_tree_filter(TreeFilter::Databases, &scope, None);
+    assert_eq!(labels(shell, server), ["logs", "shop", "template1"]);
+    let kept = shell.services.settings.read().expect("it reads");
+    assert!(kept.expect("settings").database_filters.is_empty());
+}
+
+#[test]
+fn a_mysql_database_shows_its_tables_straight_away() {
+    let mut fixture = fixture();
+    let shell = &mut fixture.shell;
+    let mut profile = ConnectionProfile::new(violet_core::DriverId::new("mysql"), 3306);
+    profile.name = "My".into();
+    let id = profile.id;
+    shell.services.profiles.upsert(profile, None).expect("saved");
+    shell.handle(Event::Connected {
+        id,
+        server: ServerInfo {
+            version: "MySQL 9".into(),
+            database: "public".into(),
+            user: "me".into(),
+        },
+    });
+    let root = shell.tree.connection_node(id).expect("the connection");
+    assert_eq!(labels(shell, root), ["Triggers", "Roles"]);
+    let note = shell.tree.child_state(root);
+    assert_eq!(note, Some(higanbana_gpui::components::ChildState::Loading));
+    shell.handle(Event::Schemas {
+        id,
+        result: Ok(vec!["public".into()]),
+    });
+    let objects = shell.explorer.objects.get(&(id, "public".into()));
+    assert!(matches!(objects, Some(Loadable::Loading)));
+    shell.handle(Event::Objects {
+        id,
+        schema: "public".into(),
+        result: Ok(vec![table("orders")]),
+    });
+    shell.rebuild_tree();
+    assert_eq!(labels(shell, root), ["Tables", "Triggers", "Roles"]);
+    assert!(shell.tree.child_state(root).is_none());
+    // Without a database of its own, each shows as one.
+    shell.handle(Event::Schemas {
+        id,
+        result: Ok(vec!["a".into(), "b".into()]),
+    });
+    shell.rebuild_tree();
+    assert_eq!(labels(shell, root), ["a", "b", "Triggers", "Roles"]);
+    let a = shell.tree.schema_node(id, "a").expect("a database");
+    assert_eq!(shell.tree.icon(a, false), Some("database"));
+}
+
+#[test]
+fn the_tree_only_names_icons_that_exist() {
+    higanbana_gpui::icon::register(super::icons::set());
+    for name in ["funnel", "info", "zap", "lock", "package", "layers"] {
+        assert!(higanbana_gpui::icon::exists(name), "no icon {name}");
+    }
+}
+
+#[test]
+fn the_filter_is_after_names_and_not_groups() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    connect(shell, id);
+    let shown = |shell: &mut Shell, filter: &str| -> Vec<String> {
+        shell.tree_state.set_filter(filter);
+        draw(shell);
+        let rows = shell.tree_state.cached_rows().expect("rows");
+        rows.iter()
+            .map(|row| shell.tree.name(row.id).to_owned())
+            .collect()
+    };
+    assert_eq!(shown(shell, "ORD"), ["Shop", "Schemas", "public", "Tables", "orders"]);
+    assert!(shown(shell, "tables").is_empty());
+}
+
+/// Connected to a server that speaks `language`, on `database`.
+fn speaking(
+    shell: &mut Shell,
+    language: violet_core::Language,
+    driver: &str,
+    database: &str,
+) -> ConnectionId {
+    shell
+        .services
+        .backend
+        .registry()
+        .add(Arc::new(Speaks(language)));
+    let mut profile = ConnectionProfile::new(violet_core::DriverId::new(driver), 1);
+    profile.name = "Spoken".into();
+    profile.database = database.into();
+    let id = profile.id;
+    shell.services.profiles.upsert(profile, None).expect("saved");
+    shell.handle(Event::Connected {
+        id,
+        server: ServerInfo {
+            version: "1".into(),
+            database: database.into(),
+            user: "me".into(),
+        },
+    });
+    id
+}
+
+fn key(name: &str, subtype: &str) -> DbObject {
+    DbObject {
+        schema: "db0".into(),
+        kind: ObjectKind::Key,
+        subtype: Some(subtype.into()),
+        ..table(name)
+    }
+}
+
+#[test]
+fn a_key_value_store_lists_its_keys_a_page_at_a_time() {
+    let mut fixture = fixture();
+    let shell = &mut fixture.shell;
+    let id = speaking(shell, violet_core::Language::Redis, "spoken", "db0");
+    shell.handle(Event::Schemas {
+        id,
+        result: Ok(vec!["db0".into(), "db1".into()]),
+    });
+    shell.rebuild_tree();
+    shell.load_open_nodes();
+    let own = shell.tree.schema_node(id, "db0").expect("its database");
+    assert!(shell.tree_state.is_expanded(own));
+    let entry = (id, "db0".to_owned());
+    assert!(shell.explorer.keys.get(&entry).is_some_and(|k| k.loading));
+
+    let page = |names: &[&str], next: Option<&str>| {
+        Ok(violet_core::EntryPage {
+            objects: names.iter().map(|name| key(name, "hash")).collect(),
+            next: next.map(str::to_owned),
+        })
+    };
+    let entries = |pattern: &str, more, result| Event::Entries {
+        id,
+        schema: "db0".into(),
+        pattern: pattern.into(),
+        more,
+        result,
+    };
+    shell.handle(entries("*", false, page(&["user:1"], Some("7"))));
+    shell.rebuild_tree();
+    let all = "Match keys, e.g. user:*";
+    assert_eq!(labels(shell, own), [all, "user:1", "Load more keys…"]);
+    assert_eq!(shell.tree.detail(own), Some("1+"));
+    draw(shell);
+
+    let higanbana_gpui::components::Children::Nodes(kids) = shell.tree.children(own) else {
+        panic!("the keys");
+    };
+    let (glob, first, more) = (kids[0], kids[1], kids[2]);
+    assert_eq!(shell.tree.icon(first, false), Some("braces"));
+    shell.tree_clicked(more);
+    assert!(shell.explorer.keys[&entry].loading);
+    shell.handle(entries("*", true, page(&["user:2"], None)));
+    shell.rebuild_tree();
+    assert_eq!(labels(shell, own), [all, "user:1", "user:2"]);
+
+    // The glob is asked in a dialog, and lists from the start.
+    shell.tree_clicked(glob);
+    assert!(shell.dialog_open());
+    draw(shell);
+    shell.key_prompt.text.set_text("cart");
+    shell.submit_key_prompt();
+    assert!(!shell.dialog_open());
+    assert_eq!(shell.explorer.keys[&entry].glob(), "*cart*");
+    shell.handle(entries("*cart*", false, page(&[], None)));
+    shell.rebuild_tree();
+    assert_eq!(labels(shell, own), ["*cart*", "No keys match"]);
+
+    // A command that changed nothing says so.
+    shell.ask_key(id, &key("user:1", "hash"), crate::ui::key_flow::KeyOp::Ttl);
+    draw(shell);
+    shell.key_prompt.text.set_text("soon");
+    shell.submit_key_prompt();
+    assert!(shell.key_prompt.error.is_some());
+    shell.key_prompt.text.set_text("60");
+    shell.submit_key_prompt();
+    assert_eq!(shell.key_requests.len(), 1);
+}
+
+#[test]
+fn the_databases_to_show_are_picked() {
+    let mut fixture = fixture();
+    let shell = &mut fixture.shell;
+    let id = speaking(shell, violet_core::Language::Redis, "spoken", "db0");
+    shell.choose_databases(id);
+    assert!(!shell.dialog_open(), "nothing is listed yet");
+    shell.handle(Event::Schemas {
+        id,
+        result: Ok(vec!["db0".into(), "db1".into(), "db2".into()]),
+    });
+    shell.choose_databases(id);
+    draw(shell);
+    let choice = shell.chooser.choice.as_mut().expect("it opened");
+    choice.picked.clear();
+    shell.save_choice();
+    assert!(shell.dialog_open(), "none picked is no choice");
+    let choice = shell.chooser.choice.as_mut().expect("still open");
+    choice.picked.insert("db1".into());
+    shell.save_choice();
+    let node = shell.tree.connection_node(id).expect("the connection");
+    // The one the editors are on always shows.
+    assert_eq!(labels(shell, node), ["db0", "db1"]);
+    // All of them is no filter.
+    shell.choose_databases(id);
+    let choice = shell.chooser.choice.as_mut().expect("it opened");
+    choice.picked = choice.all.iter().cloned().collect();
+    shell.save_choice();
+    assert!(shell.settings.database_filters.is_empty());
+}
+
+fn one_cell(value: &str) -> violet_core::QueryOutput {
+    let mut set = violet_core::ResultSet {
+        columns: vec![violet_core::ColumnMeta {
+            name: "definition".into(),
+            type_name: None,
+            numeric: false,
+        }],
+        ..violet_core::ResultSet::default()
+    };
+    set.rows.push([Some(value)]);
+    violet_core::QueryOutput {
+        sets: vec![set],
+        elapsed: Duration::ZERO,
+        ..violet_core::QueryOutput::default()
+    }
+}
+
+#[test]
+fn a_function_opens_its_definition() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    connect(shell, id);
+    let function = DbObject {
+        kind: ObjectKind::Function,
+        ..table("total(a integer)")
+    };
+    shell.handle(Event::Objects {
+        id,
+        schema: "public".into(),
+        result: Ok(vec![function]),
+    });
+    shell.rebuild_tree();
+    let public = shell.tree.schema_node(id, "public").expect("the schema");
+    let higanbana_gpui::components::Children::Nodes(groups) = shell.tree.children(public) else {
+        panic!("groups");
+    };
+    let higanbana_gpui::components::Children::Nodes(functions) = shell.tree.children(groups[0])
+    else {
+        panic!("functions");
+    };
+    let node = functions[0];
+    let tabs = shell.tabs.len();
+    shell.tree_clicked(node);
+    let request = *shell.definitions.keys().next().expect("it is read");
+    shell.handle(Event::QueryFinished {
+        request,
+        result: Ok(one_cell("CREATE FUNCTION total() …")),
+    });
+    assert_eq!(shell.tabs.len(), tabs + 1);
+    let tab = &shell.tabs[shell.active];
+    assert_eq!(tab.title, "total");
+    assert_eq!(tab.editor.text(), "CREATE FUNCTION total() …;\n");
+    // Asked again, the same editor comes forward.
+    shell.tree_clicked(node);
+    assert!(shell.definitions.is_empty());
+}
+
+#[test]
+fn names_on_the_server_are_changed_with_care() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    connect(shell, id);
+    let target = super::server::Target::Relation {
+        schema: "public".into(),
+        name: "orders".into(),
+        kind: ObjectKind::Table,
+    };
+    shell.ask_name(id, target.clone());
+    draw(shell);
+    shell.name_prompt.name.set_text(" ");
+    shell.submit_name();
+    assert!(shell.name_prompt.error.is_some());
+    shell.name_prompt.name.set_text("sales");
+    shell.submit_name();
+    assert!(!shell.dialog_open());
+    let request = *shell.changes.keys().next().expect("it is sent");
+    shell.handle(Event::QueryFinished {
+        request,
+        result: Err(DbError::new(ErrorKind::Query, "denied")),
+    });
+    assert!(shell.changes.is_empty());
+
+    // The connection's own database is neither renamed nor deleted.
+    shell.ask_name(id, super::server::Target::Database("shop".into()));
+    shell.ask_drop_database(id, "shop");
+    assert!(!shell.dialog_open());
+
+    // Another goes only once its phrase is typed.
+    shell.ask_drop_database(id, "old");
+    draw(shell);
+    shell.drop_prompt.typed.set_text("old");
+    shell.drop_database();
+    assert!(shell.changes.is_empty() && shell.dialog_open());
+    let phrase = shell.drop_prompt.ask.as_ref().expect("open").phrase.clone();
+    shell.drop_prompt.typed.set_text(phrase);
+    shell.drop_database();
+    assert_eq!(shell.changes.len(), 1);
+    assert!(!shell.dialog_open());
+}
+
+#[test]
+fn a_tables_statistics_show() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    connect(shell, id);
+    shell.open_table_stats(id, "public", "orders");
+    draw(shell);
+    let view = shell.table_stats.as_mut().expect("the dialog");
+    view.stats = Loadable::Ready(crate::stats::TableStats {
+        total_bytes: Some(4096.0),
+        indexes: vec![crate::stats::IndexStat {
+            name: "orders_idx".into(),
+            scans: Some(0.0),
+            bytes: Some(1.0),
+        }],
+        ..crate::stats::TableStats::default()
+    });
+    draw(shell);
+}
+
+/// A page of `orders`: ids from `from`, each with a customer.
+fn orders(from: usize, count: usize, more: bool) -> violet_core::QueryOutput {
+    let meta = |name: &str, numeric: bool| violet_core::ColumnMeta {
+        name: name.into(),
+        type_name: None,
+        numeric,
+    };
+    let mut set = violet_core::ResultSet {
+        columns: vec![meta("id", true), meta("customer_id", true), meta("note", false)],
+        ..Default::default()
+    };
+    for id in from..from + count {
+        let id = id.to_string();
+        set.rows.push([Some(id.as_str()), Some("7"), None]);
+    }
+    violet_core::QueryOutput {
+        sets: vec![set],
+        elapsed: Duration::from_millis(3),
+        page: Some(violet_core::PageInfo {
+            offset: from as u64 - 1,
+            limit: 200,
+            has_more: more,
+        }),
+        cached: None,
+    }
+}
+
+/// Answers what tab `tab` is running.
+fn answer(shell: &mut Shell, tab: u64, output: violet_core::QueryOutput) {
+    let request = shell.tab(tab).and_then(|tab| tab.running).expect("a run");
+    shell.handle(Event::QueryFinished {
+        request,
+        result: Ok(output),
+    });
+}
+
+/// `orders` open in a data tab, its first two rows read.
+fn browsing(shell: &mut Shell, id: ConnectionId) -> u64 {
+    connect(shell, id);
+    shell.browse(id, &table("orders"));
+    let tab = shell.tabs[shell.active].id;
+    answer(shell, tab, orders(1, 2, true));
+    let named = |name: &str, primary_key: bool| ColumnInfo {
+        primary_key,
+        ..column(name)
+    };
+    draw(shell);
+    shell.handle(Event::Columns {
+        id,
+        schema: "public".into(),
+        relation: "orders".into(),
+        result: Ok(vec![
+            named("id", true),
+            named("customer_id", false),
+            named("note", false),
+        ]),
+    });
+    draw(shell);
+    tab
+}
+
+#[test]
+fn a_data_tab_filters_sorts_and_reads_on() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    let tab = browsing(shell, id);
+    assert_eq!(shell.tab(tab).expect("a tab").sent, "SELECT * FROM \"public\".\"orders\"");
+
+    // The next page joins the rows on show.
+    shell.fetch_more(tab, false);
+    answer(shell, tab, orders(3, 2, false));
+    let rows = |shell: &Shell| shell.tab(tab).expect("there").grid().expect("there").set().rows.len();
+    assert_eq!(rows(shell), 4);
+    shell.fetch_more(tab, false);
+    assert!(shell.tab(tab).expect("there").running.is_none(), "all are read");
+
+    // The server sorts and filters.
+    shell.sort_results(tab, Some((2, higanbana_gpui::components::SortDir::Desc)));
+    assert!(shell.tab(tab).expect("there").sent.contains("ORDER BY \"note\" DESC"));
+    answer(shell, tab, orders(1, 2, false));
+    shell.tab_mut(tab).expect("there").reading.filter.set_text("id > 1; DROP TABLE t");
+    shell.run_data(tab, violet_app::CachePolicy::Use);
+    assert!(shell.tab(tab).expect("there").running.is_none(), "one condition only");
+    shell.tab_mut(tab).expect("there").reading.filter.set_text("id > 1");
+    shell.run_data(tab, violet_app::CachePolicy::Use);
+    let sent = shell.tab(tab).expect("there").sent.clone();
+    assert!(sent.contains("id > 1") && sent.contains("ORDER BY"), "{sent}");
+    answer(shell, tab, orders(2, 1, false));
+    draw(shell);
+    // Data tabs are not kept for the next launch.
+    assert!(!relaunch(&fixture).tabs.iter().any(|tab| tab.title == "orders"));
+}
+
+#[test]
+fn a_querys_sort_wraps_it_and_comes_off() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    connect(shell, id);
+    let tab = shell.open_tab(Some(id), "SELECT id, note FROM orders;");
+    shell.run_active(crate::ui::action::RunScope::Statement);
+    let sent = shell.tab(tab).expect("there").sent.clone();
+    answer(shell, tab, orders(1, 2, true));
+    let sort = higanbana_gpui::components::SortDir::Asc;
+    shell.sort_results(tab, Some((0, sort)));
+    let sorted = shell.tab(tab).expect("there").sent.clone();
+    assert!(sorted.contains(&sent) && sorted.ends_with("ORDER BY 1 ASC"), "{sorted}");
+    answer(shell, tab, orders(1, 2, true));
+    draw(shell);
+    assert_eq!(shell.tab(tab).expect("there").grid().expect("there").state.sort, Some((0, sort)));
+    shell.sort_results(tab, None);
+    assert_eq!(shell.tab(tab).expect("there").sent, sent);
+}
+
+#[test]
+fn rows_change_only_once_reviewed_and_applied() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    let tab = browsing(shell, id);
+    let reading = |shell: &Shell| {
+        let reading = &shell.tab(tab).expect("there").reading;
+        (reading.edits.len(), reading.added, reading.deleted.len())
+    };
+    // The key does not change, and a NULL left alone stays NULL.
+    shell.type_cell(tab, (0, 0), "9".into());
+    shell.type_cell(tab, (0, 2), String::new());
+    assert_eq!(reading(shell), (0, 0, 0));
+    shell.type_cell(tab, (0, 2), "it's".into());
+    shell.type_cell(tab, (0, 1), "8".into());
+    shell.type_cell(tab, (0, 1), "7".into());
+    assert_eq!(reading(shell), (1, 0, 0), "back to the server's is no change");
+    let mut cx = EventCx::default();
+    shell.add_row(tab, &mut cx);
+    shell.add_row(tab, &mut cx);
+    shell.type_cell(tab, (3, 0), "9".into());
+    shell.delete_rows(tab, vec![1, 2]);
+    assert_eq!(reading(shell), (2, 1, 1));
+    draw(shell);
+
+    // Reading again would drop them.
+    shell.refresh_rows(tab);
+    assert!(shell.tab(tab).expect("there").running.is_none());
+    shell.review_edits(tab);
+    let sql = shell.edit_review.as_ref().expect("a review").sql.clone();
+    assert_eq!(
+        sql,
+        "DELETE FROM \"public\".\"orders\"\nWHERE \"id\" = '2';\n\n\
+         UPDATE \"public\".\"orders\"\nSET \"note\" = 'it''s'\nWHERE \"id\" = '1';\n\n\
+         INSERT INTO \"public\".\"orders\" (\"id\")\nVALUES ('9');"
+    );
+    draw(shell);
+    assert!(shell.applying.is_empty(), "nothing ran yet");
+
+    shell.apply_edits();
+    let request = *shell.applying.keys().next().expect("a write");
+    shell.handle(Event::QueryFinished {
+        request,
+        result: Err(DbError::new(ErrorKind::Query, "refused")),
+    });
+    assert_eq!(reading(shell), (2, 1, 1), "a failed write keeps them");
+    draw(shell);
+    shell.review_edits(tab);
+    shell.apply_edits();
+    let request = *shell.applying.keys().next().expect("a write");
+    shell.handle(Event::QueryFinished {
+        request,
+        result: Ok(violet_core::QueryOutput::default()),
+    });
+    assert_eq!(reading(shell), (0, 0, 0));
+    assert!(shell.tab(tab).expect("there").running.is_some(), "read again");
+}
+
+#[test]
+fn a_foreign_key_opens_the_row_it_points_at() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    let tab = browsing(shell, id);
+    shell.handle(Event::ForeignKeys {
+        id,
+        schema: "public".into(),
+        result: Ok(vec![ForeignKey {
+            name: "fk".into(),
+            schema: "public".into(),
+            table: "orders".into(),
+            columns: vec!["customer_id".into()],
+            ref_schema: "public".into(),
+            ref_table: "customers".into(),
+            ref_columns: vec!["id".into()],
+        }]),
+    });
+    draw(shell);
+    assert_eq!(shell.tab(tab).expect("there").reading.links, [false, true, false]);
+    shell.follow_key(tab, 0, 1);
+    let step = &shell.reference.as_ref().expect("a panel").steps[0];
+    let super::reference::Lookup::Loading(request) = step.lookup else {
+        panic!("it is being read");
+    };
+    shell.handle(Event::QueryFinished {
+        request,
+        result: Ok(orders(7, 1, false)),
+    });
+    draw(shell);
+    assert!(shell.reference.is_some());
+    // Following it again closes it.
+    shell.follow_key(tab, 0, 1);
+    assert!(shell.reference.is_none());
+}
+
+#[test]
+fn rows_go_to_a_file_and_the_clipboard() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let path = fixture.root.join("orders");
+    let shell = &mut fixture.shell;
+    let tab = browsing(shell, id);
+    // More rows wait on the server: all of them are read first.
+    shell.export_to(
+        tab,
+        crate::ui::export_flow::PendingExport {
+            path: path.clone(),
+            format: crate::export::Format::Csv,
+            title: "orders".into(),
+            table: "orders".into(),
+            dialect: violet_core::SqlDialect::ANSI,
+        },
+    );
+    let request = *shell.exports.keys().next().expect("a read");
+    shell.handle(Event::QueryFinished {
+        request,
+        result: Ok(orders(1, 3, false)),
+    });
+    let file = std::fs::read_to_string(path.with_extension("csv")).expect("a file");
+    assert_eq!(file.trim_end().lines().count(), 4);
+
+    let state = shell.grid_state(tab);
+    state
+        .selection
+        .click((1, 0), higanbana_gpui::components::Mode::Replace);
+    shell.open_copy_dialog(tab);
+    shell.set_copy_format(crate::export::Format::Csv, false);
+    let copy = shell.copy_dialog.as_ref().expect("a dialog");
+    assert_eq!(copy.text.as_deref().map(str::trim_end), Ok("2"));
+    draw(shell);
+}
+
+#[test]
+fn each_result_of_a_script_can_show() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    connect(shell, id);
+    let tab = shell.open_tab(Some(id), "SELECT 1; SELECT 2;");
+    shell.run_active(crate::ui::action::RunScope::Script);
+    let mut output = orders(1, 1, false);
+    output.page = None;
+    output.sets.push(orders(5, 2, false).sets.remove(0));
+    answer(shell, tab, output);
+    draw(shell);
+    let first = |shell: &Shell| {
+        let grid = shell.tab(tab).expect("there").grid().expect("there");
+        grid.cell(0, 0).map(str::to_owned)
+    };
+    assert_eq!(first(shell).as_deref(), Some("5"), "the last one shows");
+    shell.tab_mut(tab).expect("there").show_result(0);
+    assert_eq!(first(shell).as_deref(), Some("1"));
+    shell.tab_mut(tab).expect("there").show_result(1);
+    assert_eq!(first(shell).as_deref(), Some("5"));
+}
+
+/// Runs `sql` in the active editor and answers it.
+fn run_and_answer(shell: &mut Shell, sql: &str, result: violet_core::Result<violet_core::QueryOutput>) {
+    type_in(shell, sql);
+    let tab = shell.tabs[shell.active].id;
+    shell.run_tab(tab, crate::ui::action::RunScope::Script, true);
+    let request = shell.tab(tab).and_then(|tab| tab.running).expect("a run");
+    shell.handle(Event::QueryFinished { request, result });
+}
+
+#[test]
+fn runs_go_to_the_history_and_come_back() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    connect(shell, id);
+    run_and_answer(shell, "SELECT 1", Ok(one_cell("1")));
+    let secret = "ALTER ROLE me PASSWORD 'hunter2'";
+    run_and_answer(shell, secret, Err(DbError::new(ErrorKind::Other, secret)));
+    assert_eq!(shell.history.len(), 2);
+    assert_eq!((shell.history[0].rows, shell.history[0].error.is_none()), (Some(1), true));
+    // Neither the statement nor what the server quotes keeps the password.
+    let kept = &shell.history[1];
+    assert!(!kept.sql.contains("hunter2"), "{}", kept.sql);
+    assert!(!kept.error.as_deref().expect("it failed").contains("hunter2"));
+
+    shell.command(crate::ui::shortcuts::Command::History, &mut EventCx::default());
+    assert_eq!(shell.history_dialog.selected, Some(1));
+    assert!(draw(shell).find("history-open").is_some());
+    shell.history_dialog.search.set_text("select");
+    assert_eq!(shell.history_shown(), [0]);
+    shell.history_dialog.selected = Some(0);
+    type_in(shell, "");
+    shell.use_history(true);
+    assert_eq!(shell.tabs[shell.active].editor.text(), "SELECT 1");
+    assert!(!shell.history_dialog.open);
+
+    // A data tab's reads are Violet's, not the user's.
+    browsing(shell, id);
+    assert_eq!(shell.history.len(), 2);
+    assert_eq!(relaunch(&fixture).history.len(), 2);
+}
+
+/// Says a transaction is open on `id`, as the backend does.
+fn open_transaction(shell: &mut Shell, id: ConnectionId) {
+    shell.handle(Event::Transaction {
+        id,
+        state: violet_app::Transaction {
+            manual: true,
+            open: true,
+            writes: 2,
+        },
+    });
+}
+
+#[test]
+fn an_open_transaction_is_never_dropped_silently() {
+    use crate::ui::transaction_flow::Then;
+    use violet_app::TxCommand;
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    let mut cx = EventCx::default();
+    connect(shell, id);
+    let tree = draw(shell);
+    assert!(tree.find("tx-mode").is_some() && tree.find("tx-commit").is_none());
+    open_transaction(shell, id);
+    assert!(draw(shell).find("tx-commit").is_some());
+
+    // The window stays, and Cancel changes nothing.
+    assert!(!shell.closes_window(&mut cx));
+    assert_eq!(shell.tx_confirm.as_ref().map(|c| c.then), Some(Then::Quit));
+    assert!(draw(shell).find("tx-roll-back").is_some());
+    shell.tx_confirm = None;
+    assert!(!shell.closes_window(&mut cx));
+
+    // A commit that fails keeps the window, and asks again next time.
+    shell.answer_transactions(true, &mut cx);
+    let refused = Err(DbError::new(ErrorKind::Other, "deferred constraint"));
+    shell.transaction_done(id, TxCommand::Commit, refused, &mut cx);
+    assert!(!shell.tx_settled && shell.ending.is_empty());
+
+    shell.disconnect_asking(id);
+    assert!(shell.link(id).is_online());
+    shell.tx_confirm = None;
+    shell.transact(id, TxCommand::AutoCommit(true));
+    assert_eq!(shell.tx_confirm.as_ref().map(|c| c.then), Some(Then::AutoCommit));
+    shell.tx_confirm = None;
+
+    assert!(!shell.closes_window(&mut cx));
+    shell.answer_transactions(true, &mut cx);
+    shell.transaction_done(id, TxCommand::Commit, Ok(()), &mut cx);
+    assert!(shell.tx_settled);
+}
+
+#[test]
+fn pings_time_the_connection_and_tell_when_it_is_lost() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    connect(shell, id);
+    assert_eq!(shell.ping_requests.len(), 1, "one on connecting");
+    let pong = |shell: &mut Shell, result| {
+        let request = *shell.ping_requests.keys().next().expect("a ping");
+        shell.handle(Event::QueryFinished { request, result });
+    };
+    pong(shell, Ok(one_cell("1")));
+    let last = |shell: &Shell| shell.explorer.metrics[&id].latency.last();
+    assert!(last(shell).is_some());
+    run_and_answer(shell, "SELECT 1", Ok(one_cell("1")));
+    let tab = &shell.tabs[shell.active];
+    assert_eq!(tab.rtt, last(shell));
+    shell.timing.open = true;
+    shell.chrome.health.open = true;
+    draw(shell);
+    assert!(shell.tabs[shell.active].render.is_some());
+    shell.ping(id);
+    pong(shell, Err(DbError::new(ErrorKind::Connection, "reset by peer")));
+    assert!(!shell.link(id).is_online());
+    assert_eq!(shell.explorer.metrics[&id].drops, 1);
+}
+
+#[test]
+fn a_workspace_has_its_own_connections_and_editors() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    type_in(shell, "SELECT 'first'");
+    shell.projects.ask = Some(None);
+    shell.projects.name.set_text("Side");
+    draw(shell);
+    shell.submit_project();
+    assert_eq!(shell.settings.project_name(), "Side");
+    assert!(shell.services.profiles.all().is_empty() && shell.tabs.is_empty());
+    // No tab is open: the welcome page shows.
+    assert!(draw(shell).find("welcome-new").is_some());
+    let side = shell.settings.project().map(str::to_owned).expect("an id");
+    shell.delete_project(&side);
+    assert_eq!(shell.settings.projects.len(), 1, "the open one stays");
+
+    assert!(shell.switch_project(None));
+    assert!(shell.services.profiles.get(id).is_some());
+    assert_eq!(shell.tabs[shell.active].editor.text(), "SELECT 'first'");
+    // Work under way keeps the workspace open.
+    connect(shell, id);
+    open_transaction(shell, id);
+    assert!(!shell.switch_project(Some(side.clone())));
+    assert_eq!(shell.settings.project(), None);
+    shell.projects.delete = Some(side.clone());
+    draw(shell);
+    shell.delete_project(&side);
+    assert!(shell.settings.projects.is_empty());
+}
+
+#[test]
+fn a_workspace_goes_to_a_file_and_back() {
+    use crate::ui::backup_flow::{Outcome as Backed, export_to, open_file};
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let path = fixture.root.join("w.dbv2bak");
+    let shell = &mut fixture.shell;
+    let password = violet_core::Secret::new("a long enough one".to_owned());
+    let (saved, secrets) = (shell.services.profiles.saved(), shell.services.profiles.secrets());
+    let scripts = shell.services.scripts.root().to_path_buf();
+    let done = export_to(path.clone(), &saved, &*secrets, &scripts, &password);
+    shell.projects.backup = Some(super::projects::Backup::default());
+    assert!(draw(shell).find("backup-confirm").is_some());
+    shell.backup_done(done);
+    assert!(shell.projects.backup.is_none() && path.exists());
+
+    shell.services.profiles.remove(id).expect("it goes");
+    let wrong = violet_core::Secret::new("not that one".to_owned());
+    assert!(matches!(open_file(&path, &wrong), Backed::Failed(_)));
+    shell.backup_done(open_file(&path, &password));
+    assert!(shell.services.profiles.get(id).is_some());
+}
+
+#[test]
+fn providers_on_offer_are_listed_and_fill_the_form() {
+    use super::providers::driver_icon;
+    let mut fixture = fixture();
+    let shell = &mut fixture.shell;
+    shell.close_tab(0);
+    // Nothing on offer yet: the form waits for the catalogue.
+    shell.providers.listing = crate::ui::providers::Listing::Loading;
+    shell.new_connection();
+    assert!(!shell.connection.open && shell.providers.awaiting_new_connection);
+    let info = violet_core::Driver::info(&Speaks(violet_core::Language::Sql));
+    let driver = info.id.clone();
+    shell.handle(Event::Providers(Ok(vec![violet_core::ports::ProviderListing {
+        info,
+        version: "1.1.0".into(),
+        description: "For tests".into(),
+        size: 387_836,
+        installed: Some("1.0.0".into()),
+    }])));
+    assert!(shell.connection.open);
+    shell.connection.open = false;
+    shell.providers.open = true;
+    assert!(draw(shell).find("providers-done").is_some());
+    shell.handle(Event::ProviderInstalling { id: driver.clone() });
+    assert!(shell.providers.busy.contains(&driver));
+    draw(shell);
+    shell.providers.open = false;
+    shell.chrome.uri.set_text("nonsense");
+    shell.open_uri();
+    assert!(!shell.connection.open);
+    higanbana_gpui::icon::register(super::icons::set());
+    for name in ["postgres", "mariadb", "mysql", "sqlite", "redis"] {
+        assert!(higanbana_gpui::icon::exists(driver_icon(name)), "{name}");
+    }
+}
+
+#[test]
+fn the_theme_goes_around_and_is_kept() {
+    use crate::settings::ThemeChoice;
+    let mut fixture = fixture();
+    let shell = &mut fixture.shell;
+    let mut cx = EventCx::default();
+    let seen: Vec<_> = (0..3)
+        .map(|_| {
+            shell.next_theme(&mut cx);
+            draw(shell);
+            shell.settings.theme
+        })
+        .collect();
+    assert_eq!(seen, [ThemeChoice::Light, ThemeChoice::Dark, ThemeChoice::System]);
 }

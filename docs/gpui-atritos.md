@@ -5,24 +5,13 @@ O crate é só leitura aqui; cada item é candidato a pedido no higanbana-client
 
 ## Splitter
 
-- **Sem callback de fim de arraste.** `on_resize` dispara a cada movimento, então gravar as
-  larguras ali escreveria o arquivo de configurações a cada pixel. Contorno: o `Shell` marca
-  `layout_dirty` no `on_resize` e grava em `render` quando `SplitterState::dragging()` volta
-  a `None`. Um `on_resize_end` (ou `on_drag_end`) tiraria esse polling do render.
 - **Tamanho inicial só por `PanelSize` no `.panel(...)`.** Para restaurar a largura salva, o
   `Shell` relê `Settings` a cada render e passa `PanelSize::Px`/`Fraction`; só vale na
   primeira vez, porque depois o `SplitterState` manda. Um `SplitterState::with_sizes` já
   existe, mas exige montar o estado antes do primeiro render. Funciona, só não é óbvio.
-- `on_resize` entrega pixels, não frações: a fração dos resultados é recalculada
-  (`sizes[1] / soma`).
 
 ## TreeView
 
-- **Clique simples só seleciona.** Expandir é pelo chevron, duplo clique ou setas; no egui um
-  clique já alterna. Uma opção `.toggle_on_click(true)` aproximaria o comportamento.
-- **Sem texto secundário na linha.** O egui mostrava o banco da conexão ao lado do nome
-  (`conexão  banco`); o `TreeView` só aceita o rótulo (e o ponto de status). Hoje o nome do
-  banco não aparece. Um `.detail(|id| Option<Cow<str>>)` resolveria.
 - **Conexão offline precisa de `Children::Nodes(&[])`** para continuar expansível (e assim
   conectar ao expandir); `Children::Leaf` tiraria o chevron. Funciona, mas sem linha "Vazio".
 - **`NodeId` é só `u64`.** O app faz hash da chave (`tree.rs`) e trata colisão por sondagem,
@@ -31,24 +20,12 @@ O crate é só leitura aqui; cada item é candidato a pedido no higanbana-client
 
 ## ContextMenu
 
-- **Menu dinâmico por alvo.** O `ContextMenu::target` abre no botão direito, mas os itens são
-  fixos por instância. Como o menu da árvore depende do nó clicado, o `Shell` guarda o nó
-  (`menu_node`), abre com `MenuState::open_at` pelo `on_context_menu` do `TreeView` e
-  monta os itens a cada render. Funciona, mas um `ContextMenu::items_for(|ponto| ...)` ou
-  um `MenuItem` com dados evitaria reconstruir a lista.
 - **Atalho é só texto** (`.shortcut("cmd-c")` apenas desenha o `Kbd`; não registra nada).
 
 ## DataGrid
 
-- **Ordenação é só um evento.** `on_sort` informa `(coluna, direção)` e o app precisa
-  reordenar; o grid não aceita um vetor de permutação. O `ResultGrid` guarda `order` e
-  traduz linha da tela para linha da origem em `cell`, `cell_text` e na cópia. Uma
-  `.row_order(&[usize])` removeria o mapeamento manual.
 - **A seleção é em coordenadas da tela.** Depois de ordenar, o `ResultGrid` limpa a seleção,
   porque `(linha, coluna)` passaria a apontar para outros dados.
-- **Cópia é só pelo `on_copy`**: o app monta TSV e HTML por conta própria
-  (`Selection::to_delimited` e `grid_html`). Servem bem, mas o par é repetido em todo app
-  que copia; um `DataGrid::copy_with(|cell| ...)` padrão evitaria.
 - **Cópia com cabeçalho** (item "Copy with headers" no menu de contexto) é do app; a tecla
   Cmd/Ctrl+C copia sem cabeçalho, como o egui.
 - **Largura inicial** vem de `GridColumn::width`; o Violet manteve o cálculo por amostra de 100
@@ -60,23 +37,14 @@ Form, Dialog, PasswordInput, Progress/RunTimer e DocumentTabs.
 
 ### Dialog / ConfirmDialog
 
-- **Sem animação de saída.** O diálogo só anima ao abrir; como o app decide `open` por
-  `Option`/estado, fechar zera o estado e o conteúdo some no mesmo quadro. Para ter o
-  fade de saída, o app precisaria guardar o último conteúdo; não fizemos.
 - **Dialog com estado em `Option`.** Lentes (`|shell| &mut ...`) não podem falhar, então
   os estados dos formulários (`ConnectionDialog`, `VaultDialog`, `TaskUi`) ficam sempre
   presentes e `open` diz se aparecem; o `PasswordPrompt` usa um `get_or_insert_with` só para
   a lente compilar. Uma lente `Fn(&mut V) -> Option<&mut S>` ou um `Dialog::form(state)`
   tiraria esse contorno.
-- **Rodapé de dois lados.** `.cancel(..).primary(..)` só cobre dois botões; "Testar" à
-  esquerda e "Salvar / Salvar e conectar" à direita pedem `.footer(..)` e o `busy` não
-  desabilita esses botões (desabilitamos o Testar à mão).
 
 ### Form / Field
 
-- **Campos lado a lado** (Host | Porta, Banco | Usuário, como no egui) não existem:
-  `Form` empilha. Usar `Field::render` numa linha própria perde o `focus_first_invalid`,
-  então ficou empilhado. Um `Form::row(vec![Field..])` resolveria.
 - **Mensagem de validação do core é texto livre.** `ConnectionProfile::validate` devolve
   `String`; o mapeamento para o campo é por prefixo da mensagem (`Spot`). Um erro tipado
   no core seria melhor (não é do crate, mas pesou aqui).
@@ -87,21 +55,14 @@ Form, Dialog, PasswordInput, Progress/RunTimer e DocumentTabs.
 
 - **`.saved(true)` não tem "esquecer" de verdade no app**: `on_forget` só serve se o app
   apagar a senha do chaveiro; o egui também só troca ao digitar, então não ligamos.
-- **Tremida só por `PasswordState::shake(cx)`**, que exige `EventCx`; o erro do cofre
-  chega num clique/Enter, então funciona, mas uma falha vinda de evento assíncrono não
-  teria `EventCx` à mão.
 - O texto lido é `&str` do buffer secreto; o `Secret` do core copia para `String` normal
   (inevitável hoje).
 
 ### Combobox / SegmentedControl / FileField
 
-- **`FileField` só tem "Procurar…" de arquivo.** A pasta do backup e o "Novo arquivo…" do
-  SQLite usam `rfd` direto no `on_browse` (síncrono, trava a UI enquanto o seletor está
-  aberto). Um `on_browse` assíncrono ou `FileField::folder()` evitaria.
 - **`Combobox` sem item "(raiz)" fixo.** A pasta da conexão usa um item de valor 0 e o
   índice das pastas somado de 1; o estado guarda `usize`, não um valor tipado.
 - **`SegmentedControl` por índice**, não por valor: o app mapeia índice para driver/SSL.
-- **Cor da conexão**: não há seletor de cor/swatch; foram `div`s clicáveis.
 
 ### Progress / RunTimer
 
@@ -116,8 +77,6 @@ Form, Dialog, PasswordInput, Progress/RunTimer e DocumentTabs.
   `Vec<Tab>` do app é reordenado a cada render (`resync_tabs`) pela ordem do estado. Um
   `DocumentTabs` genérico sobre os itens (o app entrega `Vec<T>` e `on_reorder(from, to)`)
   evitaria a sincronização.
-- **Nova aba abre depois da ativa** (convenção do `DocTabsState::open`), não no fim como
-  antes.
 - **`on_close` roda antes do estado fechar**, e o app remove a aba (cancelando a consulta)
   ali; ao fechar a última, o app abre outra dentro do próprio `on_close`.
 - Sem "não salva": o editor SQL não tem esse conceito; só `loading` (consulta rodando).
@@ -138,14 +97,7 @@ Atalhos, execução por instrução, plano de execução e saúde do servidor.
 
 ### Atalhos
 
-- **`App::bind` roda antes dos elementos**, então o `ShortcutRecorder` nunca recebe uma combinação já
-  ligada. O app solta todos os atalhos ao abrir o diálogo e religa ao fechar. O recorder poderia
-  suspender o mapa enquanto grava.
-- **`ShortcutRecorder` ignora teclas sem modificador**: F1..F24 não podem ser gravadas (no egui
-  podem). O padrão F5/F4 volta pelo botão de restaurar.
 - **`App::bind` também dispara com um `Dialog` modal aberto**; o app confere `dialog_open()`.
-- **Id do campo de busca do `CodeEditor` é privado.** Abrir a busca por atalho do app exige repetir a
-  derivação (`("code-find", id)`) para focar. Falta um `CodeEditor::find_id(id)`.
 
 ### DataGrid
 
@@ -191,21 +143,8 @@ que se move junto e o diff são os do egui; `gpui/scripts.rs` e `gpui/revisions.
   `scroll_xy` e `Axis1D`, sem expandir trechos nem marcar palavras. Rótulos configuráveis permitiriam
   trocar.
 
-### TreeView
-
-- **Um nó mostra filhos, ou carregando, ou erro.** Uma conexão com falha ainda tem scripts para abrir;
-  a falha virou uma linha própria ao lado deles. Faltam linhas de estado junto dos filhos.
-- **Sem detalhe à direita do nome** (contagem, banco): o banco de um script de outro banco vai no nome.
-
-### Dialog
-
-- **O foco inicial é sempre o botão de fechar.** Focar um campo ao abrir exige um `spawn_timer`, porque
-  o `autofocus` do diálogo roda depois do `cx.focus`. Falta um `.initial_focus(id)`.
-
 ### DocumentTabs
 
-- **O menu de contexto da aba não aceita itens do app**: salvar e histórico ficaram no menu "Script" da
-  barra.
 - "Fechar outras" chama `on_close` uma vez por aba; o app junta os vetos numa pergunta só.
 
 ### Falta portar
@@ -219,9 +158,6 @@ depois de uma mudança e ao fechar a janela.
 
 ### View e EventCx
 
-- **`RenderCx` não cria timer.** Quem percebe a mudança é o `render`, porque ela pode vir do editor, das
-  abas ou de um comando; ele acorda o app pela `Mailbox`, e só o evento chama `spawn_timer`. Um
-  `cx.defer(..)` no `RenderCx` ou um `View::after_event` evitaria a volta.
 - **`cx.quit()` não passa por `on_close`**: todo caminho que encerra tem de gravar a sessão antes.
 
 ## Autocompletar e diagnósticos
@@ -231,26 +167,91 @@ linguagem está em `ui/assist.rs`, usado pelas duas interfaces.
 
 ### CodeEditor
 
-- **O provedor recebe `&V`**: não dá para pedir ao backend o que falta nem guardar o item original. O
-  app anota num `RefCell` e o quadro seguinte carrega. Um `&mut V` evitaria isso.
 - **Sem versão assíncrona da lista**: quando o catálogo chega, o app refaz a lista e chama
   `set_completion` com o cursor de antes.
-- **Snippet só como texto com `${1:x}`**: `$` tem de ser escapado e um valor com `}` não cabe. Aceitar
-  as paradas como intervalos seria mais simples.
-- **Sem altura própria**: o elemento de `render` precisa de `.flex_1().min_h(0.0)` do app, senão fica
-  com 0 px e some, sem aviso. `DataGrid` e `TreeView` já vêm com `size_full`.
-- **`on_accept` devolve o `CompletionItem`**, sem chave do app: o item é achado por igualdade.
-- **O item escolhido não volta ao primeiro** quando a palavra cresce; o app chama
-  `completion_select(0)` no `on_change`.
-
-- **O tooltip de um `Diagnostic` só tem a mensagem**: ele vence o `.hover(..)` do app, então o tipo da dica
-  de desempenho vai no começo do texto. Um `detail` como o do `HoverInfo` resolveria.
-- **Sem foco pelo `render` nem por quem não tem `EventCx`**: para uma aba nova receber o cursor, o app
-  marca o pedido, acorda pela `Mailbox` e foca no evento.
 
 ## Realce por linguagem
 
 Em `gpui/lexers.rs`. O trait `Highlighter` bastou; o `Language` do crate serve de base para o MongoDB.
 
-- **`Language` não distingue `obj.palavra` de uma palavra-chave** nem marca `$operador`: o app corrige as
-  fichas depois.
+## Depois da rev cfad5a3
+
+As seções acima que falam em componente "não usado" ou em texto fixo descrevem a rev anterior; a
+lib já cobre esses pontos.
+
+Resolvidos pela lib e trocados no Violet: editor (provedor `&mut`, snippet por intervalos, detalhe
+do diagnóstico, altura, foco no render, `find_id`, realce), splitter, grid (ordem, cópia,
+`on_select`), árvore, menu das abas, diálogos, campos lado a lado, swatch de cor, gravação de
+atalhos, plano de execução (`TreeTable`, `FlameGraph`), diff das versões (`DiffView`), painel do
+agente (`ChatPanel`), texto selecionável (`SelectableText`), seletores por valor, formato do
+`RunTimer` e o timer da sessão (`defer`).
+
+## Depois da rev 57ab04f
+
+Os atritos da rev anterior foram resolvidos pela lib e trocados no Violet: seletores de arquivo do
+`FileField` e do "New file…" da conexão assíncronos (`rfd::AsyncFileDialog` + `cx.responder`, com
+`pollster` para esperar), aba "Compare" do plano em `TreeTable` com `set_baseline_roots`, texto do
+usuário no `ChatPanel` sem markdown (`plain_user`) e placeholder por estado. O `testing::Headless`
+já testa o timer da sessão até o arquivo gravado.
+
+## Depois da rev ba227f8
+
+A lib resolveu os dois atritos da comparação de planos: `TreeTable::all_deltas` mostra uma coluna Δ
+por medida (usado na aba "Compare") e o passo que só ganhou filhos removidos já abre sozinho (saiu o
+`expand_all`).
+
+Atrito que fica: os seletores de salvar e abrir script seguem síncronos, porque fechar uma aba
+depende da resposta do diálogo de salvar.
+
+## Design igual ao do egui
+
+Feito: Inter (gravada em `<dados>/fonts` e carregada por `fonts_dir`), tamanhos 11,5/13/13,5, cantos,
+tema do sistema (`App::system_theme`) e o plano de execução desenhado no app como no egui (saíram
+`TreeTable` e `FlameGraph`).
+
+Precisa da lib:
+
+- **macOS claro abre escuro**: em `hg_system_dark` (`mac_system.m`), sem `NSApp` e sem a chave
+  `AppleInterfaceStyle`, `style` é `nil`, e a mensagem a `nil` devolve 0, igual a `NSOrderedSame`.
+  Correção: `return style && [style caseInsensitiveCompare:@"Dark"] == NSOrderedSame;`.
+- **`TreeView` não deixa desenhar a linha**: faltam cor do ícone por nó, peso do rótulo, detalhe à
+  direita em fonte mono, recuo (14 px no egui) e seleção afastada das laterais.
+
+Falta no Violet: na árvore lateral, pastas de conexões, databases e keyspaces, grupos com contagem,
+colunas, filtro e botão de nova pasta. Fora dela, barra de título, barra de status e tela inicial.
+
+### Árvore lateral (lib em e806c2b)
+
+- A lib corrigiu o tema claro do macOS e deu à `TreeView` cor de ícone, peso,
+  detalhe à direita com fonte própria, recuo e afastamento do fundo.
+- Feito: pastas de conexões (criar, renomear, excluir, arrastar), filtro,
+  grupos por tipo com contagem, colunas e linhas estimadas das tabelas.
+- Feito depois: pastas Schemas/Triggers/Roles/Extensions e lista de bancos do
+  servidor, cada um com sua sessão. A escolha de schemas e bancos feita no
+  egui é respeitada, e o menu a desfaz.
+- Feito depois: chaves do Redis, diálogo para escolher schemas e bancos,
+  definição de funções e triggers, renomear e excluir banco.
+- Resolvido na lib em 3d95792 e aplicado: clique na linha separado do chevron
+  (`on_click`, `toggle_on_click_if`), cor do detalhe e do ponto de status, dica
+  da linha. Clicar na tabela abre os dados, ou volta para a aba que já os tem;
+  só o chevron abre as colunas.
+- Atrito pequeno: `status_color` ignora a transparência da cor (o alfa vira
+  1.0). O ponto desconectado sai misturado com o fundo da barra no app.
+
+## Dados, execução e janela
+
+- Feito: abas de tabela com filtro, ordem, páginas e edição; chave
+  estrangeira; exportação e cópia; histórico; commit manual; tempo de ida e
+  volta; barras de título e status; tela inicial; tema; workspaces e backup;
+  providers; atualizações.
+- Falha na lib: `code/highlight.rs:414` usa `rest[1..]` e quebra quando o
+  caractere tem mais de um byte; devia ser `rest[c.len_utf8()..]`. Contornado
+  em `src/gpui/lexers.rs`.
+- `GridColumn` só tem nome: falta um segundo texto (o tipo) e um ícone (a
+  chave) no cabeçalho.
+- `DocTab` não tem cor: a etiqueta da conexão não aparece na aba.
+- `Decorations::Custom` no macOS esconde os botões nativos da janela. Falta a
+  opção de conteúdo sob a barra com os botões à mostra, como no egui; por ora
+  a barra do Violet fica abaixo da nativa.
+- `Popover` abre só com clique: o egui mostra o tempo da consulta e a saúde da
+  conexão ao passar o mouse.

@@ -22,7 +22,7 @@ use super::action::{Action, RunScope};
 use super::definition_flow::Family;
 use super::icons::Icon;
 use super::selection::Mode;
-use super::state::{Link, Loadable};
+use super::state::{Explorer, Link, Loadable};
 use super::theme::{self, Palette};
 use super::toasts::Toast;
 use super::widgets::{self, Tone};
@@ -39,8 +39,20 @@ pub enum Editing {
     On(EditTarget),
 }
 
+/// Why rows cannot change.
+pub const NOT_ONE_TABLE: &str = "Only rows of one table can be edited: a data tab, or a SELECT of \
+     one table's columns, without joins, grouping or computed columns.";
+pub const NOT_TABLE: &str = "Only tables can be edited, not views.";
+pub const NOT_FOUND: &str = "The table was not found in the catalog.";
+
+impl Default for Editing {
+    fn default() -> Self {
+        Self::Off(String::new())
+    }
+}
+
 impl Editing {
-    fn off(reason: &str) -> Self {
+    pub fn off(reason: &str) -> Self {
         Self::Off(reason.to_owned())
     }
 }
@@ -136,27 +148,10 @@ impl VioletApp {
             if !self.explorer.link(connection).is_online() {
                 return Editing::off("Not connected");
             }
-            let editable: Vec<bool> = set
-                .columns
-                .iter()
-                .map(|column| violet_lang::redis::editable(subtype, &column.name))
-                .collect();
-            if !editable.contains(&true) {
-                return Editing::off("Entries of a stream cannot be changed here.");
-            }
-            return Editing::On(EditTarget {
-                schema: view.schema.clone(),
-                relation: view.relation.clone(),
-                keys: Vec::new(),
-                insertable: vec![false; editable.len()],
-                editable,
-            });
+            return key_target(&view.schema, &view.relation, subtype, set);
         }
         let Some(source) = tab.source.clone() else {
-            return Editing::off(
-                "Only rows of one table can be edited: a data tab, or a SELECT of one \
-                 table's columns, without joins, grouping or computed columns.",
-            );
+            return Editing::off(NOT_ONE_TABLE);
         };
         if !self.explorer.link(connection).is_online() {
             return Editing::off("Not connected");
@@ -166,8 +161,8 @@ impl VioletApp {
         let (schema, relation) = match self.find_table(connection, &source) {
             Found::Table(schema, relation) => (schema, relation),
             Found::Loading => return Editing::Loading,
-            Found::NotTable => return Editing::off("Only tables can be edited, not views."),
-            Found::Missing => return Editing::off("The table was not found in the catalog."),
+            Found::NotTable => return Editing::off(NOT_TABLE),
+            Found::Missing => return Editing::off(NOT_FOUND),
         };
         let key = (connection, schema.clone(), relation.clone());
         let columns: std::sync::Arc<[ColumnInfo]> = match self.explorer.columns.get(&key) {
@@ -182,54 +177,15 @@ impl VioletApp {
         target(schema, relation, &columns, &names)
     }
 
-    /// The schema and name the catalog has for `source`.
+    /// The schema and name the catalog has for `source`, listing the schemas
+    /// it needs to tell.
     pub(super) fn find_table(&mut self, connection: ConnectionId, source: &TableRef) -> Found {
-        let schemas: Vec<String> = match &source.schema {
-            Some(schema) => match self.explorer.schemas.get(&connection) {
-                Some(Loadable::Ready(all)) => all
-                    .iter()
-                    .filter(|name| schema.matches(name))
-                    .cloned()
-                    .collect(),
-                Some(Loadable::Loading | Loadable::Idle) | None => return Found::Loading,
-                Some(Loadable::Failed(_)) => return Found::Missing,
-            },
-            None => self.search_path(connection),
-        };
-        let mut loading = false;
-        for schema in schemas {
-            match self.explorer.objects.get(&(connection, schema.clone())) {
-                Some(Loadable::Ready(objects)) => {
-                    let found = objects
-                        .iter()
-                        .filter(|object| object.kind.is_relation())
-                        .find(|object| source.name.matches(&object.name));
-                    if let Some(object) = found {
-                        // An earlier schema still loading could hold the
-                        // same name first.
-                        if loading {
-                            return Found::Loading;
-                        }
-                        return if object.kind == ObjectKind::Table {
-                            Found::Table(schema, object.name.clone())
-                        } else {
-                            Found::NotTable
-                        };
-                    }
-                }
-                Some(Loadable::Loading) => loading = true,
-                Some(Loadable::Failed(_)) => {}
-                Some(Loadable::Idle) | None => {
-                    self.load_objects(connection, schema);
-                    loading = true;
-                }
-            }
+        let path = self.search_path(connection);
+        let (found, lacking) = find_table(&self.explorer, connection, path, source);
+        for schema in lacking {
+            self.load_objects(connection, schema);
         }
-        if loading {
-            Found::Loading
-        } else {
-            Found::Missing
-        }
+        found
     }
 
     pub(super) fn edit_action(&mut self, ctx: &egui::Context, action: Action) {
@@ -419,9 +375,7 @@ impl VioletApp {
         }
     }
 
-    /// The commands that write a key's changed cells, row by row. A row's
-    /// value or score is written before its field or member is renamed,
-    /// so the rename carries the new one along.
+    /// The commands that write a key's changed cells.
     fn key_commands(&mut self, tab_id: TabId, key: &str, subtype: &str) -> Result<EditReview> {
         let refuse =
             |message: &str| violet_core::DbError::new(violet_core::ErrorKind::Other, message);
@@ -439,45 +393,12 @@ impl VioletApp {
             .sets
             .first()
             .ok_or_else(|| refuse("The rows are gone."))?;
-        let mut rows: BTreeMap<usize, Vec<(usize, &str)>> = BTreeMap::new();
-        for ((row, column), value) in &tab.edits {
-            let value = value
-                .as_deref()
-                .ok_or_else(|| refuse("Redis has no NULL: type a value, or delete the key."))?;
-            rows.entry(*row).or_default().push((*column, value));
-        }
-        if rows.is_empty() {
-            return Err(refuse("Nothing changed."));
-        }
-        let mut lines = Vec::new();
-        for (row, mut changes) in rows {
-            changes.sort_by_key(|change| std::cmp::Reverse(change.0));
-            let mut cells: Vec<Option<String>> = (0..set.columns.len())
-                .map(|column| set.rows.get(row, column).flatten().map(str::to_owned))
-                .collect();
-            for (column, value) in changes {
-                let change = violet_lang::redis::CellChange {
-                    row: cells.iter().map(Option::as_deref).collect(),
-                    column,
-                    value,
-                };
-                lines.push(
-                    violet_lang::redis::edit(subtype, key, &[change]).map_err(|e| refuse(&e))?,
-                );
-                if let Some(cell) = cells.get_mut(column) {
-                    *cell = Some(value.to_owned());
-                }
-            }
-        }
-        let count = lines.len();
+        let (sql, summary) = key_script(set, &tab.edits, key, subtype)?;
         Ok(EditReview {
             tab: tab_id,
             table: key.to_owned(),
-            sql: format!("MULTI\n{}\nEXEC", lines.join("\n")),
-            summary: format!(
-                "{count} {}",
-                if count == 1 { "command" } else { "commands" }
-            ),
+            sql,
+            summary,
             language: Language::Redis,
         })
     }
@@ -636,16 +557,103 @@ impl VioletApp {
     }
 }
 
-pub(super) enum Found {
+/// The schema and name the catalog has for `source`, looked for in `path`
+/// when it names no schema; and the schemas to list before that is known.
+pub fn find_table(
+    explorer: &Explorer,
+    connection: ConnectionId,
+    path: Vec<String>,
+    source: &TableRef,
+) -> (Found, Vec<String>) {
+    let mut lacking = Vec::new();
+    let schemas: Vec<String> = match &source.schema {
+        Some(schema) => match explorer.schemas.get(&connection) {
+            Some(Loadable::Ready(all)) => all
+                .iter()
+                .filter(|name| schema.matches(name))
+                .cloned()
+                .collect(),
+            Some(Loadable::Loading | Loadable::Idle) | None => return (Found::Loading, lacking),
+            Some(Loadable::Failed(_)) => return (Found::Missing, lacking),
+        },
+        None => path,
+    };
+    let mut loading = false;
+    for schema in schemas {
+        match explorer.objects.get(&(connection, schema.clone())) {
+            Some(Loadable::Ready(objects)) => {
+                let found = objects
+                    .iter()
+                    .filter(|object| object.kind.is_relation())
+                    .find(|object| source.name.matches(&object.name));
+                if let Some(object) = found {
+                    // An earlier schema still loading could hold the same
+                    // name first.
+                    let found = if loading {
+                        Found::Loading
+                    } else if object.kind == ObjectKind::Table {
+                        Found::Table(schema, object.name.clone())
+                    } else {
+                        Found::NotTable
+                    };
+                    return (found, lacking);
+                }
+            }
+            Some(Loadable::Loading) => loading = true,
+            Some(Loadable::Failed(_)) => {}
+            Some(Loadable::Idle) | None => {
+                lacking.push(schema);
+                loading = true;
+            }
+        }
+    }
+    let found = if loading {
+        Found::Loading
+    } else {
+        Found::Missing
+    };
+    (found, lacking)
+}
+
+pub(crate) enum Found {
     Table(String, String),
     NotTable,
     Missing,
     Loading,
 }
 
+/// Which columns of the rows of key `key` can change.
+pub fn key_target(
+    schema: &str,
+    key: &str,
+    subtype: &str,
+    set: &violet_core::ResultSet,
+) -> Editing {
+    let editable: Vec<bool> = set
+        .columns
+        .iter()
+        .map(|column| violet_lang::redis::editable(subtype, &column.name))
+        .collect();
+    if !editable.contains(&true) {
+        return Editing::off("Entries of a stream cannot be changed here.");
+    }
+    Editing::On(EditTarget {
+        schema: schema.to_owned(),
+        relation: key.to_owned(),
+        keys: Vec::new(),
+        insertable: vec![false; editable.len()],
+        editable,
+    })
+}
+
 /// Which result columns are the key and which can change: columns of the
 /// table, named once in the result, outside the key.
-fn target(schema: String, relation: String, columns: &[ColumnInfo], names: &[String]) -> Editing {
+pub fn target(
+    schema: String,
+    relation: String,
+    columns: &[ColumnInfo],
+    names: &[String],
+) -> Editing {
     let keys: Vec<&ColumnInfo> = columns.iter().filter(|c| c.primary_key).collect();
     if keys.is_empty() {
         return Editing::off(
@@ -683,17 +691,67 @@ fn target(schema: String, relation: String, columns: &[ColumnInfo], names: &[Str
     })
 }
 
+/// The commands that write a key's changed cells, row by row, in one
+/// `MULTI`, and how many they are. A row's value or score is written before
+/// its field or member is renamed, so the rename carries the new one along.
+pub fn key_script(
+    set: &violet_core::ResultSet,
+    edits: &BTreeMap<(usize, usize), Option<String>>,
+    key: &str,
+    subtype: &str,
+) -> Result<(String, String)> {
+    let refuse = |message: &str| violet_core::DbError::new(violet_core::ErrorKind::Other, message);
+    let mut rows: BTreeMap<usize, Vec<(usize, &str)>> = BTreeMap::new();
+    for ((row, column), value) in edits {
+        let value = value
+            .as_deref()
+            .ok_or_else(|| refuse("Redis has no NULL: type a value, or delete the key."))?;
+        rows.entry(*row).or_default().push((*column, value));
+    }
+    if rows.is_empty() {
+        return Err(refuse("Nothing changed."));
+    }
+    let mut lines = Vec::new();
+    for (row, mut changes) in rows {
+        changes.sort_by_key(|change| std::cmp::Reverse(change.0));
+        let mut cells: Vec<Option<String>> = (0..set.columns.len())
+            .map(|column| set.rows.get(row, column).flatten().map(str::to_owned))
+            .collect();
+        for (column, value) in changes {
+            let change = violet_lang::redis::CellChange {
+                row: cells.iter().map(Option::as_deref).collect(),
+                column,
+                value,
+            };
+            lines.push(
+                violet_lang::redis::edit(subtype, key, &[change]).map_err(|e| refuse(&e))?,
+            );
+            if let Some(cell) = cells.get_mut(column) {
+                *cell = Some(value.to_owned());
+            }
+        }
+    }
+    let count = lines.len();
+    Ok((
+        format!("MULTI\n{}\nEXEC", lines.join("\n")),
+        format!(
+            "{count} {}",
+            if count == 1 { "command" } else { "commands" }
+        ),
+    ))
+}
+
 /// A grid's changes not written yet.
-struct Changes<'a> {
-    edits: &'a BTreeMap<(usize, usize), Option<String>>,
-    added: usize,
-    deleted: &'a BTreeSet<usize>,
+pub struct Changes<'a> {
+    pub edits: &'a BTreeMap<(usize, usize), Option<String>>,
+    pub added: usize,
+    pub deleted: &'a BTreeSet<usize>,
 }
 
 /// The statements that write a grid's changes, and how many rows each
 /// kind touches.
-struct Plan {
-    statements: Vec<String>,
+pub struct Plan {
+    pub statements: Vec<String>,
     updated: usize,
     inserted: usize,
     deleted: usize,
@@ -701,7 +759,7 @@ struct Plan {
 
 impl Plan {
     /// "3 rows (1 updated, 2 inserted)".
-    fn summary(&self) -> String {
+    pub fn summary(&self) -> String {
         let parts: Vec<String> = [
             (self.updated, "updated"),
             (self.inserted, "inserted"),
@@ -723,7 +781,7 @@ impl Plan {
 /// Deletes first, then updates of the rows kept, then inserts. A row
 /// without values is inserted with its defaults alone, which MySQL
 /// writes `() VALUES ()`.
-fn plan(
+pub fn plan(
     target: &EditTarget,
     set: &violet_core::ResultSet,
     changes: &Changes<'_>,

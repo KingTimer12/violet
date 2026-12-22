@@ -3,19 +3,17 @@
 //! interface's (`ui::assist`, `diagnostics`); this feeds them to the
 //! library's `CodeEditor`.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::Instant;
 
 use higanbana_gpui::code::{
     Completion as List, CompletionItem, CompletionKind, CompletionRequest, CompletionTrigger,
-    Diagnostic as Mark, HoverInfo, Severity as Level, Signature,
+    Diagnostic as Mark, HoverInfo, Severity as Level, Signature, Snippet,
 };
 use higanbana_gpui::prelude::*;
 use violet_app::Event;
 use violet_core::{ConnectionId, Language, SqlDialect};
 
-use super::session::Pending;
 use super::{Shell, Tab};
 use crate::completion::{Completion, History, Item, Kind, Need};
 use crate::diagnostics::{self, Diagnostic, Severity};
@@ -35,13 +33,12 @@ struct Made {
 /// What the editors' help keeps between frames.
 #[derive(Default)]
 pub struct AssistUi {
-    /// The editor asks for its list with the shell borrowed to read; what
-    /// the list still needs is loaded on the next frame.
-    made: RefCell<Option<Made>>,
+    /// The list on show, kept to make it again as the catalog arrives.
+    made: Option<Made>,
     /// The items accepted lately, for the ranking.
     history: HashMap<ConnectionId, History>,
-    /// The timer that looks at a text once it stands still.
-    timer: Pending,
+    /// The timer that looks at a text once it stands still is running.
+    waiting: bool,
 }
 
 /// The characters besides letters that may open or keep the list. Which do
@@ -56,50 +53,21 @@ pub(super) fn triggers(language: Language) -> Vec<char> {
     }
 }
 
-/// `text` with nothing the library reads as a snippet's stop.
-fn literal(text: &str) -> String {
-    text.replace('$', "\\$")
+/// What an item inserts: the caret or its placeholder first, then the places
+/// Tab visits.
+fn snippet(item: &Item) -> Snippet {
+    let mut snippet = Snippet::new(item.insert.clone());
+    if !item.stops.is_empty() || item.caret_len != 0 || item.caret != item.insert.len() {
+        let caret = item.caret..item.caret + item.caret_len;
+        snippet.stops = std::iter::once(caret)
+            .chain(item.stops.iter().cloned())
+            .collect();
+    }
+    snippet
 }
 
-/// What an item inserts, in the library's snippet syntax: the caret or its
-/// placeholder first, then the stops Tab visits.
-fn snippet(item: &Item) -> String {
-    if item.stops.is_empty() && item.caret_len == 0 && item.caret == item.insert.len() {
-        return literal(&item.insert);
-    }
-    let first = item.caret..item.caret + item.caret_len;
-    let visits: Vec<_> = std::iter::once(first)
-        .chain(item.stops.iter().cloned())
-        .collect();
-    // `$0` is the last one visited.
-    let last = visits.len() - 1;
-    let mut marks: Vec<_> = visits
-        .into_iter()
-        .enumerate()
-        .map(|(at, range)| (range, if at == last { 0 } else { at + 1 }))
-        .collect();
-    marks.sort_by_key(|(range, number)| (range.start, range.end, *number));
-    let mut text = String::new();
-    let mut at = 0;
-    for (range, number) in marks {
-        let Some(before) = item.insert.get(at..range.start) else {
-            continue;
-        };
-        text.push_str(&literal(before));
-        let value = &item.insert[range.clone()];
-        // A placeholder cannot hold these: the caret goes before it.
-        if value.is_empty() || value.contains(['$', '}']) {
-            text.push_str(&format!("${{{number}}}{}", literal(value)));
-        } else {
-            text.push_str(&format!("${{{number}:{value}}}"));
-        }
-        at = range.end;
-    }
-    text.push_str(&literal(&item.insert[at..]));
-    text
-}
-
-fn list_item(item: &Item) -> CompletionItem {
+/// `key` is the item's place in its list, to find it again when accepted.
+fn list_item(key: usize, item: &Item) -> CompletionItem {
     let kind = match item.kind {
         Kind::Join | Kind::Key => CompletionKind::Key,
         Kind::Column => CompletionKind::Column,
@@ -113,7 +81,8 @@ fn list_item(item: &Item) -> CompletionItem {
     };
     CompletionItem::new(item.label.clone(), kind)
         .detail(item.detail.clone())
-        .insert(snippet(item))
+        .snippet(snippet(item))
+        .key(key as u64)
 }
 
 /// The list as the editor shows it; `None` when there is nothing to show.
@@ -123,7 +92,8 @@ fn list(completion: &Completion, online: bool) -> Option<List> {
     if completion.items.is_empty() && !loading {
         return None;
     }
-    let mut list = List::new(completion.items.iter().map(list_item).collect());
+    let items = completion.items.iter().enumerate();
+    let mut list = List::new(items.map(|(key, item)| list_item(key, item)).collect());
     // Filtered and ranked already.
     list.filter = false;
     list.range = Some(completion.range.clone());
@@ -195,24 +165,30 @@ impl Shell {
 
     // ---- what the editor asks -----------------------------------------
 
-    pub(super) fn complete(&self, tab: u64, request: &CompletionRequest<'_>) -> Option<List> {
-        self.assist.made.replace(None);
+    pub(super) fn complete(&mut self, tab: u64, request: &CompletionRequest<'_>) -> Option<List> {
+        self.assist.made = None;
         let tab = self.tab(tab)?;
         if request.trigger != CompletionTrigger::Invoked
             && !lists_after_edit(self.tab_language(tab), request.text, request.cursor)
         {
             return None;
         }
-        let connection = self.assisted(tab);
-        let completion =
-            self.with_assist(tab, |assist| assist.complete(request.text, request.cursor))?;
+        let (tab, connection) = (tab.id, self.assisted(tab));
+        let completion = self.with_assist(self.tab(tab)?, |assist| {
+            assist.complete(request.text, request.cursor)
+        })?;
         let list = list(&completion, self.online(connection))?;
-        self.assist.made.replace(Some(Made {
-            tab: tab.id,
+        if let Some(connection) = connection
+            && !completion.needs.is_empty()
+        {
+            self.load_needs(connection, completion.needs.clone());
+        }
+        self.assist.made = Some(Made {
+            tab,
             connection,
             cursor: request.cursor,
             completion,
-        }));
+        });
         Some(list)
     }
 
@@ -247,23 +223,14 @@ impl Shell {
         })
     }
 
-    /// The text changed: the list starts from its best match again.
-    pub(super) fn text_changed(&mut self, tab: u64) {
-        if let Some(tab) = self.tab_mut(tab) {
-            tab.editor.completion_select(0);
-        }
-    }
-
     /// Remembers an accepted item for its connection's ranking.
     pub(super) fn completion_accepted(&mut self, accepted: &CompletionItem) {
         let Some(made) = self.assist.made.take() else {
             return;
         };
-        let item = made
-            .completion
-            .items
-            .iter()
-            .find(|item| list_item(item) == *accepted);
+        let item = accepted
+            .key
+            .and_then(|key| made.completion.items.get(key as usize));
         if let (Some(connection), Some(item)) = (made.connection, item) {
             self.assist
                 .history
@@ -302,8 +269,8 @@ impl Shell {
                 Mark::new(problem.range.clone(), level, problem.message.clone())
             });
         let hints = self.hints(tab).iter().take(200).map(|hint| {
-            let message = format!("{}: {}", hint.kind.label(), hint.message);
-            Mark::new(hint.range.clone(), Level::Info, message)
+            Mark::new(hint.range.clone(), Level::Info, hint.message.clone())
+                .detail(hint.kind.label())
         });
         run_error(tab)
             .into_iter()
@@ -314,12 +281,12 @@ impl Shell {
 
     // ---- each frame ---------------------------------------------------
 
-    /// Loads what the list on show lacks, makes it again as that arrives,
-    /// and reads the active text for problems once it stands still.
-    pub(super) fn assist_step(&mut self) {
+    /// Makes the list on show again as what it lacks arrives, and reads the
+    /// active text for problems once it stands still.
+    pub(super) fn assist_step(&mut self, cx: &mut RenderCx<'_, Self>) {
         self.follow_language();
         self.refresh_list();
-        self.find_problems();
+        self.find_problems(cx);
         self.find_hints();
     }
 
@@ -363,6 +330,9 @@ impl Shell {
                 .then(|| assist.complete(tab.editor.text(), cursor))
         });
         if let Some(again) = again {
+            if let (Some(connection), Some(again)) = (made.connection, &again) {
+                self.load_needs(connection, again.needs.clone());
+            }
             let list = again.as_ref().and_then(|again| list(again, online));
             let open = list.is_some();
             if let Some(tab) = self.tab_mut(id) {
@@ -373,15 +343,10 @@ impl Shell {
                 _ => return,
             }
         }
-        if let Some(connection) = made.connection
-            && !made.completion.needs.is_empty()
-        {
-            self.load_needs(connection, made.completion.needs.clone());
-        }
-        self.assist.made.replace(Some(made));
+        self.assist.made = Some(made);
     }
 
-    fn find_problems(&mut self) {
+    fn find_problems(&mut self, cx: &mut RenderCx<'_, Self>) {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
@@ -397,12 +362,17 @@ impl Shell {
             });
             self.tabs[self.active].diagnostics.store(found, now);
         }
-        if self.tabs[self.active].diagnostics.wait(now).is_some()
-            && self.assist.timer == Pending::None
+        if let Some(wait) = self.tabs[self.active].diagnostics.wait(now)
+            && !self.assist.waiting
         {
-            // Only an event can start the timer.
-            self.assist.timer = Pending::Asked;
-            (self.wake)();
+            self.assist.waiting = true;
+            // The frame cannot start a timer itself; right after it can.
+            cx.defer(move |_, cx| {
+                cx.spawn_timer(wait, |shell: &mut Self, cx| {
+                    shell.assist.waiting = false;
+                    cx.notify();
+                });
+            });
         }
     }
 
@@ -443,23 +413,6 @@ impl Shell {
         }
     }
 
-    /// Starts the timer a frame asked for.
-    pub(super) fn schedule_problems(&mut self, cx: &mut EventCx) {
-        if self.assist.timer != Pending::Asked {
-            return;
-        }
-        self.assist.timer = Pending::Waiting;
-        let wait = self
-            .tabs
-            .get(self.active)
-            .and_then(|tab| tab.diagnostics.wait(Instant::now()))
-            .unwrap_or_default();
-        cx.spawn_timer(wait, |shell: &mut Self, cx| {
-            shell.assist.timer = Pending::None;
-            cx.notify();
-        });
-    }
-
     /// Has the texts read again when `event` changes what the catalog says.
     pub(super) fn catalog_moved(&mut self, event: &Event) {
         if matches!(
@@ -487,7 +440,7 @@ mod tests {
     /// What accepting an item leaves in an editor, stop by stop.
     fn insert(item: &Item) -> (String, Vec<String>) {
         let mut editor = CodeEditorState::new();
-        let mut list = List::new(vec![list_item(item)]);
+        let mut list = List::new(vec![list_item(0, item)]);
         list.filter = false;
         editor.set_completion(Some(list));
         editor.accept_completion().expect("an item");
@@ -518,13 +471,13 @@ mod tests {
     }
 
     #[test]
-    fn stops_survive_the_librarys_syntax() {
+    fn stops_and_text_go_in_as_they_are() {
         let round = offered("SELECT rou", "round()");
         let (text, stops) = insert(&round);
         assert_eq!(text, "round(number, decimals)");
         assert_eq!(stops, ["number", "decimals", "", "23"]);
 
-        // Text the library would read as stops is kept as it is.
+        // Text that looks like a stop is kept as it is.
         let mut odd = round;
         odd.insert = "a$1 ${2:x} \\$ end".into();
         (odd.caret, odd.caret_len, odd.stops) = (odd.insert.len(), 0, Vec::new());

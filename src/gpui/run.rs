@@ -40,10 +40,9 @@ impl Shell {
     }
 
     pub(super) fn family(&self, id: ConnectionId) -> Family {
-        self.profile(id)
-            .map_or_else(Family::default, |profile| {
-                Family::of(profile.driver.as_str())
-            })
+        self.profile(id).map_or_else(Family::default, |profile| {
+            Family::of(profile.driver.as_str())
+        })
     }
 
     pub(super) fn run_active(&mut self, scope: RunScope) {
@@ -58,6 +57,15 @@ impl Shell {
         let Some(tab) = self.tabs.iter().find(|tab| tab.id == tab_id) else {
             return;
         };
+        if tab.reading.view.is_some() {
+            // A data tab has no statement of its own to explain.
+            if matches!(scope, RunScope::Explain | RunScope::ExplainAnalyze) {
+                self.info("Open the query in an editor to explain it");
+            } else {
+                self.run_data(tab_id, CachePolicy::Use);
+            }
+            return;
+        }
         if tab.running.is_some() || tab.editor.text().trim().is_empty() {
             return;
         }
@@ -114,12 +122,27 @@ impl Shell {
                 return;
             }
         }
-        let options = if language == Language::Sql && sql::plan(&text).cacheable {
-            REREAD
+        // A new run starts unsorted.
+        if let Some(tab) = self.tab_mut(tab_id) {
+            tab.reading.sort = None;
+            tab.reading.unsorted = None;
+        }
+        // Commands run as written; SQL reads may come from the cache, and a
+        // single query is read a page at a time.
+        let (sent, options) = if language == Language::Sql {
+            let plan = sql::plan(&text);
+            let cache = if plan.cacheable {
+                CachePolicy::Use
+            } else {
+                CachePolicy::Off
+            };
+            let page = plan.pageable.is_some().then(|| self.first_page());
+            let sent = plan.pageable.unwrap_or_else(|| text.clone());
+            (sent, ExecOptions { cache, page })
         } else {
-            ExecOptions::WRITE
+            (text.clone(), ExecOptions::WRITE)
         };
-        self.send(tab_id, connection, text.clone(), options, (at, text));
+        self.send(tab_id, connection, sent, options, (at, text));
     }
 
     /// Runs one statement under `EXPLAIN`, or `EXPLAIN ANALYZE` when it only
@@ -164,7 +187,7 @@ impl Shell {
             return;
         }
         let sent = if rolled_back {
-            let open = self.open_transactions.contains(&connection);
+            let open = self.explorer.transaction(connection).open;
             family.explain_rolled_back(statement, &options, open)
         } else {
             family.explain_tree(statement, &options)
@@ -175,13 +198,7 @@ impl Shell {
                 .explain_sql(connection, statement, analyze)
         });
         match sent {
-            Some(sent) => self.send(
-                tab_id,
-                connection,
-                sent,
-                REREAD,
-                (at, text.to_owned()),
-            ),
+            Some(sent) => self.send(tab_id, connection, sent, REREAD, (at, text.to_owned())),
             None => self.info("This database has no EXPLAIN that Violet knows"),
         }
     }
@@ -213,7 +230,7 @@ impl Shell {
     }
 
     /// Sends `sql`, made from the editor's text at `origin`.
-    fn send(
+    pub(super) fn send(
         &mut self,
         tab_id: u64,
         connection: ConnectionId,
@@ -223,10 +240,15 @@ impl Shell {
     ) {
         // Transaction statements the user wrote are followed, not doubled.
         let control = sql::transaction_control(&sql);
-        let request =
-            self.services
-                .backend
-                .execute_script(connection, None, sql.clone(), options, control);
+        // A key-value store's data tab reads its own database.
+        let schema = self.tab(tab_id).and_then(super::Tab::schema);
+        let request = self.services.backend.execute_script(
+            connection,
+            schema,
+            sql.clone(),
+            options,
+            control,
+        );
         self.requests.insert(request, tab_id);
         if crate::plan::is_explain(&sql) {
             self.explains.insert(request, (connection, sql.clone()));
@@ -236,7 +258,12 @@ impl Shell {
             tab.sent = sql;
             tab.origin = origin;
             tab.measured = None;
+            Self::begin_reading(tab, options);
+            tab.reading.append = false;
+            tab.reading.started = Some(std::time::Instant::now());
             tab.outcome = None;
+            tab.results.clear();
+            tab.active_result = 0;
             tab.plan = None;
             tab.flame_hover = None;
         }

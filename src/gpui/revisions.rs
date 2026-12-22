@@ -1,33 +1,30 @@
 //! The earlier versions of a saved script: a list of them, what changed
 //! from each to the script as it is now, and a way to put one back in the
-//! editor. Versions and their diffs are the egui dialog's
-//! (`ui::revisions_flow`).
+//! editor. The versions are the egui dialog's (`ui::revisions_flow`); the
+//! diff is higanbana-gpui's.
 
 use std::path::PathBuf;
 
 use higanbana_gpui::components::{
-    Axis1D, Badge, Button, Component, Dialog, DialogSize, SegmentedControl, TextArea, Variant,
+    Badge, Button, Component, Dialog, DialogSize, DiffState, DiffView, SegmentedControl, TextArea,
+    Variant,
 };
 use higanbana_gpui::element::CODE_FONT;
 use higanbana_gpui::prelude::*;
-use higanbana_gpui::{Theme, scroll, scroll_xy};
+use higanbana_gpui::{Theme, scroll};
 use violet_storage::Performance;
 
 use super::{Shell, error_toast};
 use crate::ui::revisions_flow::{
-    Change, Row, Version, View as Shown, first_changed, format_ms, second_line, statement_line,
-    versions_of,
+    Version, View as Shown, first_changed, format_ms, second_line, statement_line, versions_of,
 };
 use crate::ui::script_flow::script_title;
 use crate::ui::workspace::thousands;
 
-const ROW_HEIGHT: f32 = 20.0;
-const CODE_SIZE: f32 = 12.5;
-/// About one character of the code font at [`CODE_SIZE`].
-const GLYPH_WIDTH: f32 = 7.75;
-const GUTTER: f32 = 30.0;
 const LIST_WIDTH: f32 = 250.0;
 const DIFF: &str = "revisions-diff";
+/// Unchanged lines kept around a change.
+const CONTEXT: usize = 2;
 
 /// The dialog, always in the shell; `open` says whether it shows.
 pub struct RevisionsDialog {
@@ -37,6 +34,10 @@ pub struct RevisionsDialog {
     pub(super) versions: Vec<Version>,
     pub(super) selected: usize,
     pub(super) shown: Shown,
+    /// The script as it is now, which the versions are compared with.
+    current: String,
+    /// The selected version as `shown` has it.
+    pub(super) diff: DiffState,
     /// The selected version's comment, as typed.
     pub(super) comment: RichTextState,
 }
@@ -50,6 +51,8 @@ impl Default for RevisionsDialog {
             versions: Vec::new(),
             selected: 0,
             shown: Shown::Changes,
+            current: String::new(),
+            diff: DiffState::default(),
             comment: RichTextState::default(),
         }
     }
@@ -83,6 +86,26 @@ impl Shell {
             versions,
             selected,
             shown: Shown::Changes,
+            current,
+            diff: DiffState::default(),
+        };
+        self.compare_revision();
+    }
+
+    /// Builds the diff of the selected version, or its whole text.
+    pub(super) fn compare_revision(&mut self) {
+        let dialog = &mut self.revisions;
+        let Some(version) = dialog.versions.get(dialog.selected) else {
+            return;
+        };
+        let store = &self.services.scripts;
+        let text = store
+            .read_revision(&dialog.path, version.revision.id)
+            .unwrap_or_default();
+        dialog.diff = match dialog.shown {
+            Shown::Changes => DiffState::new(&text, &dialog.current).context(CONTEXT),
+            // Both sides the same, with no line folded away.
+            Shown::Full => DiffState::new(&text, &text).context(text.lines().count()),
         };
     }
 
@@ -97,7 +120,8 @@ impl Shell {
         let dialog = &mut self.revisions;
         dialog.selected = index;
         dialog.comment = comment_of(&dialog.versions, index);
-        cx.scroll_to_xy(DIFF, higanbana_gpui::point(0.0, 0.0));
+        self.compare_revision();
+        scroll_to_top(cx);
     }
 
     /// Writes the selected version's comment when it was changed.
@@ -208,40 +232,28 @@ impl Shell {
         .rows(2)
         .max_rows(3)
         .render(cx);
-        let shown = SegmentedControl::new("revision-view", usize::from(d.shown == Shown::Full))
-            .items(["Changes", "Full version"])
-            .on_change(|shell: &mut Self, picked, cx| {
-                shell.revisions.shown = if picked == 1 {
-                    Shown::Full
-                } else {
-                    Shown::Changes
-                };
-                cx.scroll_to_xy(DIFF, higanbana_gpui::point(0.0, 0.0));
+        let shown = SegmentedControl::by_value(
+            "revision-view",
+            &d.shown,
+            [(Shown::Changes, "Changes"), (Shown::Full, "Full version")],
+            |shell: &mut Self, shown, cx| {
+                shell.revisions.shown = shown;
+                shell.compare_revision();
+                scroll_to_top(cx);
                 cx.notify();
-            })
+            },
+        )
+        .render(cx);
+        let note = match d.shown {
+            Shown::Changes => "Red: in this version. Green: in the script now.",
+            Shown::Full => "This version, as it was saved.",
+        };
+        let code = DiffView::new(DIFF, &d.diff, |shell: &mut Self| &mut shell.revisions.diff)
+            .show_identical(d.shown == Shown::Full)
+            .toolbar(d.shown == Shown::Changes)
+            .identical("Identical to the script now.")
+            .empty("This version is empty.")
             .render(cx);
-        let (rows, note, empty) = match d.shown {
-            Shown::Changes => (
-                &version.changes,
-                "Red: in this version. Green: in the script now.",
-                "Identical to the script now.",
-            ),
-            Shown::Full => (
-                &version.full,
-                "This version, as it was saved.",
-                "This version is empty.",
-            ),
-        };
-        let code = if rows.is_empty() {
-            div()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .text_color(theme.muted_foreground)
-                .child(text(empty))
-        } else {
-            code_rows(cx, &theme, rows, version.widest)
-        };
         let preview = div()
             .flex_1()
             .min_w(0.0)
@@ -371,69 +383,9 @@ fn comment_of(versions: &[Version], index: usize) -> RichTextState {
     )
 }
 
-/// The rows on screen of a version's text or diff, scrolling both ways.
-fn code_rows(
-    cx: &mut RenderCx<'_, Shell>,
-    theme: &Theme,
-    rows: &[Row],
-    widest: usize,
-) -> Element<Shell> {
-    let view = cx.scroll_view_size(DIFF).unwrap_or(cx.viewport());
-    let range = Axis1D::uniform(rows.len(), ROW_HEIGHT, 0.0).visible_range(
-        cx.scroll_offset_xy(DIFF).y,
-        view.height,
-        1.0,
-    );
-    let own = widest as f32 * GLYPH_WIDTH + GUTTER + 24.0;
-    // As wide as the frame, so that the tint reaches its edge.
-    let width = own.max(cx.scroll_view_size(DIFF).map_or(0.0, |size| size.width));
-    let mut content = div().relative().flex_shrink_0().w(own).h(range.total);
-    for (index, row) in rows.iter().enumerate().take(range.end).skip(range.start) {
-        let line = div()
-            .absolute()
-            .left(0.0)
-            .top(index as f32 * ROW_HEIGHT)
-            .w(width)
-            .h(ROW_HEIGHT)
-            .items_center()
-            .whitespace_nowrap();
-        content = content.child(match row {
-            Row::Gap(count) => line
-                .pl(GUTTER)
-                .bg(theme.muted)
-                .text_color(theme.muted_foreground)
-                .child(text(format!(
-                    "{count} unchanged line{}",
-                    if *count == 1 { "" } else { "s" }
-                ))),
-            Row::Line(change, code) => {
-                let (sign, tint) = match change {
-                    Change::Same => ("", None),
-                    Change::Removed => ("\u{2212}", Some(theme.destructive)),
-                    Change::Added => ("+", Some(theme.success)),
-                };
-                let line = line
-                    .child(
-                        div()
-                            .w(GUTTER)
-                            .flex_shrink_0()
-                            .justify_center()
-                            .child(text(sign)),
-                    )
-                    .child(text(code.clone()));
-                match tint {
-                    Some(color) => line.text_color(color).bg(color.alpha(0.14)),
-                    None => line,
-                }
-            }
-        });
-    }
-    scroll_xy(DIFF)
-        .rerender_on_scroll()
-        .size_full()
-        .font_family(CODE_FONT)
-        .text_size(CODE_SIZE)
-        .child(content)
+fn scroll_to_top(cx: &mut EventCx) {
+    let diff = DiffView::<Shell>::scroll_id(DIFF);
+    cx.scroll_to_xy(diff, higanbana_gpui::point(0.0, 0.0));
 }
 
 /// How the script ran when the version was saved.

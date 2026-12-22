@@ -31,10 +31,54 @@ pub enum Mode {
 }
 
 /// What the thread hands back.
-enum Outcome {
+pub enum Outcome {
     Exported(PathBuf),
     Opened(violet_backup::Bundle),
     Failed(String),
+}
+
+/// Why `password` cannot be used, if it cannot: to export, or to open a
+/// backup.
+pub fn password_problem(export: bool, password: &str, confirm: &str) -> Option<&'static str> {
+    if export && password.chars().count() < MIN_PASSWORD {
+        Some("Use at least 12 characters.")
+    } else if export && password != confirm {
+        Some("The passwords differ.")
+    } else if password.is_empty() {
+        Some("Enter the backup's password.")
+    } else {
+        None
+    }
+}
+
+/// Seals a workspace into the file at `path`. Slow: not for the interface's
+/// thread.
+pub fn export_to(
+    path: PathBuf,
+    saved: &violet_core::ports::SavedProfiles,
+    secrets: &dyn violet_core::ports::SecretStore,
+    scripts: &std::path::Path,
+    password: &Secret,
+) -> Outcome {
+    let source = Source {
+        profiles: saved,
+        secrets,
+        scripts_dir: scripts,
+        app_version: env!("CARGO_PKG_VERSION"),
+    };
+    workspace::export(&source, password)
+        .and_then(|file| workspace::write_file(&path, &file))
+        .map_or_else(
+            |error| Outcome::Failed(error.to_string()),
+            |()| Outcome::Exported(path),
+        )
+}
+
+/// Opens the backup at `path`. Slow too.
+pub fn open_file(path: &std::path::Path, password: &Secret) -> Outcome {
+    workspace::read_file(path)
+        .and_then(|file| workspace::open(&file, password))
+        .map_or_else(|error| Outcome::Failed(error.to_string()), Outcome::Opened)
 }
 
 /// The backup dialog: the password, and the work once it runs.
@@ -66,14 +110,8 @@ impl BackupDialog {
 
     /// Why the password typed cannot be used, if it cannot.
     fn problem(&self) -> Option<&'static str> {
-        match self.mode {
-            Mode::Export if self.password.chars().count() < MIN_PASSWORD => {
-                Some("Use at least 12 characters.")
-            }
-            Mode::Export if self.password != self.confirm => Some("The passwords differ."),
-            Mode::Import(_) if self.password.is_empty() => Some("Enter the backup's password."),
-            _ => None,
-        }
+        let export = matches!(self.mode, Mode::Export);
+        password_problem(export, &self.password, &self.confirm)
     }
 }
 
@@ -122,27 +160,14 @@ impl VioletApp {
                 let secrets = self.profiles.secrets();
                 let scripts = self.scripts.root().to_path_buf();
                 std::thread::spawn(move || {
-                    let source = Source {
-                        profiles: &saved,
-                        secrets: &*secrets,
-                        scripts_dir: &scripts,
-                        app_version: env!("CARGO_PKG_VERSION"),
-                    };
-                    let outcome = workspace::export(&source, &password)
-                        .and_then(|file| workspace::write_file(&path, &file))
-                        .map_or_else(
-                            |error| Outcome::Failed(error.to_string()),
-                            |()| Outcome::Exported(path),
-                        );
+                    let outcome = export_to(path, &saved, &*secrets, &scripts, &password);
                     let _ = send.send(outcome);
                 });
             }
             Mode::Import(path) => {
                 let path = path.clone();
                 std::thread::spawn(move || {
-                    let outcome = workspace::read_file(&path)
-                        .and_then(|file| workspace::open(&file, &password))
-                        .map_or_else(|error| Outcome::Failed(error.to_string()), Outcome::Opened);
+                    let outcome = open_file(&path, &password);
                     let _ = send.send(outcome);
                 });
             }

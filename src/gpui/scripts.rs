@@ -32,6 +32,10 @@ enum Ask {
         database: String,
         parent: String,
     },
+    /// A new folder of connections inside `parent`.
+    ConnectionFolder { parent: String },
+    /// Another name for a folder of connections.
+    RenameFolder { from: String },
 }
 
 /// The dialog that asks for names and comments, always in the shell.
@@ -63,16 +67,6 @@ pub enum CloseAnswer {
     Discard,
 }
 
-/// Focuses a field of the prompt once it shows: opening, a dialog focuses
-/// its close button.
-fn focus_soon(id: &'static str, cx: &mut EventCx) {
-    cx.spawn_timer(Duration::from_millis(50), move |shell: &mut Shell, cx| {
-        if shell.script_prompt.is_open() {
-            cx.focus(id);
-        }
-    });
-}
-
 impl Tab {
     /// Whether the script has changes its file does not.
     pub(super) fn unsaved(&self) -> bool {
@@ -83,7 +77,7 @@ impl Tab {
 }
 
 impl Shell {
-    fn fail(&mut self, title: &'static str, why: String) {
+    pub(super) fn fail(&mut self, title: &'static str, why: String) {
         self.toasts.push(error_toast(title, why));
     }
 
@@ -132,6 +126,10 @@ impl Shell {
             .filter(|tab| tab.unsaved())
             .map(|tab| tab.id)
             .collect();
+        if tabs.is_empty() && self.keeps_transactions() {
+            cx.notify();
+            return false;
+        }
         if tabs.is_empty() {
             let closes = self.keep_session(false);
             cx.notify();
@@ -148,7 +146,7 @@ impl Shell {
         };
         for id in &confirm.tabs {
             if matches!(answer, CloseAnswer::Save) && self.tab(*id).is_some_and(Tab::unsaved) {
-                self.save_script(*id, "", cx);
+                self.save_script(*id, "");
                 // One that could not be saved stays open.
                 if self.tab(*id).is_some_and(Tab::unsaved) {
                     continue;
@@ -162,6 +160,7 @@ impl Shell {
         let discard = matches!(answer, CloseAnswer::Discard);
         if confirm.quit
             && (discard || !self.tabs.iter().any(Tab::unsaved))
+            && !self.keeps_transactions()
             && self.keep_session(discard)
         {
             cx.quit();
@@ -184,7 +183,7 @@ impl Shell {
 
     /// Saves a tab to its file, or asks what to call it. `comment` is kept
     /// with this version.
-    pub(super) fn save_script(&mut self, id: u64, comment: &str, cx: &mut EventCx) {
+    pub(super) fn save_script(&mut self, id: u64, comment: &str) {
         let Some(tab) = self.tab(id) else {
             return;
         };
@@ -217,21 +216,19 @@ impl Shell {
                     ..ScriptPrompt::default()
                 };
                 self.script_prompt.name.select_all();
-                focus_soon("script-name", cx);
             }
             None => self.save_script_as(id),
         }
     }
 
-    fn ask_comment(&mut self, id: u64, cx: &mut EventCx) {
+    fn ask_comment(&mut self, id: u64) {
         if self.tab(id).is_some_and(|tab| tab.file.is_some()) {
             self.script_prompt = ScriptPrompt {
                 ask: Some(Ask::Comment { tab: id }),
                 ..ScriptPrompt::default()
             };
-            focus_soon("script-comment", cx);
         } else {
-            self.save_script(id, "", cx);
+            self.save_script(id, "");
         }
     }
 
@@ -240,7 +237,6 @@ impl Shell {
         connection: ConnectionId,
         database: String,
         parent: String,
-        cx: &mut EventCx,
     ) {
         self.script_prompt = ScriptPrompt {
             ask: Some(Ask::Folder {
@@ -250,12 +246,32 @@ impl Shell {
             }),
             ..ScriptPrompt::default()
         };
-        focus_soon("script-name", cx);
+    }
+
+    pub(super) fn ask_connection_folder(&mut self, parent: &str) {
+        self.script_prompt = ScriptPrompt {
+            ask: Some(Ask::ConnectionFolder {
+                parent: parent.to_owned(),
+            }),
+            ..ScriptPrompt::default()
+        };
+    }
+
+    pub(super) fn ask_rename_folder(&mut self, folder: &str) {
+        let name = folder.rsplit('/').next().unwrap_or(folder);
+        self.script_prompt = ScriptPrompt {
+            name: TextInputState::with_text(name),
+            ask: Some(Ask::RenameFolder {
+                from: folder.to_owned(),
+            }),
+            ..ScriptPrompt::default()
+        };
+        self.script_prompt.name.select_all();
     }
 
     /// Does what the prompt asked about; it stays open, saying why, when it
     /// cannot.
-    pub(super) fn submit_script_prompt(&mut self, cx: &mut EventCx) {
+    pub(super) fn submit_script_prompt(&mut self) {
         let Some(ask) = self.script_prompt.ask.take() else {
             return;
         };
@@ -264,7 +280,7 @@ impl Shell {
         let done = match &ask {
             Ask::Name { tab, .. } => self.save_named(*tab, &name, &comment),
             Ask::Comment { tab } => {
-                self.save_script(*tab, &comment, cx);
+                self.save_script(*tab, &comment);
                 Ok(())
             }
             Ask::Folder {
@@ -272,6 +288,8 @@ impl Shell {
                 database,
                 parent,
             } => self.create_script_folder(*connection, database, parent, &name),
+            Ask::ConnectionFolder { parent } => self.create_connection_folder(parent, &name),
+            Ask::RenameFolder { from } => self.rename_connection_folder(from, &name),
         };
         match done {
             Ok(()) => self.script_prompt = ScriptPrompt::default(),
@@ -573,8 +591,8 @@ impl Shell {
     pub(super) fn script_items(&self, key: &NodeKey) -> Vec<MenuItem<Self>> {
         let new_folder = |connection: ConnectionId, database: &str, parent: &str| {
             let (database, parent) = (database.to_owned(), parent.to_owned());
-            MenuItem::action("New folder…", move |shell: &mut Self, cx| {
-                shell.ask_folder(connection, database.clone(), parent.clone(), cx);
+            MenuItem::action("New folder…", move |shell: &mut Self, _| {
+                shell.ask_folder(connection, database.clone(), parent.clone());
             })
             .icon("folder")
         };
@@ -653,21 +671,17 @@ impl Shell {
             Some(stroke) => item.keystroke(&stroke),
             None => item,
         };
-        let history = tab
-            .file
-            .as_ref()
-            .map(|file| file.path.clone())
-            .filter(|path| self.services.scripts.locate(path).is_some());
+        let history = self.history_of(tab);
         let mut items = vec![
             bound(
-                MenuItem::action("Save", move |shell: &mut Self, cx| {
-                    shell.save_script(id, "", cx);
+                MenuItem::action("Save", move |shell: &mut Self, _| {
+                    shell.save_script(id, "");
                 })
                 .icon("save"),
                 Command::Save,
             ),
-            MenuItem::action("Save with comment…", move |shell: &mut Self, cx| {
-                shell.ask_comment(id, cx);
+            MenuItem::action("Save with comment…", move |shell: &mut Self, _| {
+                shell.ask_comment(id);
             }),
             bound(
                 MenuItem::action("Save as…", move |shell: &mut Self, _| {
@@ -700,6 +714,88 @@ impl Shell {
         .render(cx)
     }
 
+    /// What a tab's own menu adds to closing: keeping its script.
+    pub(super) fn tab_menu_items(&self, id: u64) -> Vec<MenuItem<Self>> {
+        let Some(tab) = self.tab(id) else {
+            return Vec::new();
+        };
+        let strip: Vec<u64> = self.tabs.iter().map(|tab| tab.id).collect();
+        let at = strip.iter().position(|tab| *tab == id).unwrap_or(0);
+        let close = |label: &'static str, ids: Vec<u64>| {
+            let none = ids.is_empty();
+            MenuItem::action(label, move |shell: &mut Self, _| {
+                for id in &ids {
+                    shell.ask_close(*id);
+                }
+            })
+            .disabled(none)
+        };
+        let saved = self
+            .tabs
+            .iter()
+            .filter(|tab| !tab.unsaved())
+            .map(|tab| tab.id)
+            .collect();
+        let closing = [
+            close("Close to the left", strip[..at].to_vec()),
+            close("Close saved", saved),
+            close("Close all", strip.clone()),
+        ];
+        let mut items = Vec::new();
+        if tab.reading.ran.is_some() {
+            items.push(
+                MenuItem::action("Refresh", move |shell: &mut Self, _| shell.refresh_rows(id))
+                    .icon("refresh-cw"),
+            );
+        }
+        if tab.reading.view.is_some() {
+            items.extend(closing);
+            return items;
+        }
+        items.extend([
+            MenuItem::action("Save", move |shell: &mut Self, _| {
+                shell.save_script(id, "");
+            })
+            .icon("save"),
+            MenuItem::action("Save as…", move |shell: &mut Self, _| {
+                shell.save_script_as(id);
+            }),
+        ]);
+        items.extend(closing);
+        if let Some(file) = &tab.file {
+            let (path, shown) = (file.path.display().to_string(), file.path.clone());
+            items.push(
+                MenuItem::action("Copy path", move |_: &mut Self, cx| {
+                    cx.clipboard_set_text(&path);
+                })
+                .icon("copy"),
+            );
+            items.push(
+                MenuItem::action("Show in folder", move |_: &mut Self, cx| {
+                    cx.reveal_path(&shown);
+                })
+                .icon("folder-open"),
+            );
+        }
+        if let Some(path) = self.history_of(tab) {
+            items.push(
+                MenuItem::action("History…", move |shell: &mut Self, _| {
+                    shell.open_revisions(path.clone());
+                })
+                .icon("scroll-text"),
+            );
+        }
+        items
+    }
+
+    /// The script whose versions a tab can show.
+    fn history_of(&self, tab: &Tab) -> Option<std::path::PathBuf> {
+        tab.file
+            .as_ref()
+            .map(|file| file.path.clone())
+            .filter(|path| self.services.scripts.locate(path).is_some())
+    }
+
     pub(super) fn script_prompt_dialog(&self, cx: &mut RenderCx<'_, Self>) -> Element<Self> {
         let prompt = &self.script_prompt;
         let dialog = Dialog::new("script-prompt", prompt.is_open())
@@ -729,6 +825,20 @@ impl Shell {
                 },
                 "Create",
             ),
+            Ask::ConnectionFolder { parent } => (
+                "New folder",
+                if parent.is_empty() {
+                    "Folders group connections in the tree.".to_owned()
+                } else {
+                    format!("Inside {parent}.")
+                },
+                "Create",
+            ),
+            Ask::RenameFolder { .. } => (
+                "Rename folder",
+                "The connections and folders inside move with it.".to_owned(),
+                "Rename",
+            ),
         };
         let mut body = div().flex_col().gap(12.0);
         if !matches!(ask, Ask::Comment { .. }) {
@@ -739,13 +849,13 @@ impl Shell {
                 .placeholder("Name")
                 .invalid(prompt.error.is_some())
                 .on_submit(|shell: &mut Self, _, cx| {
-                    shell.submit_script_prompt(cx);
+                    shell.submit_script_prompt();
                     cx.notify();
                 })
                 .render(cx),
             );
         }
-        if !matches!(ask, Ask::Folder { .. }) {
+        if matches!(ask, Ask::Name { .. } | Ask::Comment { .. }) {
             body = body.child(
                 TextArea::new("script-comment", &prompt.comment, |shell: &mut Self| {
                     &mut shell.script_prompt.comment
@@ -754,7 +864,7 @@ impl Shell {
                 .rows(3)
                 .max_rows(8)
                 .on_submit(|shell: &mut Self, _, cx| {
-                    shell.submit_script_prompt(cx);
+                    shell.submit_script_prompt();
                     cx.notify();
                 })
                 .render(cx),
@@ -763,7 +873,12 @@ impl Shell {
         if let Some(error) = &prompt.error {
             body = body.child(Callout::<Self>::new(CalloutKind::Error, error.clone()).render(cx));
         }
+        let first = match ask {
+            Ask::Comment { .. } => "script-comment",
+            _ => "script-name",
+        };
         dialog
+            .initial_focus(first)
             .title(title)
             .description(hint)
             .child(body)
@@ -777,7 +892,7 @@ impl Shell {
             )
             .primary(
                 Button::new("script-submit", verb).on_click(|shell: &mut Self, _, cx| {
-                    shell.submit_script_prompt(cx);
+                    shell.submit_script_prompt();
                     cx.notify();
                 }),
             )
@@ -814,20 +929,16 @@ impl Shell {
             .on_click(|shell: &mut Self, _, cx| {
                 shell.close_confirm = None;
                 cx.notify();
-            })
-            .render(cx);
+            });
         let discard = answer("close-discard", "Don\u{2019}t save", CloseAnswer::Discard)
-            .variant(Variant::Secondary)
-            .render(cx);
-        let save = answer("close-save", "Save", CloseAnswer::Save)
-            .icon(icon("save"))
-            .render(cx);
+            .variant(Variant::Secondary);
+        let save = answer("close-save", "Save", CloseAnswer::Save).icon(icon("save"));
         dialog
             .title(title)
             .description(question)
-            .footer(cancel)
-            .footer(discard)
-            .footer(save)
+            .secondary(discard)
+            .cancel(cancel)
+            .primary(save)
             .render(cx)
     }
 }

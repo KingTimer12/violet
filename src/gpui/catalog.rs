@@ -6,12 +6,16 @@ use std::collections::hash_map::Entry;
 use std::time::Instant;
 
 use higanbana_gpui::prelude::*;
-use violet_core::{ConnectionId, ConnectionProfile, DbObject, Language};
+use violet_app::{CachePolicy, ExecOptions};
+use violet_core::{ConnectionId, ConnectionProfile, DbObject, Language, QueryOutput};
 
+use super::tree::NodeKey;
 use super::{Shell, error_toast};
 use crate::completion::{self, Need};
 use crate::ui::mcp_flow::{EditorText, Workbench};
-use crate::ui::state::{Explorer, LoadKey, Loadable};
+use crate::dialect::Family;
+use crate::ui::state::{Explorer, Folder, Link, LoadKey, Loadable};
+use crate::ui::{catalog_flow, script_flow};
 
 impl Shell {
     pub(super) fn schemas_listed(
@@ -28,9 +32,34 @@ impl Shell {
         // Open `public` the first time, as the egui tree does.
         let first = !matches!(self.explorer.schemas.get(&id), Some(Loadable::Ready(_)))
             && matches!(&result, Ok(schemas) if schemas.iter().any(|s| s == "public"));
+        // MySQL shows the objects of a session's one database straight away.
+        let inline = match &result {
+            Ok(schemas) if self.family(id) == Family::MySql => match &schemas[..] {
+                [database] => Some(database.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
         self.explorer
             .schemas
             .insert(id, Loadable::from_result(result));
+        if let Some(database) = inline
+            && !self.explorer.objects.contains_key(&(id, database.clone()))
+        {
+            self.load_objects(id, database);
+        }
+        // A key-value store's session opens on its own database.
+        if self.language(id) == Language::Redis
+            && let Link::Online(server) = self.link(id)
+        {
+            let own = server.database.clone();
+            self.rebuild_tree();
+            let nodes = self.tree.schema_nodes(id);
+            if !nodes.iter().any(|node| self.tree_state.is_expanded(*node)) {
+                self.expand(self.tree.schema_node(id, &own));
+            }
+            return;
+        }
         if first {
             self.rebuild_tree();
             self.expand(self.tree.schema_node(id, "public"));
@@ -65,6 +94,140 @@ impl Shell {
         self.services.backend.load_objects(id, schema);
     }
 
+    /// Lists a relation's columns, unless they are listed or on their way.
+    pub(super) fn load_columns(&mut self, id: ConnectionId, schema: &str, relation: &str) {
+        let key = (id, schema.to_owned(), relation.to_owned());
+        if matches!(
+            self.explorer.columns.get(&key),
+            Some(Loadable::Loading | Loadable::Ready(_))
+        ) {
+            return;
+        }
+        self.explorer.columns.insert(key, Loadable::Loading);
+        self.services
+            .backend
+            .load_columns(id, schema.to_owned(), relation.to_owned());
+    }
+
+    /// Lists the databases on `id`'s server, when the connection shows them
+    /// all; those listed stay on show meanwhile.
+    pub(super) fn load_databases(&mut self, id: ConnectionId) {
+        let shows = self.services.profiles.get(id).is_some_and(|profile| {
+            profile.show_all_databases
+                && self
+                    .services
+                    .backend
+                    .registry()
+                    .get(&profile.driver)
+                    .is_some_and(|driver| driver.info().capabilities.databases)
+        });
+        if !shows {
+            self.explorer.databases.remove(&id);
+            return;
+        }
+        let databases = self.explorer.databases.entry(id).or_default();
+        if !matches!(databases, Loadable::Ready(_)) {
+            *databases = Loadable::Loading;
+        }
+        self.services.backend.load_databases(id);
+    }
+
+    /// Opens `database` of connection `parent`: its own is the connection's
+    /// session, any other gets a session of its own.
+    pub(super) fn open_database(&mut self, parent: ConnectionId, database: &str) {
+        let Some(id) = self.database_session(parent, database) else {
+            return;
+        };
+        self.connect(id);
+        self.expand(self.tree.database_node(parent, database));
+    }
+
+    pub(super) fn database_session(
+        &mut self,
+        parent: ConnectionId,
+        database: &str,
+    ) -> Option<ConnectionId> {
+        script_flow::database_session(
+            &self.services.profiles,
+            &mut self.explorer,
+            parent,
+            database,
+        )
+    }
+
+    /// Lists the triggers, roles or extensions of `id`'s database.
+    pub(super) fn load_folder(&mut self, id: ConnectionId, folder: Folder) {
+        let Some(sql) = catalog_flow::folder_sql(self.family(id), folder) else {
+            return;
+        };
+        if !self.link(id).is_online() {
+            return;
+        }
+        self.explorer.folders.insert((id, folder), Loadable::Loading);
+        let options = ExecOptions {
+            cache: CachePolicy::Refresh,
+            page: None,
+        };
+        let request = self.services.backend.execute(id, sql.to_owned(), options);
+        self.folder_requests.insert(request, (id, folder));
+    }
+
+    pub(super) fn folder_read(
+        &mut self,
+        (id, folder): (ConnectionId, Folder),
+        result: violet_core::Result<QueryOutput>,
+    ) {
+        // Disconnected meanwhile: it is listed again on the next session.
+        if self.link(id).is_online() {
+            self.explorer
+                .folders
+                .insert((id, folder), catalog_flow::folder_loaded(folder, result));
+        }
+    }
+
+    /// Loads what the open nodes of the tree show and nobody asked for yet:
+    /// a refresh or a reconnection drops it while they stay open.
+    pub(super) fn load_open_nodes(&mut self) {
+        let open: Vec<NodeKey> = self
+            .tree_state
+            .expanded()
+            .iter()
+            .filter_map(|node| self.tree.key(*node))
+            .filter(|key| key.connection().is_some_and(|id| self.link(id).is_online()))
+            .cloned()
+            .collect();
+        for key in open {
+            match key {
+                NodeKey::Schema(id, schema) if self.language(id) == Language::Redis => {
+                    if !self.explorer.keys.contains_key(&(id, schema.clone())) {
+                        self.load_keys(id, &schema, false);
+                    }
+                }
+                NodeKey::Schema(id, schema)
+                    if !self.explorer.objects.contains_key(&(id, schema.clone())) =>
+                {
+                    self.load_objects(id, schema);
+                }
+                NodeKey::Folder(id, folder)
+                    if !self.explorer.folders.contains_key(&(id, folder)) =>
+                {
+                    self.load_folder(id, folder);
+                }
+                NodeKey::Object(id, object)
+                    if object.kind.is_relation()
+                        && !self.explorer.columns.contains_key(&(
+                            id,
+                            object.schema.clone(),
+                            object.name.clone(),
+                        )) =>
+                {
+                    self.load_columns(id, &object.schema, &object.name);
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Reloads a connection's schemas and the objects of those listed, which
     /// stay on show meanwhile. Columns and foreign keys load again when
     /// something needs them.
@@ -80,6 +243,8 @@ impl Shell {
         self.explorer
             .key_matches
             .retain(|(owner, ..), _| *owner != id);
+        self.explorer.folders.retain(|(owner, _), _| *owner != id);
+        self.load_databases(id);
         self.services.backend.load_schemas(id);
         let listed: Vec<String> = self
             .explorer

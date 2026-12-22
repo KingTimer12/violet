@@ -7,29 +7,28 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use higanbana_gpui::components::{
-    Button, Checkbox, Component, ComponentSize, IconButton, Input, Spinner, TextArea, Variant,
+    Button, ChatPanel, ChatRole, ChatState, Checkbox, Component, ComponentSize, IconButton, Input,
+    Variant,
 };
 use higanbana_gpui::prelude::*;
-use higanbana_gpui::scroll;
 
 use super::Shell;
-use super::ai::{code_block, paragraphs};
+use super::ai::{code_block, selectable};
 use crate::agent::DEFAULT_COMMAND;
-use crate::ui::agent_flow::{
-    AgentPanel, Block, Entry, command_or_default, context, is_sql, split_fences,
-};
+use crate::ui::agent_flow::{AgentPanel, Entry, command_or_default, context, is_sql};
 use crate::ui::mcp_flow::answer_tools;
 
 /// How often tool calls waiting for the catalog are looked at, so that they
 /// give up in time when nothing loads.
 const WAITING: Duration = Duration::from_secs(1);
 
-const LOG: &str = "agent-log";
+const CHAT: &str = "agent-chat";
 
-#[derive(Default)]
 pub struct AgentUi {
     pub panel: AgentPanel,
-    input: RichTextState,
+    /// The conversation as drawn, kept like the panel's entries, and what
+    /// is typed under it.
+    pub(super) chat: ChatState,
     /// Whether the command's field shows, and what is typed in it.
     setup: bool,
     command: TextInputState,
@@ -37,9 +36,20 @@ pub struct AgentUi {
     unfolded: HashSet<usize>,
     /// A timer for the waiting tool calls is set.
     timer: bool,
-    /// The user scrolled up: the log stays there. And where it was.
-    away: bool,
-    offset: f32,
+}
+
+impl Default for AgentUi {
+    fn default() -> Self {
+        Self {
+            panel: AgentPanel::default(),
+            // What the user typed is shown as typed, not read as markdown.
+            chat: ChatState::new().plain_user(true),
+            setup: false,
+            command: TextInputState::default(),
+            unfolded: HashSet::new(),
+            timer: false,
+        }
+    }
 }
 
 impl Shell {
@@ -83,55 +93,76 @@ impl Shell {
         self.agent.panel.poll(&cwd);
     }
 
-    fn send_to_agent(&mut self) {
+    fn send_to_agent(&mut self, said: &str) {
         let context = context(self, &self.agent.panel);
-        let text = self.agent.input.text().to_owned();
-        if self.agent.panel.send(&text, context) {
-            self.agent.input.set_text("");
-            self.agent.away = false;
+        if !self.agent.panel.send(said, context) {
+            // Nothing was sent: what was typed stays.
+            self.agent.chat.input.set_text(said);
         }
     }
 
-    pub(super) fn agent_panel(&mut self, cx: &mut RenderCx<'_, Self>) -> Element<Self> {
-        // Follows the end of the conversation until the user scrolls up.
-        let (offset, end) = (cx.scroll_offset(LOG), cx.scroll_max(LOG));
-        if offset >= end - 1.0 {
-            self.agent.away = false;
-        } else if offset < self.agent.offset - 1.0 {
-            self.agent.away = true;
+    /// Makes the conversation drawn say what the panel's does.
+    pub(super) fn sync_chat(&mut self) {
+        let AgentUi { panel, chat, .. } = &mut self.agent;
+        for (index, entry) in panel.entries.iter().enumerate() {
+            let (role, said) = match entry {
+                Entry::User(said) => (ChatRole::User, said.as_str()),
+                Entry::Agent { text, .. } => (ChatRole::Assistant, text.as_str()),
+                _ => (ChatRole::Entry(index as u64), ""),
+            };
+            if chat.messages().get(index).is_some_and(|m| m.role == role) {
+                chat.set_text(index, said);
+            } else {
+                chat.truncate(index);
+                match role {
+                    ChatRole::Entry(key) => chat.push_entry(key),
+                    _ => chat.push(role, said),
+                }
+            }
         }
-        self.agent.offset = offset;
-        if !self.agent.away {
-            cx.scroll_to(LOG, f32::MAX);
-        }
+        chat.truncate(panel.entries.len());
+        chat.set_busy(panel.working());
+    }
 
+    pub(super) fn agent_panel(&mut self, cx: &mut RenderCx<'_, Self>) -> Element<Self> {
+        self.sync_chat();
         let theme = cx.theme().clone();
         let header = self.agent_header(cx);
         let ui = &self.agent;
-        let mut log = div().flex_col().gap(10.0).p(12.0);
-        if ui.panel.entries.is_empty() {
-            log = log.child(
-                text(
-                    "Ask about your data or have a query written. Messages carry the active \
-                     editor and its schema, never rows.",
-                )
-                .text_color(theme.muted_foreground),
-            );
-        }
-        for (index, entry) in ui.panel.entries.iter().enumerate() {
-            log = log.child(self.agent_entry(cx, index, entry));
-        }
-        if ui.panel.working() {
-            log = log.child(
-                div()
-                    .gap(8.0)
-                    .items_center()
-                    .text_color(theme.muted_foreground)
-                    .child(Spinner::new("agent-working").size(12.0).render(cx))
-                    .child(text("Working…")),
-            );
-        }
-        let composer = self.agent_composer(cx);
+        let context = Checkbox::new("agent-context", !ui.panel.no_context)
+            .label("Editor and schema")
+            .on_change(|shell: &mut Self, on, cx| {
+                shell.agent.panel.no_context = !on;
+                cx.notify();
+            })
+            .render(cx);
+        let chat = ChatPanel::new(CHAT, &ui.chat, |shell: &mut Self| &mut shell.agent.chat)
+            .on_send(|shell: &mut Self, said, _| shell.send_to_agent(said))
+            .on_stop(|shell: &mut Self, cx| {
+                shell.agent.panel.cancel();
+                cx.notify();
+            })
+            .on_insert(|shell: &mut Self, code, cx| {
+                if let Some(tab) = shell.tabs.get(shell.active).map(|t| t.id) {
+                    shell.place_in_editor(tab, None, code);
+                }
+                cx.notify();
+            })
+            .insert_when(is_sql)
+            .entry(|key, cx| self.agent_entry(cx, key as usize))
+            .accessory(context)
+            .disabled(!ui.panel.ready())
+            .placeholder(if ui.panel.ready() {
+                "Ask the agent…"
+            } else {
+                "The agent is not running"
+            })
+            .empty(
+                "Ask the agent",
+                "Ask about your data or have a query written. Messages carry the active \
+                 editor and its schema, never rows.",
+            )
+            .render(cx);
         div()
             .size_full()
             .flex_col()
@@ -139,9 +170,7 @@ impl Shell {
             .bg(theme.sidebar)
             .child(header)
             .child(div().h(1.0).flex_shrink_0().bg(theme.border))
-            .child(scroll(LOG).flex_1().min_h(0.0).child(log))
-            .child(div().h(1.0).flex_shrink_0().bg(theme.border))
-            .child(composer)
+            .child(div().flex_1().min_h(0.0).child(chat))
     }
 
     fn agent_header(&self, cx: &mut RenderCx<'_, Self>) -> Element<Self> {
@@ -159,6 +188,7 @@ impl Shell {
         let fresh = small("agent-new", "plus")
             .on_click(|shell: &mut Self, _, cx| {
                 shell.agent.panel.entries.clear();
+                shell.agent.chat.clear();
                 shell.agent.unfolded.clear();
                 shell.start_agent(cx);
                 cx.notify();
@@ -251,93 +281,23 @@ impl Shell {
         )
     }
 
-    fn agent_composer(&self, cx: &mut RenderCx<'_, Self>) -> Element<Self> {
-        let ui = &self.agent;
-        let ready = ui.panel.ready();
-        let working = ui.panel.working();
-        // Enter sends; Shift+Enter breaks the line.
-        let input = TextArea::new("agent-input", &ui.input, |shell: &mut Self| {
-            &mut shell.agent.input
-        })
-        .placeholder(if ready {
-            "Ask the agent…"
-        } else {
-            "The agent is not running"
-        })
-        .rows(2)
-        .max_rows(8)
-        .submit_on_enter()
-        .on_submit(|shell: &mut Self, _, cx| {
-            shell.send_to_agent();
-            cx.notify();
-        })
-        .render(cx);
-        let context = Checkbox::new("agent-context", !ui.panel.no_context)
-            .label("Editor and schema")
-            .on_change(|shell: &mut Self, on, cx| {
-                shell.agent.panel.no_context = !on;
-                cx.notify();
-            })
-            .render(cx);
-        let action = if working {
-            Button::new("agent-cancel", "Stop")
-                .variant(Variant::Secondary)
-                .size(ComponentSize::Sm)
-                .icon(icon("stop"))
-                .on_click(|shell: &mut Self, _, cx| {
-                    shell.agent.panel.cancel();
-                    cx.notify();
-                })
-                .render(cx)
-        } else {
-            Button::new("agent-send", "Send")
-                .size(ComponentSize::Sm)
-                .disabled(!ready || ui.input.text().trim().is_empty())
-                .on_click(|shell: &mut Self, _, cx| {
-                    shell.send_to_agent();
-                    cx.notify();
-                })
-                .render(cx)
-        };
-        div()
-            .flex_col()
-            .flex_shrink_0()
-            .gap(8.0)
-            .p(12.0)
-            .child(input)
-            .child(
-                div()
-                    .items_center()
-                    .child(div().flex_1().child(context))
-                    .child(action),
-            )
-    }
-
-    fn agent_entry(
-        &self,
-        cx: &mut RenderCx<'_, Self>,
-        index: usize,
-        entry: &Entry,
-    ) -> Element<Self> {
+    /// What the conversation holds besides what each side said.
+    fn agent_entry(&self, cx: &mut RenderCx<'_, Self>, index: usize) -> Element<Self> {
         let theme = cx.theme().clone();
-        match entry {
-            Entry::User(said) => div()
-                .px(10.0)
-                .py(7.0)
-                .rounded(8.0)
-                .bg(theme.secondary)
-                .text_color(theme.secondary_foreground)
-                .child(paragraphs(said)),
-            Entry::Agent { text, .. } => self.agent_message(cx, index, text),
-            Entry::Thought(thought) => self.fold(
+        match self.agent.panel.entries.get(index) {
+            None | Some(Entry::User(_) | Entry::Agent { .. }) => div(),
+            Some(Entry::Thought(thought)) => self.fold(
                 index,
                 icon("chevron-right")
                     .size(13.0)
                     .text_color(theme.muted_foreground),
                 "Thinking",
-                || paragraphs(thought).text_color(theme.muted_foreground),
+                || {
+                    selectable(cx, ("agent-thought", index), thought)
+                        .text_color(theme.muted_foreground)
+                },
             ),
-            Entry::Tool(tool) => {
+            Some(Entry::Tool(tool)) => {
                 let (mark, color) = match tool.status.as_str() {
                     "completed" => ("check", theme.success),
                     "failed" => ("x", theme.destructive),
@@ -359,7 +319,7 @@ impl Shell {
                         }
                         if !tool.text.is_empty() {
                             body = body.child(code_block(
-                                &theme,
+                                cx,
                                 ("agent-tool", index),
                                 &tool.text,
                                 260.0,
@@ -369,7 +329,7 @@ impl Shell {
                     },
                 )
             }
-            Entry::Plan(steps) => {
+            Some(Entry::Plan(steps)) => {
                 let mut plan = div()
                     .flex_col()
                     .gap(4.0)
@@ -393,11 +353,12 @@ impl Shell {
                 }
                 plan
             }
-            Entry::Notice { text, error } => paragraphs(text).text_color(if *error {
-                theme.destructive
-            } else {
-                theme.muted_foreground
-            }),
+            Some(Entry::Notice { text, error }) => selectable(cx, ("agent-notice", index), text)
+                .text_color(if *error {
+                    theme.destructive
+                } else {
+                    theme.muted_foreground
+                }),
         }
     }
 
@@ -428,57 +389,6 @@ impl Shell {
             .gap(6.0)
             .child(head)
             .children(open.then(body))
-    }
-
-    /// The agent's words, and its code with a way to put SQL in the editor.
-    fn agent_message(
-        &self,
-        cx: &mut RenderCx<'_, Self>,
-        index: usize,
-        message: &str,
-    ) -> Element<Self> {
-        let theme = cx.theme().clone();
-        let mut out = div().flex_col().gap(8.0);
-        for (part, block) in split_fences(message).into_iter().enumerate() {
-            match block {
-                Block::Text(words) if words.trim().is_empty() => {}
-                Block::Text(words) => out = out.child(paragraphs(words.trim())),
-                Block::Code { language, code } => {
-                    // Parts of one message share its index.
-                    let id = index * 1000 + part;
-                    out = out.child(code_block(&theme, ("agent-code", id), code, 320.0));
-                    let mut buttons = div().gap(6.0);
-                    if is_sql(language) {
-                        let sql = code.to_owned();
-                        buttons = buttons.child(
-                            Button::new(("agent-insert", id), "Insert in editor")
-                                .variant(Variant::Secondary)
-                                .size(ComponentSize::Sm)
-                                .icon(icon("terminal"))
-                                .on_click(move |shell: &mut Self, _, cx| {
-                                    if let Some(tab) = shell.tabs.get(shell.active).map(|t| t.id) {
-                                        shell.place_in_editor(tab, None, &sql);
-                                    }
-                                    cx.notify();
-                                })
-                                .render(cx),
-                        );
-                    }
-                    let copied = code.to_owned();
-                    out = out.child(
-                        buttons.child(
-                            IconButton::new(("agent-copy", id), "copy")
-                                .size(ComponentSize::Sm)
-                                .on_click(move |_: &mut Self, _, cx| {
-                                    cx.clipboard_set_text(&copied);
-                                })
-                                .render(cx),
-                        ),
-                    );
-                }
-            }
-        }
-        out
     }
 }
 

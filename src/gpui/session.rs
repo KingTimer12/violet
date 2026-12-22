@@ -13,34 +13,28 @@ use crate::ui::workspace::{SavedSession, SavedTab, ScriptFile};
 /// How long changes gather before they are written.
 const DELAY: Duration = Duration::from_secs(2);
 
-/// Where a pending write is.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum Pending {
-    #[default]
-    None,
-    /// A frame saw changes and woke the shell: only an event can start a
-    /// timer.
-    Asked,
-    /// The timer runs.
-    Waiting,
-}
-
 /// What of the open editors is on disk.
 #[derive(Default)]
 pub struct SessionWatch {
     /// [`Shell::session_key`] when last written or read.
     saved: u64,
-    pub(super) pending: Pending,
+    /// A write is on its way.
+    pub(super) waiting: bool,
     /// The user knows the editors cannot be kept: closing again closes.
     warned: bool,
 }
 
 impl Shell {
+    /// The tabs kept: data tabs read the server again when opened.
+    fn editors(&self) -> impl Iterator<Item = &super::Tab> {
+        self.tabs.iter().filter(|tab| tab.reading.view.is_none())
+    }
+
     /// Changes whenever the session does, without reading the texts.
     fn session_key(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
         self.active.hash(&mut hasher);
-        for tab in &self.tabs {
+        for tab in self.editors() {
             tab.id.hash(&mut hasher);
             tab.title.hash(&mut hasher);
             tab.connection.hash(&mut hasher);
@@ -52,11 +46,11 @@ impl Shell {
 
     /// The open editors. With `discard`, scripts are as their files are.
     fn session(&self, discard: bool) -> SavedSession {
+        let active = self.tabs.get(self.active).map(|tab| tab.id);
         SavedSession {
-            active: (!self.tabs.is_empty()).then_some(self.active),
+            active: self.editors().position(|tab| Some(tab.id) == active),
             tabs: self
-                .tabs
-                .iter()
+                .editors()
                 .map(|tab| SavedTab {
                     title: tab.title.clone(),
                     connection: tab.connection,
@@ -70,8 +64,8 @@ impl Shell {
         }
     }
 
-    /// Opens the editors that were open when Violet last closed, or an
-    /// empty one.
+    /// Opens the editors that were open when Violet last closed; with none,
+    /// the welcome page shows.
     pub(super) fn restore_session(&mut self) {
         let session = match self.services.session.read() {
             Ok(session) => session.unwrap_or_default(),
@@ -112,9 +106,6 @@ impl Shell {
             }
             ids.push(id);
         }
-        if ids.is_empty() {
-            self.open_tab(self.selected, "");
-        }
         if let Some(id) = session.active.and_then(|index| ids.get(index)) {
             self.doc_tabs.select(*id);
             self.resync_tabs();
@@ -131,27 +122,22 @@ impl Shell {
         self.session.saved = self.session_key();
     }
 
-    /// Asks for a write when the editors changed; every frame calls it.
-    pub(super) fn watch_session(&mut self) {
-        if self.session.pending == Pending::None && self.session_key() != self.session.saved {
-            self.session.pending = Pending::Asked;
-            (self.wake)();
-        }
-    }
-
-    /// Starts the timer of a write a frame asked for.
-    pub(super) fn schedule_session(&mut self, cx: &mut EventCx) {
-        if self.session.pending != Pending::Asked {
+    /// Sets a write going when the editors changed; every frame calls it.
+    pub(super) fn watch_session(&mut self, cx: &mut RenderCx<'_, Self>) {
+        if self.session.waiting || self.session_key() == self.session.saved {
             return;
         }
-        self.session.pending = Pending::Waiting;
-        cx.spawn_timer(DELAY, |shell: &mut Self, cx| {
-            shell.session.pending = Pending::None;
-            if let Err(error) = shell.write_session(false) {
-                log::warn!("session: {error}");
-                // The next frame asks again.
-                cx.notify();
-            }
+        self.session.waiting = true;
+        // The frame cannot start a timer itself; right after it can.
+        cx.defer(|_, cx| {
+            cx.spawn_timer(DELAY, |shell: &mut Self, cx| {
+                shell.session.waiting = false;
+                if let Err(error) = shell.write_session(false) {
+                    log::warn!("session: {error}");
+                    // The next frame tries again.
+                    cx.notify();
+                }
+            });
         });
     }
 

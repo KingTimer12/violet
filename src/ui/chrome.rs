@@ -453,7 +453,7 @@ fn tab_button(
 }
 
 /// Intervals offered for reading a tab's rows again on their own.
-const AUTO_REFRESH: [(u64, &str); 7] = [
+pub const AUTO_REFRESH: [(u64, &str); 7] = [
     (5, "5 seconds"),
     (10, "10 seconds"),
     (30, "30 seconds"),
@@ -1005,7 +1005,7 @@ fn connection_picker(
 }
 
 /// What the status bar's round trip stands for.
-fn health_card(metrics: &crate::metrics::Metrics, sessions: usize) -> String {
+pub fn health_card(metrics: &crate::metrics::Metrics, sessions: usize) -> String {
     let ms = |duration: Option<std::time::Duration>| {
         duration.map_or("-".to_owned(), |d| {
             format!("{:.1} ms", d.as_secs_f64() * 1000.0)

@@ -31,7 +31,7 @@ pub(super) use crate::dialect::Family;
 /// The query that reads `name`'s definition, a second one to try if it
 /// fails, and what to append to the text. `None` when the names cannot be
 /// written safely as literals.
-fn definition_sql(
+pub fn definition_sql(
     family: Family,
     dialect: SqlDialect,
     schema: &str,
@@ -120,7 +120,7 @@ fn definition_sql(
 
 /// The definition in a result: the `Create …` column of a `SHOW CREATE`,
 /// else the first.
-fn definition_text(output: &QueryOutput) -> Option<String> {
+pub fn definition_text(output: &QueryOutput) -> Option<String> {
     let set = output.sets.iter().find(|set| set.has_rows())?;
     let column = set
         .columns
@@ -134,7 +134,7 @@ fn definition_text(output: &QueryOutput) -> Option<String> {
 }
 
 /// The query that reads a trigger's definition, and what to append to it.
-fn trigger_sql(
+pub fn trigger_sql(
     family: Family,
     dialect: SqlDialect,
     schema: &str,
@@ -313,11 +313,7 @@ impl VioletApp {
                     ctx,
                     Toast::error(
                         "No definition to show",
-                        format!(
-                            "The server returned no source for {}. Aggregates, built-in \
-                             routines and objects you lack privileges on have none.",
-                            pending.title
-                        ),
+                        no_definition(&pending.title),
                     ),
                 ),
             },
@@ -335,21 +331,29 @@ impl VioletApp {
     }
 }
 
-fn unsafe_name() -> Toast {
-    Toast::error(
-        "Could not read the definition",
-        "The name holds characters that cannot be sent safely in a query.",
+/// Why a definition cannot be asked for: [`definition_sql`] had no query.
+pub const UNSAFE_NAME: &str = "The name holds characters that cannot be sent safely in a query.";
+
+/// Why a definition read came back empty.
+pub fn no_definition(title: &str) -> String {
+    format!(
+        "The server returned no source for {title}. Aggregates, built-in \
+         routines and objects you lack privileges on have none."
     )
 }
 
+fn unsafe_name() -> Toast {
+    Toast::error("Could not read the definition", UNSAFE_NAME)
+}
+
 /// Reads a definition: never from the cache, which may hold an older one.
-const READ: ExecOptions = ExecOptions {
+pub const READ: ExecOptions = ExecOptions {
     cache: CachePolicy::Refresh,
     page: None,
 };
 
 /// An editor's title for `name`: without a function's arguments.
-fn definition_title(name: &str) -> String {
+pub fn definition_title(name: &str) -> String {
     name.split_once('(')
         .map_or(name, |(name, _)| name)
         .to_owned()

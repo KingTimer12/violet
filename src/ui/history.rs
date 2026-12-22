@@ -507,7 +507,7 @@ fn open_action(entry: &HistoryEntry, target: &Target) -> Action {
 
 /// `14:03` today, `Yesterday 14:03`, `Oct 12 14:03` this year, else the
 /// full date; in the local time zone.
-fn when(at: u64, now: &jiff::Zoned) -> String {
+pub fn when(at: u64, now: &jiff::Zoned) -> String {
     let Ok(timestamp) = jiff::Timestamp::from_millisecond(i64::try_from(at).unwrap_or(i64::MAX))
     else {
         return String::new();

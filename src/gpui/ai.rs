@@ -8,7 +8,7 @@ use std::ops::Range;
 use higanbana_gpui::components::{
     Badge, Button, Callout, CalloutKind, Component, ComponentSize, Dialog, DialogSize,
     DropdownMenu, Field, Form, FormState, IconButton, Input, MenuItem, PasswordInput,
-    PasswordState, SegmentedControl, Spinner, TextArea, Variant,
+    PasswordState, SegmentedControl, SelectableText, Spinner, TextArea, Variant,
 };
 use higanbana_gpui::prelude::*;
 use higanbana_gpui::scroll;
@@ -438,7 +438,7 @@ impl Shell {
         if *task != Task::Write
             && let Some(statement) = &d.statement
         {
-            body = body.child(code_block(&theme, "ai-statement", statement, 120.0));
+            body = body.child(code_block(cx, "ai-statement", statement, 120.0));
         }
         let prompt = TextArea::new("ai-prompt", &d.prompt, |shell: &mut Self| {
             &mut shell.ai.prompt
@@ -480,14 +480,14 @@ impl Shell {
                             ),
                         );
                     }
-                    body = body.child(code_block(&theme, "ai-answer", &answer.sql, 240.0));
+                    body = body.child(code_block(cx, "ai-answer", &answer.sql, 240.0));
                 }
                 if !answer.notes.is_empty() {
-                    body = body.child(
-                        scroll("ai-notes")
-                            .max_h(220.0)
-                            .child(paragraphs(&answer.notes)),
-                    );
+                    body = body.child(scroll("ai-notes").max_h(220.0).child(selectable(
+                        cx,
+                        "ai-notes-text",
+                        &answer.notes,
+                    )));
                 }
             }
         }
@@ -637,38 +637,37 @@ impl Shell {
     }
 }
 
-/// Text with its line breaks.
-pub(super) fn paragraphs(body: &str) -> Element<Shell> {
-    let mut lines = div().flex_col();
-    for line in body.lines() {
-        // An empty line keeps its height.
-        let line = if line.is_empty() { " " } else { line };
-        lines = lines.child(text(line.to_owned()));
-    }
-    lines
+/// Text with its line breaks, to be selected and copied.
+pub(super) fn selectable(
+    cx: &mut RenderCx<'_, Shell>,
+    id: impl Into<higanbana_gpui::ElementId>,
+    body: &str,
+) -> Element<Shell> {
+    SelectableText::new(id, body.to_owned())
+        .render(cx)
+        .w(higanbana_gpui::pct(100.0))
 }
 
 /// Code in a frame, scrolling past `height`.
 pub(super) fn code_block(
-    theme: &Theme,
+    cx: &mut RenderCx<'_, Shell>,
     id: impl Into<higanbana_gpui::ElementId>,
     code: &str,
     height: f32,
 ) -> Element<Shell> {
+    let theme = cx.theme();
+    let id = id.into();
+    let text = selectable(cx, ("code-text", id.0 as usize), code)
+        .p(10.0)
+        .font_family(higanbana_gpui::element::CODE_FONT)
+        .text_size(12.0);
     div()
         .flex_col()
         .rounded(theme.radius)
         .border(1.0, theme.border)
         .bg(theme.muted)
         .overflow_hidden()
-        .child(
-            scroll(id).max_h(height).child(
-                paragraphs(code)
-                    .p(10.0)
-                    .font_family(higanbana_gpui::element::CODE_FONT)
-                    .text_size(12.0),
-            ),
-        )
+        .child(scroll(id).max_h(height).child(text))
 }
 
 #[cfg(test)]

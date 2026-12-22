@@ -2,7 +2,7 @@
 //! keymap, and the dialog that changes them. The shortcuts themselves are
 //! the egui ones (`ui::shortcuts`), kept in the settings in the same form.
 
-use higanbana_gpui::components::{
+use higanbana_gpui::components::{CodeEditor, 
     Button, Callout, CalloutKind, Component, ComponentSize, Dialog, IconButton, ShortcutRecorder,
     ShortcutRecorderState, Variant,
 };
@@ -15,7 +15,7 @@ use crate::ui::shortcuts::{self, Command};
 
 /// The commands this shell has; the others wait for their screens, and
 /// their keys do nothing until then.
-const COMMANDS: [Command; 20] = [
+const COMMANDS: [Command; 22] = [
     Command::RunStatement,
     Command::RunScript,
     Command::Cancel,
@@ -34,8 +34,10 @@ const COMMANDS: [Command; 20] = [
     Command::Comment,
     Command::Refresh,
     Command::EditConnection,
+    Command::Rename,
     Command::AskAi,
     Command::ToggleAgent,
+    Command::History,
 ];
 
 /// The dialog, always in the shell; `open` says whether it shows.
@@ -169,6 +171,18 @@ impl Shell {
             || self.script_prompt.is_open()
             || self.close_confirm.is_some()
             || self.revisions.open
+            || self.key_prompt.is_open()
+            || self.chooser.choice.is_some()
+            || self.name_prompt.is_open()
+            || self.drop_prompt.ask.is_some()
+            || self.table_stats.is_some()
+            || self.cell_editor.is_some()
+            || self.edit_review.is_some()
+            || self.copy_dialog.is_some()
+            || self.history_dialog.open
+            || self.tx_confirm.is_some()
+            || self.providers.open
+            || self.project_dialog_open()
     }
 
     /// Runs what a shortcut stands for.
@@ -181,7 +195,7 @@ impl Shell {
             return;
         }
         if self.script_prompt.is_open() && command == Command::RunStatement {
-            self.submit_script_prompt(cx);
+            self.submit_script_prompt();
             cx.notify();
             return;
         }
@@ -217,10 +231,7 @@ impl Shell {
             Command::Find | Command::Replace => {
                 if let Some(tab) = self.tabs.get_mut(self.active) {
                     tab.editor.open_find(command == Command::Replace);
-                    // The find field's id is the editor's own business; this
-                    // is how `CodeEditor` derives it.
-                    let editor = ElementId::from(("editor", tab.id as usize));
-                    cx.focus(("code-find", editor.0 as usize));
+                    cx.focus(CodeEditor::find_id(("editor", tab.id as usize)));
                 }
             }
             Command::Format => {
@@ -236,7 +247,13 @@ impl Shell {
             Command::Refresh => {
                 // Scripts may have changed outside Violet.
                 self.reload_scripts();
-                if let Some(id) = self.selected
+                // Off the tree, it is the tab's rows that are read again.
+                let ran = self.tabs.get(self.active).is_some_and(|tab| {
+                    tab.reading.view.is_some() || tab.reading.ran.is_some()
+                });
+                if let Some(tab) = active.filter(|_| ran && !self.tree_focused) {
+                    self.refresh_rows(tab);
+                } else if let Some(id) = self.selected
                     && self.services.backend.is_connected(id)
                 {
                     self.refresh_connection(id);
@@ -249,7 +266,7 @@ impl Shell {
             }
             Command::Save => {
                 if let Some(tab) = active {
-                    self.save_script(tab, "", cx);
+                    self.save_script(tab, "");
                 }
             }
             Command::SaveAs => {
@@ -258,33 +275,25 @@ impl Shell {
                 }
             }
             Command::Open => self.open_script_file(),
-            Command::History | Command::Rename => return,
+            Command::Rename => {
+                if !(self.tree_focused && self.rename_node()) {
+                    self.rename_active();
+                }
+            }
+            Command::History => self.open_history(),
             Command::AskAi => self.open_ai(crate::ui::ai_flow::Mode::Write, cx),
             Command::ToggleAgent => self.toggle_agent(cx),
         }
         cx.notify();
     }
 
-    /// Opens the dialog. The window's shortcuts are let go while it shows:
-    /// they run before any element sees the keys, so the recorder would
-    /// never get one already in use.
-    pub(super) fn open_keys(&mut self, cx: &mut EventCx) {
-        for (_, stroke) in bindings() {
-            cx.unbind(&stroke);
-        }
+    /// Opens the dialog. A recorder that is recording takes the keys before
+    /// the window's shortcuts do, and `command` ignores them otherwise.
+    pub(super) fn open_keys(&mut self) {
         self.keys = KeysDialog {
             open: true,
             ..KeysDialog::default()
         };
-    }
-
-    fn close_keys(&mut self, cx: &mut EventCx) {
-        self.keys.open = false;
-        for (command, stroke) in bindings() {
-            cx.bind(&stroke, move |shell: &mut Self, cx| {
-                shell.command(command, cx);
-            });
-        }
     }
 
     /// Keeps the keys recorded for `COMMANDS[index]`, or its default when
@@ -333,7 +342,7 @@ impl Shell {
         let dialog = Dialog::new("keys-dialog", self.keys.open).on_open_change(
             |shell: &mut Self, open, cx| {
                 if !open {
-                    shell.close_keys(cx);
+                    shell.keys.open = false;
                 }
                 cx.notify();
             },
@@ -382,7 +391,7 @@ impl Shell {
             .render(cx);
         let done = Button::new("keys-done", "Done")
             .on_click(|shell: &mut Self, _, cx| {
-                shell.close_keys(cx);
+                shell.keys.open = false;
                 cx.notify();
             })
             .render(cx);

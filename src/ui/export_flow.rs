@@ -165,6 +165,25 @@ impl VioletApp {
 
 /// Renders and writes the file; the toast says how it went.
 fn write(pending: &PendingExport, set: &ResultSet, more: bool) -> Toast {
+    match save(pending, set, more) {
+        Err(error) => Toast::error("Could not export the rows", error),
+        Ok(Saved { message, cut: true }) => Toast::info(message),
+        Ok(Saved { message, .. }) => Toast::success(message),
+    }
+}
+
+/// A file written: what to say, and whether the row limit cut it.
+pub struct Saved {
+    pub message: String,
+    pub cut: bool,
+}
+
+/// Renders and writes the file; `more` when the server has more rows.
+pub fn save(
+    pending: &PendingExport,
+    set: &ResultSet,
+    more: bool,
+) -> std::result::Result<Saved, String> {
     let quote = |name: &str| pending.dialect.quote_ident(name);
     let options = export::Options {
         table: &pending.table,
@@ -172,27 +191,25 @@ fn write(pending: &PendingExport, set: &ResultSet, more: bool) -> Toast {
         title: &pending.title,
         headers: true,
     };
-    let written = export::render(set, pending.format, &options)
-        .and_then(|bytes| Ok(std::fs::write(&pending.path, bytes)?));
+    export::render(set, pending.format, &options)
+        .and_then(|bytes| Ok(std::fs::write(&pending.path, bytes)?))
+        .map_err(|error| error.to_string())?;
     let name = pending.path.file_name().map_or_else(
         || pending.path.display().to_string(),
         |name| name.to_string_lossy().into_owned(),
     );
-    match written {
-        Err(error) => Toast::error("Could not export the rows", error.to_string()),
-        Ok(()) if more || set.truncated => Toast::info(format!(
-            "Exported the first {} rows to {name}: the row limit was reached",
-            thousands(set.rows.len())
-        )),
-        Ok(()) => Toast::success(format!(
-            "Exported {} rows to {name}",
-            thousands(set.rows.len())
-        )),
-    }
+    let rows = thousands(set.rows.len());
+    let cut = more || set.truncated;
+    let message = if cut {
+        format!("Exported the first {rows} rows to {name}: the row limit was reached")
+    } else {
+        format!("Exported {rows} rows to {name}")
+    };
+    Ok(Saved { message, cut })
 }
 
 /// `title` without characters file systems reject.
-fn file_stem(title: &str) -> String {
+pub fn file_stem(title: &str) -> String {
     let stem: String = title
         .chars()
         .map(|c| {

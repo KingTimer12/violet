@@ -42,7 +42,7 @@ pub struct Pending {
 
 impl KeyDialog {
     /// The commands the dialog's answer runs, or why it cannot.
-    fn script(&self) -> std::result::Result<String, String> {
+    pub fn script(&self) -> std::result::Result<String, String> {
         match self.op {
             KeyOp::Delete => Ok(actions::delete(&[self.key.as_str()])),
             KeyOp::Rename => {
@@ -68,13 +68,47 @@ impl KeyDialog {
         }
     }
 
-    fn done(&self) -> String {
+    pub fn done(&self) -> String {
         match self.op {
             KeyOp::Delete => format!("Deleted {}", self.key),
             KeyOp::Rename => format!("Renamed {} to {}", self.key, self.text.trim()),
             KeyOp::Ttl if self.text.trim().is_empty() => format!("{} no longer expires", self.key),
             KeyOp::Ttl => format!("{} expires in {} s", self.key, self.text.trim()),
         }
+    }
+}
+
+/// Why a command answered that it changed nothing.
+pub const REFUSED: &str =
+    "The key does not exist any more, had no expiry to remove, or the new name is taken.";
+
+/// Whether the server changed nothing: a rename onto an existing key
+/// answers 0 rather than fail.
+pub fn refused(output: &QueryOutput) -> bool {
+    output.sets.iter().any(|set| {
+        set.columns.first().is_some_and(|c| c.name == "integer")
+            && set.rows.get(0, 0).flatten() == Some("0")
+    })
+}
+
+/// The title of the dialog for `op`, what it says, and its button.
+pub fn wording(op: KeyOp) -> (&'static str, &'static str, &'static str) {
+    match op {
+        KeyOp::Ttl => (
+            "Time to live",
+            "Seconds until the key expires. Leave it empty to keep it for ever.",
+            "Set TTL",
+        ),
+        KeyOp::Rename => (
+            "Rename key",
+            "The new name. Violet will not overwrite a key that already has it.",
+            "Rename",
+        ),
+        KeyOp::Delete => (
+            "Delete key?",
+            "The key and its value are removed from the server. This cannot be undone.",
+            "Delete",
+        ),
     }
 }
 
@@ -202,18 +236,12 @@ impl VioletApp {
     ) {
         match result {
             Ok(output) => {
-                // A rename onto an existing key answers 0 rather than fail.
-                let refused = output.sets.iter().any(|set| {
-                    set.columns.first().is_some_and(|c| c.name == "integer")
-                        && set.rows.get(0, 0).flatten() == Some("0")
-                });
-                if refused {
+                if refused(output) {
                     self.toasts.push(
                         ctx,
                         Toast::error(
                             "Nothing changed",
-                            "The key does not exist any more, had no expiry to remove, or \
-                             the new name is taken.",
+                            REFUSED,
                         ),
                     );
                 } else {
@@ -248,28 +276,11 @@ impl VioletApp {
 pub fn show(ctx: &egui::Context, dialog: &mut KeyDialog, actions: &mut Vec<Action>) -> bool {
     let palette = Palette::current(ctx);
     let mut open = true;
-    let (title, body, icon, label, tone) = match dialog.op {
-        KeyOp::Ttl => (
-            "Time to live",
-            "Seconds until the key expires. Leave it empty to keep it for ever.",
-            Icon::Clock,
-            "Set TTL",
-            Tone::Primary,
-        ),
-        KeyOp::Rename => (
-            "Rename key",
-            "The new name. Violet will not overwrite a key that already has it.",
-            Icon::Pencil,
-            "Rename",
-            Tone::Primary,
-        ),
-        KeyOp::Delete => (
-            "Delete key?",
-            "The key and its value are removed from the server. This cannot be undone.",
-            Icon::Trash,
-            "Delete",
-            Tone::Danger,
-        ),
+    let (title, body, label) = wording(dialog.op);
+    let (icon, tone) = match dialog.op {
+        KeyOp::Ttl => (Icon::Clock, Tone::Primary),
+        KeyOp::Rename => (Icon::Pencil, Tone::Primary),
+        KeyOp::Delete => (Icon::Trash, Tone::Danger),
     };
     let modal = egui::Modal::new(egui::Id::new("key-dialog"))
         .frame(

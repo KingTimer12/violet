@@ -1,8 +1,8 @@
 //! Violet's palette on higanbana-gpui's theme tokens.
 
-use higanbana_gpui::Theme;
 use higanbana_gpui::code::{SyntaxTheme, TokenStyle};
 use higanbana_gpui::rgb;
+use higanbana_gpui::{Color, Theme};
 
 use crate::settings::ThemeChoice;
 
@@ -51,6 +51,7 @@ pub fn dark() -> Theme {
     t.sidebar_accent_foreground = t.foreground;
     t.title_bar = rgb(0x14121B);
     t.title_bar_border = rgb(0x262331);
+    shape(&mut t);
     t
 }
 
@@ -90,12 +91,32 @@ pub fn light() -> Theme {
     t.sidebar_accent_foreground = t.foreground;
     t.title_bar = rgb(0xF6F5FA);
     t.title_bar_border = rgb(0xE3E0EC);
+    shape(&mut t);
     t
+}
+
+/// The faintest text: egui's `dim`, which the library has no token for.
+pub fn dim(t: &Theme) -> Color {
+    rgb(if t.dark { 0x6F6982 } else { 0x938DA5 })
+}
+
+/// Inter's family name, once [`super::fonts_dir`] has it on disk.
+pub const FONT: &str = "Inter Variable";
+
+/// The type and the corners of the egui interface.
+fn shape(t: &mut Theme) {
+    t.typography.family = FONT;
+    t.typography.xs = 11.5;
+    t.typography.sm = 13.0;
+    t.typography.base = 13.5;
+    t.radius = 6.0;
+    t.radius_lg = 10.0;
 }
 
 /// The editor's colours, as the egui editor has them.
 pub fn syntax(t: &Theme) -> SyntaxTheme {
-    let pick = |dark: u32, light: u32| Some(TokenStyle::new(rgb(if t.dark { dark } else { light })));
+    let pick =
+        |dark: u32, light: u32| Some(TokenStyle::new(rgb(if t.dark { dark } else { light })));
     let mut s = SyntaxTheme::from_theme(t);
     s.keyword = pick(0xC4B5FD, 0x7C3AED).map(TokenStyle::bold);
     s.ty = pick(0x67E8F9, 0x0E7490);

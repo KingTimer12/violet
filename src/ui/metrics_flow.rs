@@ -11,7 +11,7 @@ use super::state::Link;
 use super::toasts::Toast;
 
 /// A ping older than this is measured again.
-const STALE: Duration = Duration::from_secs(30);
+pub const STALE: Duration = Duration::from_secs(30);
 
 impl VioletApp {
     /// Times a round trip to `connection`.

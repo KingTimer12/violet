@@ -6,47 +6,63 @@ mod agent;
 mod ai;
 mod assist;
 mod catalog;
+mod chooser;
+mod chrome;
 mod connection;
+mod data;
+mod edit;
+mod export;
 mod grid;
 mod health;
+mod history;
+mod folders;
 mod icons;
 mod keys;
+mod keyspace;
 mod lexers;
 mod plan;
+mod projects;
+mod providers;
+mod pulse;
+mod reference;
+mod results;
 mod revisions;
 mod run;
 mod scripts;
+mod server;
 mod session;
 mod theme;
 mod tasks;
+mod transactions;
 #[cfg(test)]
 mod tests;
 mod tree;
 mod vault;
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use higanbana_gpui::code::CodeEditorState;
 use higanbana_gpui::components::{
-    Button, CodeEditor, DocTab, DocTabsState, DocumentTabs, Component, ComponentSize, ContextMenu, DataGridState, DropdownMenu, IconButton, MenuItem,
-    MenuState, NodeId, Panel, PanelSize, Selection, Splitter, SplitterState, Toast, Toaster,
+    Button, CodeEditor, DocTab, DocTabsState, DocumentTabs, Component, ComponentSize, ContextMenu, DataGridState, DropdownMenu, IconButton, Input, MenuItem,
+    MenuState, NodeId, NodeStatus, Panel, PanelSize, Selection, Splitter, SplitterState, split_fractions, TabPlacement, Toast, Toaster,
     Toasts, TreeState, TreeView, Variant,
 };
 use higanbana_gpui::prelude::*;
-use higanbana_gpui::{Decorations, size};
+use higanbana_gpui::{Decorations, Responder, size};
 use violet_app::{Event, RequestId};
 use violet_core::{ConnectionId, DbObject, ObjectKind};
 use violet_storage::{AppDirs, SavedScript, ScriptFolder};
 
-use crate::settings::Settings;
+use crate::settings::{Settings, ThemeChoice};
 use crate::ui::Services;
 use crate::ui::action::RunScope;
 use crate::ui::hints_flow;
 use crate::ui::plan_view::View as PlanView;
 use crate::ui::shortcuts::{self, Command};
-use crate::ui::state::{Explorer, Link, Loadable};
+use crate::ui::state::{Explorer, Folder, Link, Loadable, TreeFilter};
 use crate::{Startup, Wake, read_settings, start};
 
 use connection::{ConnectionDialog, PasswordPrompt};
@@ -54,6 +70,22 @@ use grid::ResultGrid;
 use tasks::{TaskRun, TaskUi};
 use tree::{NodeKey, TreeModel};
 use vault::VaultDialog;
+
+/// Puts egui's Inter on disk, where the library loads fonts from, and
+/// returns its folder. Without it the system's face shows.
+fn fonts_dir(dirs: &AppDirs) -> PathBuf {
+    let folder = dirs.providers_dir().with_file_name("fonts");
+    let file = folder.join("InterVariable.ttf");
+    let kept = std::fs::metadata(&file)
+        .is_ok_and(|found| found.len() == fastframe_fonts::INTER.len() as u64);
+    if !kept
+        && let Err(error) = std::fs::create_dir_all(&folder)
+            .and_then(|()| std::fs::write(&file, fastframe_fonts::INTER))
+    {
+        log::warn!("font: {error}");
+    }
+    folder
+}
 
 /// Opens the window and runs until it closes.
 pub fn run(
@@ -65,8 +97,12 @@ pub fn run(
     shortcuts::apply(&settings.shortcuts);
     let mut app = App::new()
         .theme(theme)
+        .fonts_dir(fonts_dir(&dirs))
         .icons(icons::set())
         .labels(higanbana_gpui::Labels::en());
+    if settings.theme == ThemeChoice::System {
+        app = app.system_theme(theme::light(), theme::dark());
+    }
     for (command, stroke) in keys::bindings() {
         app = app.bind(&stroke, move |shell: &mut Shell, cx| {
             shell.command(command, cx);
@@ -85,6 +121,7 @@ pub fn run(
     } = start(dirs, launch, settings, wake).map_err(|error| error.to_string())?;
 
     let mut shell = Shell::new(services, saved, shell_wake);
+    shell.load_providers();
     for (title, detail) in errors {
         shell.toasts.push(error_toast(title, detail));
     }
@@ -131,9 +168,20 @@ struct Tab {
     /// How long the last run took and the rows it read or changed, once it
     /// is done.
     measured: Option<(Duration, Option<u64>)>,
+    /// The round trip as the run ended, when its rows came, and how long
+    /// they took to show.
+    rtt: Option<Duration>,
+    received: Option<Instant>,
+    render: Option<Duration>,
     /// The file the script is saved in, and its text there.
     file: Option<crate::ui::workspace::ScriptFile>,
+    /// The result on show, and the run's others in their order: the one on
+    /// show leaves its place empty.
     outcome: Option<Outcome>,
+    results: Vec<Option<Outcome>>,
+    active_result: usize,
+    /// How the rows are read, and what the user changed in them.
+    reading: data::Reading,
     /// What the tab's explain asks of the server.
     explain: crate::dialect::Explain,
     /// The plan the last run returned, when it was an explain.
@@ -164,8 +212,14 @@ impl Tab {
             sent: String::new(),
             origin: (0, String::new()),
             measured: None,
+            rtt: None,
+            received: None,
+            render: None,
             file: None,
             outcome: None,
+            results: Vec::new(),
+            active_result: 0,
+            reading: data::Reading::default(),
             explain: crate::dialect::Explain::default(),
             plan: None,
             plan_view: PlanView::default(),
@@ -175,6 +229,17 @@ impl Tab {
             flame_hover: None,
         }
     }
+}
+
+/// Sends back what an async file dialog picks. The dialog is made on the UI
+/// thread, as macOS asks, and only waited for on another.
+fn answer_picker(
+    picked: impl Future<Output = Option<rfd::FileHandle>> + Send + 'static,
+    reply: Responder<Option<PathBuf>>,
+) {
+    std::thread::spawn(move || {
+        reply.send(pollster::block_on(picked).map(|file| file.path().to_owned()));
+    });
 }
 
 /// The root view.
@@ -219,8 +284,23 @@ pub struct Shell {
     /// Explains running, with their connection and what was sent: one that
     /// fails may leave its transaction open, even once its tab is closed.
     explains: HashMap<RequestId, (ConnectionId, String)>,
-    /// Connections with a transaction open.
-    open_transactions: HashSet<ConnectionId>,
+    /// Asks what becomes of open transactions, what waits for each to end,
+    /// and whether they were dealt with: the window may close.
+    tx_confirm: Option<transactions::TxConfirm>,
+    ending: HashMap<ConnectionId, crate::ui::transaction_flow::Then>,
+    tx_settled: bool,
+    /// The queries run, oldest first, and their dialog.
+    history: Vec<violet_core::ports::HistoryEntry>,
+    history_dialog: history::HistoryDialog,
+    /// Pings sent, by the connection they measure, and whether the next look
+    /// at the idle ones is set.
+    ping_requests: HashMap<RequestId, ConnectionId>,
+    ping_waiting: bool,
+    /// Where a run's time went, over the results.
+    timing: higanbana_gpui::components::PopoverState,
+    chrome: chrome::Chrome,
+    projects: projects::ProjectsUi,
+    providers: crate::ui::providers::Providers,
     /// Writes without a `WHERE` waiting for the user's word.
     run_review: Option<run::RunReview>,
     /// The toolbar's Explain menu.
@@ -233,6 +313,40 @@ pub struct Shell {
     health_generation: u64,
     /// Index lists being read for the performance hints, by request.
     index_requests: HashMap<RequestId, crate::ui::state::RelationKey>,
+    /// Folders of the tree being listed.
+    folder_requests: HashMap<RequestId, (ConnectionId, Folder)>,
+    /// The dialogs over a key, the names the tree shows, and names on the
+    /// server; always there.
+    key_prompt: keyspace::KeyPrompt,
+    chooser: chooser::ChooserDialog,
+    name_prompt: server::NamePrompt,
+    drop_prompt: server::DropPrompt,
+    table_stats: Option<server::StatsView>,
+    /// Commands on keys, definitions and changes to names, by request.
+    key_requests: HashMap<RequestId, crate::ui::key_flow::Pending>,
+    definitions: HashMap<RequestId, server::Reading>,
+    changes: HashMap<RequestId, (ConnectionId, server::Change)>,
+    /// Grid changes being written and rows being read to export.
+    applying: HashMap<RequestId, edit::Applying>,
+    exports: HashMap<RequestId, crate::ui::export_flow::PendingExport>,
+    /// The keys followed from a row of a tab's grid.
+    reference: Option<reference::Followed>,
+    /// The dialogs over the grid: a cell's value, the changes to write and
+    /// what to copy.
+    cell_editor: Option<edit::CellEditor>,
+    edit_review: Option<edit::EditReview>,
+    copy_dialog: Option<export::CopyDialog>,
+    copy_choice: (crate::export::Format, bool),
+    export_menu: MenuState,
+    /// The pickers of the interval and of the page's size.
+    refresh_select: higanbana_gpui::components::SelectState,
+    fetch_select: higanbana_gpui::components::SelectState,
+    tips: data::Tips,
+    /// Stands in for a field whose tab or dialog is gone.
+    spare_text: TextInputState,
+    spare_area: higanbana_gpui::rich::RichTextState,
+    /// The tree had the keyboard when it was last drawn.
+    tree_focused: bool,
     /// A tab was opened: the cursor goes to its editor.
     focus_editor: bool,
     toasts: Toasts,
@@ -242,19 +356,20 @@ pub struct Shell {
     /// Editor | results, inside the main area.
     split_editor: SplitterState,
     /// A splitter moved since the settings were last written.
-    layout_dirty: bool,
     /// The sidebar's tree: its data, bumped on each rebuild, and its state.
     tree: TreeModel,
     tree_generation: u64,
     tree_state: TreeState,
+    /// The box that filters the tree.
+    tree_filter: TextInputState,
     /// The sidebar's context menu and the node it was opened on.
     menu: MenuState,
-    menu_node: Option<NodeId>,
     /// The results grid's context menu: the tab and selection it opened on.
     grid_menu: MenuState,
     grid_menu_for: Option<(u64, Selection)>,
     /// Stands in for a grid's state when its tab has none.
     spare_grid: DataGridState,
+    spare_editor: CodeEditorState,
     /// The connection form, always there; `open` says whether it shows.
     connection: ConnectionDialog,
     /// A connection waiting for the user to confirm its deletion.
@@ -280,7 +395,11 @@ impl Shell {
         let mut shell = Self {
             services,
             wake,
-            explorer: Explorer::default(),
+            explorer: Explorer {
+                schema_filters: settings.schema_filters.clone(),
+                database_filters: settings.database_filters.clone(),
+                ..Explorer::default()
+            },
             ai: ai::AiDialog::default(),
             ai_menu: MenuState::default(),
             agent: agent::AgentUi::default(),
@@ -288,7 +407,7 @@ impl Shell {
             selected,
             tabs: Vec::new(),
             active: 0,
-            doc_tabs: DocTabsState::new(),
+            doc_tabs: DocTabsState::new().with_placement(TabPlacement::End),
             next_tab: 1,
             scripts: Vec::new(),
             script_folders: Vec::new(),
@@ -301,7 +420,17 @@ impl Shell {
             requests: HashMap::new(),
             queued: HashMap::new(),
             explains: HashMap::new(),
-            open_transactions: HashSet::new(),
+            tx_confirm: None,
+            ending: HashMap::new(),
+            tx_settled: false,
+            history: Vec::new(),
+            history_dialog: history::HistoryDialog::default(),
+            ping_requests: HashMap::new(),
+            ping_waiting: false,
+            timing: Default::default(),
+            chrome: chrome::Chrome::default(),
+            projects: projects::ProjectsUi::default(),
+            providers: Default::default(),
             run_review: None,
             explain_menu: MenuState::default(),
             keys: keys::KeysDialog::default(),
@@ -309,20 +438,43 @@ impl Shell {
             health_requests: HashMap::new(),
             health_generation: 0,
             index_requests: HashMap::new(),
+            folder_requests: HashMap::new(),
+            key_prompt: keyspace::KeyPrompt::default(),
+            chooser: chooser::ChooserDialog::default(),
+            name_prompt: server::NamePrompt::default(),
+            drop_prompt: server::DropPrompt::default(),
+            table_stats: None,
+            key_requests: HashMap::new(),
+            definitions: HashMap::new(),
+            changes: HashMap::new(),
+            applying: HashMap::new(),
+            exports: HashMap::new(),
+            reference: None,
+            cell_editor: None,
+            edit_review: None,
+            copy_dialog: None,
+            copy_choice: (crate::export::Format::Csv, true),
+            export_menu: MenuState::default(),
+            refresh_select: Default::default(),
+            fetch_select: Default::default(),
+            tips: data::Tips::default(),
+            spare_text: TextInputState::default(),
+            spare_area: Default::default(),
+            tree_focused: false,
             focus_editor: false,
             toasts: Toasts::new().max_visible(4),
             settings,
             split_main: SplitterState::default(),
             split_editor: SplitterState::default(),
-            layout_dirty: false,
             tree: TreeModel::default(),
             tree_generation: 0,
             tree_state: TreeState::new(),
+            tree_filter: TextInputState::default(),
             menu: MenuState::default(),
-            menu_node: None,
             grid_menu: MenuState::default(),
             grid_menu_for: None,
             spare_grid: DataGridState::new(),
+            spare_editor: CodeEditorState::with_text(""),
             connection: ConnectionDialog::default(),
             confirm_delete: None,
             password_prompt: None,
@@ -334,6 +486,7 @@ impl Shell {
             runs: Vec::new(),
             task_log: None,
         };
+        shell.load_history();
         shell.restore_session();
         shell.reload_scripts();
         if shell
@@ -363,17 +516,28 @@ impl Shell {
         if !events.is_empty() {
             for event in events {
                 self.catalog_moved(&event);
-                self.handle(event);
+                // What follows a commit may close the window.
+                if let Event::TransactionDone {
+                    id,
+                    command,
+                    result,
+                } = event
+                {
+                    self.transaction_done(id, command, result, cx);
+                } else {
+                    self.handle(event);
+                }
             }
             self.rebuild_tree();
+            self.load_open_nodes();
             self.schedule_retries(cx);
         }
         self.poll_agent(cx);
         self.ai_step(cx);
-        self.schedule_session(cx);
-        self.schedule_problems(cx);
-        if let Some(editor) = self.editor_to_focus() {
-            cx.focus(editor);
+        // The helper has the update and waits for Violet to quit.
+        // Unsaved text is in the session, and comes back with it.
+        if self.updating() && self.keep_session(false) {
+            cx.quit();
         }
         cx.notify();
     }
@@ -384,9 +548,16 @@ impl Shell {
                 let name = self.name(id);
                 self.toasts.push_success(format!("Connected to {name}"));
                 self.explorer.links.insert(id, Link::Online(server));
+                self.explorer
+                    .metrics
+                    .entry(id)
+                    .or_default()
+                    .connected(Instant::now());
+                self.ping(id);
                 self.explorer.schemas.insert(id, Loadable::Loading);
+                self.load_databases(id);
                 self.rebuild_tree();
-                self.expand(self.tree.connection_node(id));
+                self.expand(self.tree.session_node(id));
                 self.services.backend.load_schemas(id);
                 let ready: Vec<(u64, RunScope)> = self
                     .tabs
@@ -400,12 +571,15 @@ impl Shell {
                 }
             }
             Event::ConnectFailed { id, error } => {
+                if let Some(metrics) = self.explorer.metrics.get_mut(&id) {
+                    metrics.connect_failed();
+                }
                 let name = self.name(id);
                 self.explorer
                     .links
                     .insert(id, Link::Failed(error.to_string()));
                 self.rebuild_tree();
-                self.expand(self.tree.connection_node(id));
+                self.expand(self.tree.session_node(id));
                 let waiting: Vec<u64> = self
                     .tabs
                     .iter()
@@ -451,11 +625,19 @@ impl Shell {
             Event::Disconnected { id } => {
                 self.explorer.links.insert(id, Link::Offline);
                 self.explorer.forget(id);
-                self.open_transactions.remove(&id);
+                self.explorer.transactions.remove(&id);
+                if let Some(metrics) = self.explorer.metrics.get_mut(&id) {
+                    metrics.closed();
+                }
                 self.rebuild_tree();
-                if let Some(node) = self.tree.connection_node(id) {
+                if let Some(node) = self.tree.session_node(id) {
                     self.tree_state.collapse(node);
                 }
+            }
+            Event::Databases { id, result } => {
+                self.explorer
+                    .databases
+                    .insert(id, Loadable::from_result(result));
             }
             Event::Schemas { id, result } => self.schemas_listed(id, result),
             Event::Objects { id, schema, result } => self.objects_listed(id, schema, result),
@@ -482,19 +664,50 @@ impl Shell {
                 );
             }
             Event::Transaction { id, state } => {
-                if state.open {
-                    self.open_transactions.insert(id);
-                } else {
-                    self.open_transactions.remove(&id);
-                }
+                self.explorer.transactions.insert(id, state);
             }
             Event::QueryFinished { request, result } => {
+                if let Some(connection) = self.ping_requests.remove(&request) {
+                    self.pinged(connection, &result);
+                    return;
+                }
                 if let Some((generation, asked)) = self.health_requests.remove(&request) {
                     self.health_answered(generation, asked, result);
                     return;
                 }
                 if let Some(table) = self.index_requests.remove(&request) {
                     hints_flow::store_indexes(&mut self.explorer, table, &result);
+                    return;
+                }
+                if let Some(folder) = self.folder_requests.remove(&request) {
+                    self.folder_read(folder, result);
+                    return;
+                }
+                if let Some(pending) = self.key_requests.remove(&request) {
+                    self.key_command_done(pending, &result);
+                    return;
+                }
+                if let Some(reading) = self.definitions.remove(&request) {
+                    self.definition_read(reading, result);
+                    return;
+                }
+                if let Some(change) = self.changes.remove(&request) {
+                    self.change_done(change, &result);
+                    return;
+                }
+                if self.table_stats_read(request, &result) {
+                    return;
+                }
+                if let Some(applying) = self.applying.remove(&request) {
+                    self.edits_applied(applying, &result);
+                    return;
+                }
+                if let Some(pending) = self.exports.remove(&request) {
+                    self.export_read(&pending, result);
+                    return;
+                }
+                if self.awaits_reference(request) {
+                    self.reference_read(request, result);
                     return;
                 }
                 if let Some((connection, sent)) = self.explains.remove(&request)
@@ -505,54 +718,9 @@ impl Shell {
                 let Some(tab_id) = self.requests.remove(&request) else {
                     return;
                 };
-                let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) else {
-                    return;
-                };
-                tab.running = None;
-                tab.measured = result.as_ref().ok().map(|output| {
-                    let rows = crate::ui::revisions_flow::row_count(output);
-                    let explain = crate::plan::is_explain(&tab.sent);
-                    (output.elapsed, rows.filter(|_| !explain))
-                });
-                let connection = tab.connection;
-                let ddl = connection.filter(|id| {
-                    crate::ui::catalog_flow::run_reloads_catalog(
-                        self.services
-                            .backend
-                            .language(*id)
-                            .unwrap_or(violet_core::Language::Sql),
-                        &tab.sent,
-                        result.is_ok(),
-                    )
-                });
-                tab.outcome = Some(match result {
-                    Ok(mut output) => {
-                        // A key's profile is four answers: show it as one.
-                        if tab.sent.starts_with("TYPE ")
-                            && tab.connection.is_some_and(|id| {
-                                self.services.backend.language(id)
-                                    == Some(violet_core::Language::Redis)
-                            })
-                            && let Some(report) = crate::lang::redis_profile_report(&output.sets)
-                        {
-                            output.sets = vec![report];
-                        }
-                        tab.keep_plan(&output.sets);
-                        let elapsed = output.elapsed;
-                        match output.sets.into_iter().rev().find(|set| set.has_rows()) {
-                            Some(set) => Outcome::Rows(ResultGrid::new(set, elapsed)),
-                            None => Outcome::Done(format!("Done in {} ms", elapsed.as_millis())),
-                        }
-                    }
-                    Err(error) => Outcome::Failed(error),
-                });
-                // DDL that ran leaves the loaded catalog behind.
-                if let Some(id) = ddl
-                    && self.link(id).is_online()
-                {
-                    self.refresh_connection(id);
-                }
+                self.run_finished(tab_id, result);
             }
+            Event::Counted { request, result } => self.counted(request, result),
             Event::Entries {
                 id,
                 schema,
@@ -574,9 +742,10 @@ impl Shell {
                     .key_matches
                     .insert((id, schema, prefix), Loadable::Ready(keys.into()));
             }
-            // The tasks' events, then those of screens not ported yet.
             other => {
-                self.task_event(other);
+                if let Some(other) = self.provider_event(other) {
+                    self.task_event(other);
+                }
             }
         }
     }
@@ -596,6 +765,11 @@ impl Shell {
             return;
         };
         self.explorer.links.insert(id, Link::Connecting);
+        self.explorer
+            .metrics
+            .entry(id)
+            .or_default()
+            .connecting(Instant::now());
         self.rebuild_tree();
         self.services.backend.connect_to(id, profile, password);
     }
@@ -625,6 +799,14 @@ impl Shell {
     /// objects changed.
     fn rebuild_tree(&mut self) {
         self.tree_generation += 1;
+        self.explorer.languages = self
+            .services
+            .backend
+            .registry()
+            .infos()
+            .into_iter()
+            .map(|info| (info.id.as_str().to_owned(), info.language))
+            .collect();
         let connections: Vec<_> = self
             .services
             .profiles
@@ -639,6 +821,7 @@ impl Shell {
                 scripts: &self.scripts,
                 folders: &self.script_folders,
                 profiles: self.services.profiles.all(),
+                connection_folders: &self.services.profiles.folders(),
             },
             self.tree_generation,
         );
@@ -657,6 +840,29 @@ impl Shell {
         }
         match self.tree.key(node).cloned() {
             Some(NodeKey::Connection(id)) => self.connect(id),
+            Some(NodeKey::Database(parent, name, _)) => self.open_database(parent, &name),
+            Some(NodeKey::Folder(id, folder)) => {
+                if matches!(
+                    self.explorer.folders.get(&(id, folder)),
+                    None | Some(Loadable::Failed(_))
+                ) {
+                    self.load_folder(id, folder);
+                    self.rebuild_tree();
+                }
+            }
+            Some(NodeKey::Schema(id, schema))
+                if self.language(id) == violet_core::Language::Redis =>
+            {
+                if !self
+                    .explorer
+                    .keys
+                    .get(&(id, schema.clone()))
+                    .is_some_and(|keys| keys.listed)
+                {
+                    self.load_keys(id, &schema, false);
+                    self.rebuild_tree();
+                }
+            }
             Some(NodeKey::Schema(id, schema)) => {
                 let listed = self
                     .explorer
@@ -666,6 +872,38 @@ impl Shell {
                     self.load_objects(id, schema);
                 }
             }
+            Some(NodeKey::Object(id, object)) if object.kind.is_relation() => {
+                self.load_columns(id, &object.schema, &object.name);
+            }
+            _ => {}
+        }
+    }
+
+    /// A click on a node, off its chevron. As in DBeaver, a table shows its
+    /// data; what `TreeModel::opens_on_click` says was opened by now.
+    fn tree_clicked(&mut self, node: NodeId) {
+        match self.tree.key(node) {
+            Some(NodeKey::Connection(id)) => {
+                let id = *id;
+                if matches!(self.link(id), Link::Offline | Link::Failed(_)) {
+                    self.expand(Some(node));
+                    self.connect(id);
+                }
+            }
+            Some(NodeKey::Database(parent, name, session)) => {
+                if !session.is_some_and(|id| self.link(id).is_online()) {
+                    let (parent, name) = (*parent, name.clone());
+                    self.open_database(parent, &name);
+                }
+            }
+            Some(
+                NodeKey::Object(..)
+                | NodeKey::Script(_)
+                | NodeKey::Item(..)
+                | NodeKey::HiddenDatabases(..)
+                | NodeKey::MatchKeys(..)
+                | NodeKey::MoreKeys(..),
+            ) => self.tree_activated(node),
             _ => {}
         }
     }
@@ -680,9 +918,57 @@ impl Shell {
                 }
             }
             Some(NodeKey::Object(id, object)) if browsable(&object) => self.browse(id, &object),
+            Some(NodeKey::Object(id, object)) if object.kind == ObjectKind::Function => {
+                self.open_definition(id, &object.schema, &object.name, object.kind);
+            }
+            Some(NodeKey::Item(id, Folder::Triggers, item)) => {
+                if let (Some(schema), Some(table)) = (&item.schema, &item.table) {
+                    self.open_trigger(id, schema, table, &item.name);
+                }
+            }
+            Some(NodeKey::HiddenDatabases(id, _)) => self.choose_databases(id),
+            Some(NodeKey::MatchKeys(id, schema)) => self.ask_key_match(id, schema),
+            Some(NodeKey::MoreKeys(id, schema)) => {
+                self.load_keys(id, &schema, true);
+                self.rebuild_tree();
+            }
             Some(NodeKey::Script(script)) => self.open_script(script.path),
-            Some(NodeKey::Failure(id)) => self.retry_connection(id),
             _ => {}
+        }
+    }
+
+    /// The tree's selection moved to another database of the server the
+    /// active editor runs on: the editor switches to it. An editor with no
+    /// connection takes it too; running ones and ones with grid changes stay.
+    fn follow_tree(&mut self, key: &NodeKey) {
+        let session = match key {
+            NodeKey::Database(parent, name, _) => self.database_session(*parent, name),
+            NodeKey::Scripts(..)
+            | NodeKey::ScriptFolder(_)
+            | NodeKey::Script(_)
+            | NodeKey::ConnectionFolder(_) => None,
+            other => other.connection(),
+        };
+        let root = |shell: &Self, id| {
+            let opened = shell.explorer.opened.get(&id);
+            opened.map_or(id, |(parent, _)| *parent)
+        };
+        let (Some(session), Some(tab)) = (session, self.tabs.get(self.active)) else {
+            return;
+        };
+        let follows = tab.reading.view.is_none()
+            && tab.running.is_none()
+            && !tab.reading.has_changes()
+            && tab.connection != Some(session)
+            && tab
+                .connection
+                .is_none_or(|current| root(self, current) == root(self, session));
+        if follows {
+            let (tab, moved) = (tab.id, tab.connection.is_some());
+            if moved {
+                self.info(format!("The editor now runs on {}", self.name(session)));
+            }
+            self.set_tab_connection(tab, session);
         }
     }
 
@@ -701,7 +987,7 @@ impl Shell {
         self.tabs.push(Tab::new(id, title, connection, sql));
         self.doc_tabs.open(id);
         self.resync_tabs();
-        // Only an event can move the focus.
+        // The next frame takes the cursor there; the wake asks for one.
         self.focus_editor = true;
         (self.wake)();
         id
@@ -726,11 +1012,18 @@ impl Shell {
             self.requests.remove(&request);
         }
         self.queued.remove(&tab.id);
-        self.doc_tabs.close(tab.id);
-        if self.tabs.is_empty() {
-            self.open_tab(self.selected, "");
+        if self.reference.as_ref().is_some_and(|open| open.tab == tab.id) {
+            self.reference = None;
         }
+        self.doc_tabs.close(tab.id);
         self.resync_tabs();
+    }
+
+    /// Edits the name of the active tab in the strip.
+    fn rename_active(&mut self) {
+        if let Some(tab) = self.tabs.get(self.active) {
+            self.doc_tabs.start_rename(tab.id, &tab.title);
+        }
     }
 
     fn close_tab_id(&mut self, id: u64) {
@@ -753,33 +1046,6 @@ impl Shell {
             .min(self.tabs.len().saturating_sub(1));
     }
 
-    /// Opens a relation's rows in a new tab.
-    fn browse(&mut self, id: ConnectionId, object: &DbObject) {
-        let sql = self
-            .services
-            .backend
-            .browse_sql(
-                id,
-                &object.schema,
-                &object.name,
-                None,
-                None,
-                object.subtype.as_deref(),
-            )
-            .unwrap_or_else(|| {
-                format!(
-                    "SELECT * FROM {}.{}",
-                    quote_ident(&object.schema),
-                    quote_ident(&object.name)
-                )
-            });
-        let tab = self.open_tab(Some(id), &sql);
-        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab) {
-            tab.title.clone_from(&object.name);
-        }
-        self.run_tab(tab, RunScope::Script, false);
-    }
-
     // ---- view ---------------------------------------------------------
 
     fn sidebar(&self, cx: &mut RenderCx<'_, Self>) -> Element<Self> {
@@ -794,8 +1060,33 @@ impl Shell {
             |id| model.name(id).into(),
         )
         .generation(model.generation)
-        .icon(|id| model.icon(id))
+        .icon(|id| {
+            let open = !self.tree_state.filter().is_empty() || self.tree_state.is_expanded(id);
+            model.icon(id, open)
+        })
+        .icon_color(|id| {
+            model
+                .tint(id, &theme)
+                .or_else(|| self.tree_state.is_selected(id).then_some(theme.primary))
+        })
+        .label_weight(|id| model.weight(id))
         .status(|id| model.status(id))
+        .detail(|id| model.detail(id).map(Into::into))
+        .detail_right(true)
+        .detail_font(higanbana_gpui::element::CODE_FONT)
+        .indent(14.0)
+        .row_inset(6.0, 1.0)
+        .filter_by(|id, filter| model.matches(id, filter))
+        .child_state(|id| model.child_state(id))
+        .detail_color(|_| Some(theme::dim(&theme)))
+        .status_color(|id| {
+            // Mixed, and not translucent: the dot is always drawn opaque.
+            (model.status(id) == Some(NodeStatus::Idle))
+                .then(|| theme.sidebar.lerp(theme::dim(&theme), 0.6))
+        })
+        .tooltip(|id| model.tip(id))
+        .toggle_on_click_if(|id| model.opens_on_click(id))
+        .on_click(|shell: &mut Self, node, _| shell.tree_clicked(node))
         .empty(
             text("No saved connections yet.")
                 .text_color(theme.muted_foreground)
@@ -806,37 +1097,61 @@ impl Shell {
         .on_retry(|shell: &mut Self, node, _| {
             match shell.tree.key(node).cloned() {
                 Some(NodeKey::Connection(id)) => shell.retry_connection(id),
+                Some(NodeKey::Database(parent, name, session)) => match session {
+                    Some(id) if shell.link(id).is_online() => shell.refresh_connection(id),
+                    _ => shell.open_database(parent, &name),
+                },
+                Some(NodeKey::Folder(id, Folder::Schemas)) => shell.refresh_connection(id),
+                Some(NodeKey::Folder(id, folder)) => {
+                    shell.load_folder(id, folder);
+                    shell.rebuild_tree();
+                }
+                Some(NodeKey::Schema(id, schema))
+                    if shell.language(id) == violet_core::Language::Redis =>
+                {
+                    shell.load_keys(id, &schema, false);
+                    shell.rebuild_tree();
+                }
                 Some(NodeKey::Schema(id, schema)) => {
                     shell.load_objects(id, schema);
+                    shell.rebuild_tree();
+                }
+                Some(NodeKey::Object(id, object)) => {
+                    shell.load_columns(id, &object.schema, &object.name);
                     shell.rebuild_tree();
                 }
                 _ => {}
             }
         })
         .on_select(|shell: &mut Self, selected, _| {
-            if let Some(key) = selected.first().and_then(|node| shell.tree.key(*node)) {
-                shell.selected = Some(key.connection());
+            let key = selected.first().and_then(|node| shell.tree.key(*node));
+            if let Some(id) = key.and_then(NodeKey::connection) {
+                shell.selected = Some(id);
+            }
+            if let Some(key) = key.cloned() {
+                shell.follow_tree(&key);
             }
         })
         .draggable(|id| {
             matches!(
                 model.key(id),
-                Some(NodeKey::Script(_) | NodeKey::ScriptFolder(_))
+                Some(
+                    NodeKey::Script(_)
+                        | NodeKey::ScriptFolder(_)
+                        | NodeKey::Connection(_)
+                        | NodeKey::ConnectionFolder(_)
+                )
             )
         })
-        .on_drop(|shell: &mut Self, dragged, target, _, cx| {
-            shell.drop_scripts(dragged, target);
+        .on_drop(|shell: &mut Self, dragged, target, at, cx| {
+            shell.drop_nodes(dragged, target, at);
             cx.notify();
         })
-        .on_context_menu(|shell: &mut Self, node, point, _| {
-            shell.menu_node = Some(node);
-            shell.menu.open_at(point);
-        })
-        .render(cx);
-        let menu = ContextMenu::new("sidebar-menu", &self.menu, |shell: &mut Self| {
-            &mut shell.menu
-        })
-        .items(self.menu_items())
+        .context_menu(
+            &self.menu,
+            |shell: &mut Self| &mut shell.menu,
+            |node| self.menu_items(node),
+        )
         .render(cx);
 
         div()
@@ -847,10 +1162,17 @@ impl Shell {
             .child(
                 div()
                     .h(40.0)
-                    .px(12.0)
+                    .pl(14.0)
+                    .pr(8.0)
+                    .flex_shrink_0()
                     .items_center()
                     .justify_between()
-                    .child(text("Connections").font_bold().text_color(theme.foreground))
+                    .child(
+                        text("CONNECTIONS")
+                            .text_size(10.5)
+                            .font_weight(600)
+                            .text_color(theme::dim(&theme)),
+                    )
                     .child(
                         div()
                             .gap(2.0)
@@ -865,10 +1187,10 @@ impl Shell {
                                     .render(cx)
                             }))
                             .child(
-                                IconButton::new("shortcuts", "keyboard")
+                                IconButton::new("new-folder", "folder")
                                     .size(ComponentSize::Sm)
                                     .on_click(|shell: &mut Self, _, cx| {
-                                        shell.open_keys(cx);
+                                        shell.ask_connection_folder("");
                                         cx.notify();
                                     })
                                     .render(cx),
@@ -884,18 +1206,52 @@ impl Shell {
                             ),
                     ),
             )
-            .child(div().flex_1().min_h(0.0).px(6.0).pb(8.0).child(tree))
+            .child(
+                div().px(12.0).pb(8.0).flex_shrink_0().child(
+                    Input::new("tree-filter", &self.tree_filter, |shell: &mut Self| {
+                        &mut shell.tree_filter
+                    })
+                    .prefix("search")
+                    .placeholder("Filter objects")
+                    .height(28.0)
+                    .on_change(|shell: &mut Self, filter, cx| {
+                        shell.tree_state.set_filter(filter.trim());
+                        cx.notify();
+                    })
+                    .render(cx),
+                ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(0.0)
+                    .pb(8.0)
+                    .text_color(theme.foreground)
+                    .on_key_down(|shell: &mut Self, event, cx| {
+                        let bare = event.mods == higanbana_gpui::Modifiers::default();
+                        if event.key == higanbana_gpui::Key::Delete && bare && shell.delete_node() {
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    })
+                    .child(tree),
+            )
             .children(self.task_panel(cx))
-            .child(menu)
     }
 
-    /// The context menu of the node it was opened on: the actions the egui
-    /// sidebar has that this shell can run.
-    fn menu_items(&self) -> Vec<MenuItem<Self>> {
-        let Some(key) = self.menu_node.and_then(|node| self.tree.key(node)).cloned() else {
+    /// The context menu of a node: the actions the egui sidebar has that
+    /// this shell can run.
+    fn menu_items(&self, node: NodeId) -> Vec<MenuItem<Self>> {
+        let Some(key) = self.tree.key(node).cloned() else {
             return Vec::new();
         };
-        let id = key.connection();
+        let id = match &key {
+            NodeKey::ConnectionFolder(folder) => return self.folder_items(folder),
+            _ => match key.connection() {
+                Some(id) => id,
+                None => return Vec::new(),
+            },
+        };
         let online = matches!(self.link(id), Link::Online { .. });
         let editor = self
             .services
@@ -948,6 +1304,7 @@ impl Shell {
                     shell.duplicate_connection(id);
                 })
                 .icon("copy"),
+                self.move_menu(id),
                 MenuItem::action("Delete", move |shell: &mut Self, _| {
                     shell.confirm_delete = Some(id);
                 })
@@ -963,7 +1320,7 @@ impl Shell {
                     })
                     .icon("refresh-cw"),
                     MenuItem::action("Disconnect", move |shell: &mut Self, _| {
-                        shell.disconnect(id);
+                        shell.disconnect_asking(id);
                     })
                     .icon("power"),
                     MenuItem::action("Server health", move |shell: &mut Self, _| {
@@ -973,14 +1330,183 @@ impl Shell {
                     MenuItem::separator(),
                     copy("Copy name", self.name(id)),
                 ];
+                let scope = Explorer::database_scope(id);
+                let mut at = 2;
+                if matches!(
+                    self.family(id),
+                    crate::dialect::Family::Postgres | crate::dialect::Family::MySql
+                ) {
+                    items.insert(
+                        at,
+                        MenuItem::action("New database…", move |shell: &mut Self, _| {
+                            shell.ask_name(id, server::Target::NewDatabase);
+                        })
+                        .icon("plus"),
+                    );
+                    at += 1;
+                }
+                if redis
+                    || self
+                        .services
+                        .profiles
+                        .get(id)
+                        .is_some_and(|profile| profile.show_all_databases)
+                {
+                    items.insert(
+                        at,
+                        MenuItem::action("Choose databases…", move |shell: &mut Self, _| {
+                            shell.choose_databases(id);
+                        })
+                        .icon("funnel"),
+                    );
+                    at += 1;
+                }
+                if self.explorer.database_filters.contains_key(&scope) {
+                    items.insert(
+                        at,
+                        MenuItem::action("Show all databases", move |shell: &mut Self, _| {
+                            shell.set_tree_filter(TreeFilter::Databases, &scope, None);
+                        })
+                        .icon("funnel"),
+                    );
+                }
                 items.extend(archive("Backup…", Vec::new()));
                 items.extend(manage());
                 items
             }
+            NodeKey::Database(parent, name, session) => {
+                let mut items = if session.is_some() && online {
+                    let mut items = vec![
+                        new_editor(String::new()),
+                        MenuItem::action("Refresh", move |shell: &mut Self, _| {
+                            shell.refresh_connection(id);
+                        })
+                        .icon("refresh-cw"),
+                    ];
+                    // Its own database closes with the connection.
+                    if id != parent {
+                        items.push(
+                            MenuItem::action("Disconnect", move |shell: &mut Self, _| {
+                                shell.disconnect_asking(id);
+                            })
+                            .icon("power"),
+                        );
+                    }
+                    items
+                } else {
+                    let name = name.clone();
+                    vec![
+                        MenuItem::action("Connect", move |shell: &mut Self, _| {
+                            shell.open_database(parent, &name);
+                        })
+                        .icon("plug"),
+                    ]
+                };
+                let task = |label: &'static str, kind: violet_core::TaskKind| {
+                    let name = name.clone();
+                    MenuItem::action(label, move |shell: &mut Self, _| {
+                        if let Some(id) = shell.database_session(parent, &name) {
+                            shell.open_task(id, kind, Vec::new());
+                        }
+                    })
+                };
+                items.extend([
+                    MenuItem::separator(),
+                    task("Backup…", violet_core::TaskKind::Backup).icon("archive"),
+                    task("Restore…", violet_core::TaskKind::Restore).icon("archive-restore"),
+                    MenuItem::separator(),
+                ]);
+                let family = self.family(parent);
+                if family == crate::dialect::Family::Postgres {
+                    let name = name.clone();
+                    items.push(
+                        MenuItem::action("Rename…", move |shell: &mut Self, _| {
+                            shell.ask_name(parent, server::Target::Database(name.clone()));
+                        })
+                        .icon("pencil"),
+                    );
+                }
+                items.push(copy("Copy name", name.clone()));
+                // The connection's own is in use.
+                if matches!(
+                    family,
+                    crate::dialect::Family::Postgres | crate::dialect::Family::MySql
+                ) && session != Some(parent)
+                {
+                    items.push(
+                        MenuItem::action("Delete database…", move |shell: &mut Self, _| {
+                            shell.ask_drop_database(parent, &name);
+                        })
+                        .icon("trash-2"),
+                    );
+                }
+                items
+            }
+            NodeKey::Folder(_, folder) => {
+                let mut items = Vec::new();
+                if folder == Folder::Schemas {
+                    items.push(
+                        MenuItem::action("Choose schemas…", move |shell: &mut Self, _| {
+                            shell.choose_schemas(id);
+                        })
+                        .icon("funnel"),
+                    );
+                }
+                if folder == Folder::Schemas
+                    && let Some(scope) = self.explorer.schema_scope(id)
+                    && self.explorer.schema_filters.contains_key(&scope)
+                {
+                    items.push(
+                        MenuItem::action("Show all schemas", move |shell: &mut Self, _| {
+                            shell.set_tree_filter(TreeFilter::Schemas, &scope, None);
+                        })
+                        .icon("funnel"),
+                    );
+                }
+                items.push(
+                    MenuItem::action("Refresh", move |shell: &mut Self, _| {
+                        if folder == Folder::Schemas {
+                            shell.refresh_connection(id);
+                        } else {
+                            shell.load_folder(id, folder);
+                            shell.rebuild_tree();
+                        }
+                    })
+                    .icon("refresh-cw"),
+                );
+                items
+            }
+            NodeKey::Item(_, _, item) => {
+                let mut items = Vec::new();
+                if let (Some(schema), Some(table)) = (item.schema, item.table) {
+                    let name = item.name.clone();
+                    items.push(
+                        MenuItem::action("Open definition", move |shell: &mut Self, _| {
+                            shell.open_trigger(id, &schema, &table, &name);
+                        })
+                        .icon("file-code"),
+                    );
+                }
+                items.push(copy("Copy name", item.name));
+                items
+            }
+            NodeKey::MatchKeys(_, schema)
+            | NodeKey::NoKeys(_, schema)
+            | NodeKey::MoreKeys(_, schema) => self.keyspace_items(id, schema),
+            NodeKey::HiddenDatabases(..) => vec![
+                MenuItem::action("Choose databases…", move |shell: &mut Self, _| {
+                    shell.choose_databases(id);
+                })
+                .icon("funnel"),
+            ],
+            NodeKey::Schema(_, schema) if redis => self.keyspace_items(id, schema),
+            NodeKey::Object(_, object) if object.kind == ObjectKind::Key => {
+                self.key_items(id, &object)
+            }
             NodeKey::Scripts(..) | NodeKey::ScriptFolder(_) | NodeKey::Script(_) => {
                 self.script_items(&key)
             }
-            NodeKey::Connection(_) | NodeKey::Failure(_) => {
+            NodeKey::Connection(_) => {
                 let mut items = vec![
                     MenuItem::action("Connect", move |shell: &mut Self, _| {
                         shell.connect(id);
@@ -1009,11 +1535,24 @@ impl Shell {
                 })
                 .icon("refresh-cw"),
                 MenuItem::separator(),
-                copy("Copy name", schema),
             ];
+                if self.family(id) == crate::dialect::Family::Postgres {
+                    let schema = schema.clone();
+                    items.push(
+                        MenuItem::action("Rename…", move |shell: &mut Self, _| {
+                            shell.ask_name(id, server::Target::Schema(schema.clone()));
+                        })
+                        .icon("pencil"),
+                    );
+                }
+                items.push(copy("Copy name", schema));
                 items.extend(archive("Backup schema…", vec![target]));
                 items
             }
+            NodeKey::ConnectionFolder(_)
+            | NodeKey::Group(..)
+            | NodeKey::Nothing(..) => Vec::new(),
+            NodeKey::Column(.., column) => vec![copy("Copy name", column.name)],
             NodeKey::Object(_, object) => {
                 let mut items = Vec::new();
                 if object.kind.is_relation() {
@@ -1030,6 +1569,44 @@ impl Shell {
                         quote_ident(&object.name)
                     )));
                 }
+                if matches!(
+                    object.kind,
+                    ObjectKind::Table | ObjectKind::MaterializedView
+                ) {
+                    let target = object.clone();
+                    items.push(
+                        MenuItem::action("Table statistics…", move |shell: &mut Self, _| {
+                            shell.open_table_stats(id, &target.schema, &target.name);
+                        })
+                        .icon("activity"),
+                    );
+                }
+                if matches!(
+                    object.kind,
+                    ObjectKind::Function | ObjectKind::View | ObjectKind::MaterializedView
+                ) {
+                    let target = object.clone();
+                    items.push(
+                        MenuItem::action("Open definition", move |shell: &mut Self, _| {
+                            shell.open_definition(id, &target.schema, &target.name, target.kind);
+                        })
+                        .icon("file-code"),
+                    );
+                }
+                let target = object.clone();
+                items.push(
+                    MenuItem::action("Rename…", move |shell: &mut Self, _| {
+                        shell.ask_name(
+                            id,
+                            server::Target::Relation {
+                                schema: target.schema.clone(),
+                                name: target.name.clone(),
+                                kind: target.kind,
+                            },
+                        );
+                    })
+                    .icon("pencil"),
+                );
                 items.push(copy("Copy name", object.name.clone()));
                 items.push(copy(
                     "Copy qualified name",
@@ -1060,10 +1637,15 @@ impl Shell {
         })
         .tabs(self.tabs.iter().map(|tab| {
             DocTab::new(tab.id, tab.title.clone())
-                .icon("file-code")
+                .icon(match &tab.reading.view {
+                    Some(view) if view.subtype.is_some() => "key",
+                    Some(_) => "table",
+                    None => "file-code",
+                })
                 .loading(tab.running.is_some() || self.queued.contains_key(&tab.id))
                 .unsaved(tab.unsaved())
         }))
+        .menu_items(|id| self.tab_menu_items(id))
         .on_select(|shell: &mut Self, _, _| shell.resync_tabs())
         .on_close(|shell: &mut Self, id, _| {
             shell.ask_close(id)
@@ -1100,23 +1682,9 @@ impl Shell {
                     })
                     .child(icon("plus")),
             )
-            .child(
-                IconButton::new("toggle-agent", "bot")
-                    .size(ComponentSize::Sm)
-                    .on_click(|shell: &mut Self, _, cx| {
-                        shell.toggle_agent(cx);
-                        cx.notify();
-                    })
-                    .render(cx),
-            )
     }
 
     fn toolbar(&self, cx: &mut RenderCx<'_, Self>, tab: &Tab) -> Element<Self> {
-        let theme = cx.theme().clone();
-        let connection = tab
-            .connection
-            .or(self.selected)
-            .map_or_else(|| "No connection".to_owned(), |id| self.name(id));
         let running = tab.running.is_some() || self.queued.contains_key(&tab.id);
         let run = Button::new("run", if running { "Running…" } else { "Run" })
             .icon(icon("play"))
@@ -1137,6 +1705,20 @@ impl Shell {
         let explain = self.explain_button(cx, tab, running);
         let ask = self.ai_button(cx, tab);
         let file = self.script_button(cx, tab);
+        let picker = self.connection_picker(cx, tab);
+        let history = IconButton::new("open-history", "clock")
+            .size(ComponentSize::Sm)
+            .on_click(|shell: &mut Self, _, cx| {
+                shell.open_history();
+                cx.notify();
+            });
+        let history = self
+            .tipped(
+                history,
+                "open-history",
+                format!("Query history ({})", keys::hint(Command::History)),
+            )
+            .render(cx);
         let stop = running.then(|| {
             let id = tab.id;
             IconButton::new("cancel-run", "stop")
@@ -1155,17 +1737,13 @@ impl Shell {
             .child(run)
             .child(script)
             .child(explain)
+            .children(self.transaction_controls(cx, tab))
             .child(ask)
             .child(file)
             .children(stop)
-            .child(
-                div()
-                    .gap(6.0)
-                    .items_center()
-                    .text_color(theme.muted_foreground)
-                    .child(icon("database").size(14.0))
-                    .child(text(connection)),
-            )
+            .child(div().flex_1())
+            .child(history)
+            .child(picker)
     }
 
     /// The Explain menu: SQL and MongoDB explain a query; Redis has no
@@ -1249,76 +1827,26 @@ impl Shell {
         .items(items)
         .render(cx)
     }
-
-    fn results(&self, cx: &mut RenderCx<'_, Self>, tab: &Tab) -> Element<Self> {
-        let theme = &cx.theme().clone();
-        let body: Element<Self> = match &tab.outcome {
-            _ if tab.running.is_some() => message("Running…", theme.muted_foreground),
-            None => message("Run a query to see its rows here.", theme.muted_foreground),
-            Some(Outcome::Done(text)) => message(text, theme.success),
-            Some(Outcome::Failed(error)) => {
-                let fix = Button::new("fix-with-ai", "Fix with AI")
-                    .variant(Variant::Outline)
-                    .size(ComponentSize::Sm)
-                    .icon(icon("sparkles"))
-                    .on_click(|shell: &mut Self, _, cx| {
-                        shell.open_ai(crate::ui::ai_flow::Mode::Fix, cx);
-                        cx.notify();
-                    })
-                    .render(cx);
-                div()
-                    .flex_1()
-                    .flex_col()
-                    .items_start()
-                    .gap(10.0)
-                    .p(16.0)
-                    .child(text(error.to_string()).text_color(theme.destructive))
-                    .child(fix)
-            }
-            Some(Outcome::Rows(grid)) => match &tab.plan {
-                Some(plan) => {
-                    let header = plan::header(cx, tab);
-                    let body = if tab.plan_view == PlanView::Rows {
-                        grid.render(cx, tab.id)
-                    } else {
-                        plan::body(cx, tab, plan)
-                    };
-                    div()
-                        .size_full()
-                        .flex_col()
-                        .min_h(0.0)
-                        .child(header)
-                        .child(body)
-                }
-                None => grid.render(cx, tab.id),
-            },
-        };
-        let menu = ContextMenu::new("grid-menu", &self.grid_menu, |shell: &mut Self| {
-            &mut shell.grid_menu
-        })
-        .items(self.grid_menu_items())
-        .render(cx);
-        div()
-            .size_full()
-            .flex_col()
-            .border(1.0, theme.border)
-            .bg(theme.background)
-            .child(body)
-            .child(menu)
-    }
 }
 
 impl View for Shell {
     fn render(&mut self, cx: &mut RenderCx<'_, Self>) -> Element<Self> {
         self.sync_task();
-        self.sync_health();
+        self.tree_focused = cx.is_focused("sidebar-tree");
         self.resync_tabs();
-        self.assist_step();
+        self.assist_step(cx);
+        self.sync_reading();
+        self.watch_pings(cx);
+        self.confirm_update();
+        if let Some(editor) = self.editor_to_focus() {
+            cx.request_focus(editor);
+        }
         let theme = cx.theme().clone();
         let active = self.active.min(self.tabs.len().saturating_sub(1));
         let syntax = theme::syntax(&theme);
 
         let editor_area = match self.tabs.get(active) {
+            Some(tab) if tab.reading.view.is_some() => self.data_area(cx, tab),
             Some(tab) => {
                 let id = tab.id;
                 let editor = CodeEditor::new(
@@ -1330,16 +1858,12 @@ impl View for Shell {
                 .font_size(13.0)
                 .gutter(true)
                 .completion_triggers(assist::triggers(self.tab_language(tab)))
-                .completion(move |shell: &Self, request| shell.complete(id, request))
+                .completion_mut(move |shell: &mut Self, request| shell.complete(id, request))
                 .hover(move |shell: &Self, text, at| shell.hover(id, text, at))
                 .signature(move |shell: &Self, text, at| shell.signature(id, text, at))
                 .diagnostics(self.marks(tab))
-                .on_change(move |shell: &mut Self, _| shell.text_changed(id))
                 .on_accept(|shell: &mut Self, item, _| shell.completion_accepted(item))
-                .render(cx)
-                // The editor has no height of its own: without this it is 0 px tall.
-                .flex_1()
-                .min_h(0.0);
+                .render(cx);
                 let toolbar = self.toolbar(cx, tab);
                 let results = self.results(cx, tab);
                 let share = f64::from(self.settings.results_share).clamp(0.1, 0.9) as f32;
@@ -1358,11 +1882,13 @@ impl View for Shell {
                             .min(96.0)
                             .collapsible(),
                     )
-                    .on_resize(|shell: &mut Self, sizes, _| {
-                        let total: f32 = sizes.iter().sum();
-                        if sizes.len() == 2 && total > 0.0 && sizes[1] > 1.0 {
-                            shell.settings.results_share = sizes[1] / total;
-                            shell.layout_dirty = true;
+                    .on_resize_end(|shell: &mut Self, sizes, _| {
+                        // A collapsed panel keeps the size it had.
+                        if let [_, results] = split_fractions(sizes)[..]
+                            && sizes[1] > 1.0
+                        {
+                            shell.settings.results_share = results;
+                            shell.save_settings();
                         }
                     })
                     .render(cx);
@@ -1374,11 +1900,10 @@ impl View for Shell {
                     .child(toolbar)
                     .child(div().flex_1().min_h(0.0).child(split))
             }
-            None => div().flex_1(),
+            None => self.welcome(cx),
         };
 
-        self.save_layout();
-        self.watch_session();
+        self.watch_session(cx);
         let main = div()
             .size_full()
             .flex_col()
@@ -1400,10 +1925,10 @@ impl View for Shell {
                 .collapsible(),
         )
         .panel(Panel::new(main).flex().min(360.0))
-        .on_resize(|shell: &mut Self, sizes, _| {
+        .on_resize_end(|shell: &mut Self, sizes, _| {
             if let Some(&width) = sizes.first().filter(|width| **width >= 160.0) {
                 shell.settings.sidebar_width = width;
-                shell.layout_dirty = true;
+                shell.save_settings();
             }
         })
         .render(cx)
@@ -1436,14 +1961,31 @@ impl View for Shell {
         dialogs.push(self.close_dialog(cx));
         dialogs.push(self.revisions_dialog(cx));
         dialogs.extend(self.task_dialogs(cx));
+        dialogs.push(self.key_prompt_dialog(cx));
+        dialogs.push(self.chooser_dialog(cx));
+        dialogs.extend(self.server_dialogs(cx));
+        dialogs.push(self.cell_dialog(cx));
+        dialogs.push(self.edit_review_dialog(cx));
+        dialogs.push(self.copy_dialog(cx));
+        dialogs.push(self.history_window(cx));
+        dialogs.push(self.transaction_dialog(cx));
+        dialogs.push(self.providers_dialog(cx));
+        dialogs.extend(self.project_dialogs(cx));
+        let (title, status) = (self.title_bar(cx), self.status_bar(cx));
+        if let Some(tab) = self.tabs.get_mut(active) {
+            chrome::drawn(tab);
+        }
         let toaster =
             Toaster::new("toasts", &self.toasts, |shell: &mut Self| &mut shell.toasts).render(cx);
         div()
             .size_full()
+            .flex_col()
             .bg(theme.background)
             .text_color(theme.foreground)
             .text_size(13.0)
-            .child(split)
+            .child(title)
+            .child(div().w_full().flex_1().min_h(0.0).child(split))
+            .child(status)
             .children(dialogs)
             .child(toaster)
     }
@@ -1454,103 +1996,25 @@ impl View for Shell {
 }
 
 impl Shell {
-    /// Writes the sizes the user dragged to once the drag ends, as the egui
-    /// shell does; sizes that change with the window are not saved.
-    fn save_layout(&mut self) {
-        if !self.layout_dirty
-            || self.split_main.dragging().is_some()
-            || self.split_editor.dragging().is_some()
-        {
-            return;
-        }
-        self.layout_dirty = false;
-        if let Err(error) = self.services.settings.write(&self.settings) {
-            self.toasts
-                .push(error_toast("Could not save settings", error.to_string()));
-        }
-    }
-
-    fn result_grid(&self, tab: u64) -> Option<&ResultGrid> {
-        match &self.tabs.iter().find(|t| t.id == tab)?.outcome {
-            Some(Outcome::Rows(grid)) => Some(grid),
-            _ => None,
-        }
-    }
-
     /// The state of the grid of tab `tab`, for `DataGrid`'s lens.
     fn grid_state(&mut self, tab: u64) -> &mut DataGridState {
         let found = self
             .tabs
             .iter()
-            .position(|t| t.id == tab && matches!(t.outcome, Some(Outcome::Rows(_))));
+            .position(|t| t.id == tab && t.grid().is_some());
         match found.map(|index| &mut self.tabs[index].outcome) {
             Some(Some(Outcome::Rows(grid))) => &mut grid.state,
             _ => &mut self.spare_grid,
         }
     }
 
-    fn result_cell(&self, tab: u64, row: usize, column: usize) -> Option<String> {
-        self.result_grid(tab)?.cell(row, column).map(str::to_owned)
-    }
-
-    fn sort_results(
-        &mut self,
-        tab: u64,
-        sort: Option<(usize, higanbana_gpui::components::SortDir)>,
-    ) {
-        if let Some(Outcome::Rows(grid)) = self
-            .tabs
-            .iter_mut()
-            .find(|t| t.id == tab)
-            .and_then(|t| t.outcome.as_mut())
-        {
-            grid.sort(sort);
-        }
-    }
-
-    fn copy_results(&mut self, tab: u64, selection: &Selection, headers: bool, cx: &mut EventCx) {
-        let Some(grid) = self.result_grid(tab) else {
-            return;
-        };
-        let item = grid.copy_item(selection, headers);
-        cx.clipboard_write(&item);
-        let cells = selection.len();
-        self.toasts.push_success(format!(
-            "Copied {cells} cell{}",
-            if cells == 1 { "" } else { "s" }
-        ));
-    }
-
-    fn open_grid_menu(&mut self, tab: u64, selection: &Selection, point: higanbana_gpui::Point) {
-        self.grid_menu_for = Some((tab, selection.clone()));
-        self.grid_menu.open_at(point);
-    }
-
-    fn grid_menu_items(&self) -> Vec<MenuItem<Self>> {
-        let Some((tab, selection)) = self.grid_menu_for.clone() else {
-            return Vec::new();
-        };
-        let other = selection.clone();
-        vec![
-            MenuItem::action("Copy", move |shell: &mut Self, cx| {
-                shell.copy_results(tab, &selection, false, cx);
-            })
-            .icon("copy")
-            .shortcut("cmd-c"),
-            MenuItem::action("Copy with headers", move |shell: &mut Self, cx| {
-                shell.copy_results(tab, &other, true, cx);
-            })
-            .icon("copy"),
-        ]
-    }
-
     /// The editor of tab `index`, or of the last one when tabs closed since.
     fn editor_at(&mut self, index: usize) -> &mut CodeEditorState {
-        let index = index.min(self.tabs.len().saturating_sub(1));
-        if self.tabs.is_empty() {
-            self.open_tab(self.selected, "");
+        let last = self.tabs.len().saturating_sub(1);
+        match self.tabs.get_mut(index.min(last)) {
+            Some(tab) => &mut tab.editor,
+            None => &mut self.spare_editor,
         }
-        &mut self.tabs[index].editor
     }
 }
 

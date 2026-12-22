@@ -11,14 +11,49 @@ use crate::ui::shortcuts::Command;
 /// Has `editor` read `language`, its placeholder included.
 pub fn apply(editor: CodeEditorState, language: Language) -> CodeEditorState {
     let (editor, start) = match language {
-        Language::Sql => (editor.language(Lexer::sql()), "-- Write SQL"),
+        Language::Sql => (editor.language(Sql(Lexer::sql())), "-- Write SQL"),
         Language::Redis => (editor.language(Redis), "# Write a command"),
-        Language::Mongodb => (editor.language(Mongo::new()), "// Write a query"),
+        Language::Mongodb => (editor.language(mongo()), "// Write a query"),
     };
     editor.placeholder(format!(
         "{start}, then {} to run, ⌃Space completes",
         keys::hint(Command::RunStatement)
     ))
+}
+
+/// SQL as the library reads it, but for symbols beyond ASCII (`—`, `“`):
+/// it cuts them in half and panics. It is given spaces in their place, as
+/// many bytes long, so every token stays where it was.
+struct Sql(Lexer);
+
+impl Highlighter for Sql {
+    fn highlight(&self, text: &str, out: &mut Vec<Token>) {
+        let symbol = |c: char| !c.is_ascii() && !self.0.word_char(c);
+        if !text.contains(symbol) {
+            return self.0.highlight(text, out);
+        }
+        let mut plain = String::with_capacity(text.len());
+        for c in text.chars() {
+            if symbol(c) {
+                plain.extend(std::iter::repeat_n(' ', c.len_utf8()));
+            } else {
+                plain.push(c);
+            }
+        }
+        self.0.highlight(&plain, out);
+    }
+
+    fn line_comment(&self) -> Option<&str> {
+        Highlighter::line_comment(&self.0)
+    }
+
+    fn word_char(&self, c: char) -> bool {
+        self.0.word_char(c)
+    }
+
+    fn pairs(&self) -> &[(char, char)] {
+        Highlighter::pairs(&self.0)
+    }
 }
 
 /// Redis commands, read as the egui editor reads them.
@@ -49,75 +84,34 @@ impl Highlighter for Redis {
 }
 
 /// The MongoDB shell: JavaScript, with `$operators` marked.
-struct Mongo(Lexer);
-
-impl Mongo {
-    fn new() -> Self {
-        let lexer = Lexer::new("mongodb")
-            .keywords([
-                "async", "await", "break", "const", "continue", "db", "else", "for", "function",
-                "if", "in", "let", "new", "of", "return", "show", "typeof", "use", "var", "while",
-            ])
-            .types([
-                "BinData",
-                "Date",
-                "ISODate",
-                "MaxKey",
-                "MinKey",
-                "NumberDecimal",
-                "NumberInt",
-                "NumberLong",
-                "ObjectId",
-                "RegExp",
-                "Timestamp",
-                "UUID",
-            ])
-            .constants(["Infinity", "NaN", "false", "null", "true", "undefined"])
-            .line_comment("//")
-            .block_comment("/*", "*/")
-            .strings(['"', '\'', '`'])
-            .word_chars(['$']);
-        Self(lexer)
-    }
-}
-
-impl Highlighter for Mongo {
-    fn highlight(&self, text: &str, out: &mut Vec<Token>) {
-        let first = out.len();
-        self.0.highlight(text, out);
-        let mut after_dot = false;
-        for token in &mut out[first..] {
-            let (start, end) = (token.start as usize, token.end as usize);
-            let body = &text[start..end];
-            token.kind = match token.kind {
-                TokenKind::Identifier if body.starts_with('$') => TokenKind::Parameter,
-                // `{ "$match": … }`; `"$total"` as a value is a field's path.
-                TokenKind::String
-                    if body[1..].starts_with('$') && text[end..].trim_start().starts_with(':') =>
-                {
-                    TokenKind::Parameter
-                }
-                // A collection or field may be named as a word of the language.
-                TokenKind::Keyword | TokenKind::Type | TokenKind::Constant if after_dot => {
-                    TokenKind::Identifier
-                }
-                kind => kind,
-            };
-            after_dot = body == ".";
-        }
-    }
-
-    fn line_comment(&self) -> Option<&str> {
-        Highlighter::line_comment(&self.0)
-    }
-
-    fn word_char(&self, c: char) -> bool {
-        self.0.word_char(c)
-    }
-
-    fn pairs(&self) -> &[(char, char)] {
-        self.0.pairs()
-    }
+fn mongo() -> Lexer {
+    Lexer::new("mongodb")
+        .keywords([
+            "async", "await", "break", "const", "continue", "db", "else", "for", "function", "if",
+            "in", "let", "new", "of", "return", "show", "typeof", "use", "var", "while",
+        ])
+        .types([
+            "BinData",
+            "Date",
+            "ISODate",
+            "MaxKey",
+            "MinKey",
+            "NumberDecimal",
+            "NumberInt",
+            "NumberLong",
+            "ObjectId",
+            "RegExp",
+            "Timestamp",
+            "UUID",
+        ])
+        .constants(["Infinity", "NaN", "false", "null", "true", "undefined"])
+        .line_comment("//")
+        .block_comment("/*", "*/")
+        .strings(['"', '\'', '`'])
+        .word_chars(['$'])
+        // A collection or field may be named as a word of the language.
+        .plain_members(true)
+        .prefixed('$', TokenKind::Parameter)
 }
 
 #[cfg(test)]
@@ -144,6 +138,27 @@ mod tests {
             .iter()
             .map(|(kind, text)| (*kind, text.as_str()))
             .collect()
+    }
+
+    #[test]
+    fn sql_takes_symbols_beyond_ascii() {
+        use TokenKind::{Comment, Identifier, Keyword, Number, String};
+        let tokens = read(
+            Language::Sql,
+            "SELECT — “ação” → 1, '—é'\u{a0}FROM t😀 -- fim…",
+        );
+        assert_eq!(
+            told(&tokens),
+            [
+                (Keyword, "SELECT"),
+                (Identifier, "ação"),
+                (Number, "1"),
+                (String, "'—é'"),
+                (Keyword, "FROM"),
+                (Identifier, "t"),
+                (Comment, "-- fim…"),
+            ]
+        );
     }
 
     #[test]
@@ -215,6 +230,6 @@ mod tests {
         assert_eq!(toggled(Language::Redis), "# x");
         assert_eq!(toggled(Language::Mongodb), "// x");
         assert!(Redis.word_char(':') && !Redis.word_char(' '));
-        assert!(Mongo::new().word_char('$'));
+        assert!(mongo().word_char('$'));
     }
 }

@@ -448,7 +448,7 @@ fn paging_bar(
     });
 }
 
-const FETCH_SIZES: [u64; 6] = [50, 100, 200, 500, 1_000, 5_000];
+pub const FETCH_SIZES: [u64; 6] = [50, 100, 200, 500, 1_000, 5_000];
 
 /// The rows a page reads: a preset, or any number typed in.
 fn fetch_size_picker(ui: &mut Ui, tab: u64, fetch_size: u64, actions: &mut Vec<Action>) {
@@ -485,7 +485,7 @@ fn fetch_size_picker(ui: &mut Ui, tab: u64, fetch_size: u64, actions: &mut Vec<A
 }
 
 /// `just now`, `42 s ago`, `3 min ago`.
-fn format_age(age: std::time::Duration) -> String {
+pub fn format_age(age: std::time::Duration) -> String {
     match age.as_secs() {
         0..=1 => "just now".to_owned(),
         seconds @ 2..=59 => format!("{seconds} s ago"),

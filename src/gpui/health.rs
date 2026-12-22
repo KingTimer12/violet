@@ -5,7 +5,6 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use higanbana_gpui::ClipboardItem;
 use higanbana_gpui::components::{
     Button, Callout, CalloutKind, CellContent, Checkbox, Component, ComponentSize, DataGrid,
     DataGridState, Dialog, DialogSize, GridColumn, IconButton, SegmentedControl, Spinner, Variant,
@@ -439,13 +438,12 @@ impl Shell {
             let (table, _) = shell.health.as_ref()?.table()?;
             table.rows.get(row)?.get(column).cloned()
         })
-        .on_copy(|shell: &mut Self, selection, cx| {
-            if let Some((table, _)) = shell.health.as_ref().and_then(Health::table) {
-                let tsv = selection.to_delimited('\t', None, |(row, column)| {
-                    table.rows.get(row)?.get(column).map(String::as_str)
-                });
-                cx.clipboard_write(&ClipboardItem::text(tsv.clone()).tsv(tsv));
+        .default_copy(false)
+        .on_select(|shell: &mut Self, _, cx| {
+            if let Some(view) = &mut shell.health {
+                view.pick();
             }
+            cx.notify();
         })
         .render(cx);
         div()
@@ -520,14 +518,5 @@ impl Shell {
             buttons.push(ask("health-end", label, Variant::Destructive, !mongo).render(cx));
         }
         Some(bar.child(text(format!("Session {id}"))).children(buttons))
-    }
-
-    /// Follows the click on the grid, which only tells its state.
-    pub(super) fn sync_health(&mut self) {
-        if let Some(view) = &mut self.health
-            && !view.grid.selection.is_empty()
-        {
-            view.pick();
-        }
     }
 }

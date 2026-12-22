@@ -73,13 +73,7 @@ impl VioletApp {
             return false;
         }
         view.request = None;
-        view.stats = match result {
-            Ok(output) => match TableStats::from_sets(&output.sets) {
-                Some(stats) => Loadable::Ready(stats),
-                None => Loadable::Failed("The database reports nothing for this table.".into()),
-            },
-            Err(error) => Loadable::Failed(error.message.clone()),
-        };
+        view.stats = read(result);
         true
     }
 }
@@ -146,13 +140,9 @@ pub fn show(ctx: &egui::Context, view: &StatsView, actions: &mut Vec<Action>) ->
     open
 }
 
-fn figures(ui: &mut egui::Ui, stats: &TableStats, palette: &Palette) {
-    let fact = |ui: &mut egui::Ui, name: &str, value: String| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("{name}:")).color(palette.secondary));
-            ui.label(RichText::new(value).color(palette.text));
-        });
-    };
+/// What the database says of the table, by name.
+pub fn facts(stats: &TableStats) -> Vec<(&'static str, String)> {
+    let mut facts = Vec::new();
     if let Some(total) = stats.total_bytes {
         let mut text = bytes(total);
         if let (Some(table), Some(index)) = (stats.table_bytes, stats.index_bytes) {
@@ -162,39 +152,55 @@ fn figures(ui: &mut egui::Ui, stats: &TableStats, palette: &Palette) {
                 bytes(index)
             ));
         }
-        fact(ui, "Size", text);
+        facts.push(("Size", text));
     }
     if let Some(rows) = stats.rows {
-        fact(ui, "Rows (estimate)", format!("{rows:.0}"));
+        facts.push(("Rows (estimate)", format!("{rows:.0}")));
     }
     if let Some(share) = stats.dead_share() {
-        fact(
-            ui,
+        facts.push((
             "Dead rows",
             format!(
                 "{:.0} ({:.1}%)",
                 stats.dead_rows.unwrap_or(0.0),
                 share * 100.0
             ),
-        );
+        ));
     }
-    match (&stats.last_vacuum, &stats.last_analyze) {
-        (None, None) => {}
-        (vacuum, analyze) => {
-            fact(
-                ui,
-                "Last vacuum",
-                vacuum.clone().unwrap_or_else(|| "never".into()),
-            );
-            fact(
-                ui,
-                "Last analyze",
-                analyze.clone().unwrap_or_else(|| "never".into()),
-            );
-        }
+    if stats.last_vacuum.is_some() || stats.last_analyze.is_some() {
+        let or_never = |at: &Option<String>| at.clone().unwrap_or_else(|| "never".into());
+        facts.push(("Last vacuum", or_never(&stats.last_vacuum)));
+        facts.push(("Last analyze", or_never(&stats.last_analyze)));
     }
     if let Some(change) = &stats.last_change {
-        fact(ui, "Last change", change.clone());
+        facts.push(("Last change", change.clone()));
+    }
+    facts
+}
+
+/// What a table's statistics say, or that they say nothing.
+pub fn read(result: &Result<QueryOutput>) -> Loadable<TableStats> {
+    match result {
+        Ok(output) => match TableStats::from_sets(&output.sets) {
+            Some(stats) => Loadable::Ready(stats),
+            None => Loadable::Failed("The database reports nothing for this table.".into()),
+        },
+        Err(error) => Loadable::Failed(error.message.clone()),
+    }
+}
+
+/// Why an index nobody read is marked.
+pub const UNUSED: &str = "Nothing has read this index since the statistics were reset. It slows writes and takes space.";
+
+fn figures(ui: &mut egui::Ui, stats: &TableStats, palette: &Palette) {
+    let fact = |ui: &mut egui::Ui, name: &str, value: String| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("{name}:")).color(palette.secondary));
+            ui.label(RichText::new(value).color(palette.text));
+        });
+    };
+    for (name, value) in facts(stats) {
+        fact(ui, name, value);
     }
     if stats.indexes.is_empty() {
         ui.label(RichText::new("No indexes.").color(palette.dim));
@@ -226,7 +232,7 @@ fn figures(ui: &mut egui::Ui, stats: &TableStats, palette: &Palette) {
             }
             if unused {
                 widgets::pill(ui, "Unused", palette.warning, palette.warning.gamma_multiply(0.15))
-                    .on_hover_text("Nothing has read this index since the statistics were reset. It slows writes and takes space.");
+                    .on_hover_text(UNUSED);
             }
         });
     }

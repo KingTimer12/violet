@@ -46,7 +46,7 @@ pub fn folders(family: Family) -> &'static [Folder] {
 
 /// The query that lists a folder. Triggers come as name, schema, table;
 /// the rest as name and a detail.
-fn folder_sql(family: Family, folder: Folder) -> Option<&'static str> {
+pub fn folder_sql(family: Family, folder: Folder) -> Option<&'static str> {
     Some(match (family, folder) {
         (_, Folder::Schemas) => return None,
         (Family::Postgres, Folder::Triggers) => {
@@ -93,6 +93,22 @@ fn folder_sql(family: Family, folder: Folder) -> Option<&'static str> {
             return None;
         }
     })
+}
+
+/// A folder's entries as its query answered them.
+pub fn folder_loaded(folder: Folder, result: Result<QueryOutput>) -> Loadable<Arc<[FolderItem]>> {
+    match result {
+        Ok(output) => {
+            let items = output
+                .sets
+                .iter()
+                .find(|set| set.has_rows())
+                .map(|set| folder_items(folder, set))
+                .unwrap_or_default();
+            Loadable::Ready(items.into())
+        }
+        Err(error) => Loadable::Failed(error.message),
+    }
 }
 
 /// A folder's entries from its query's rows.
@@ -147,22 +163,9 @@ impl VioletApp {
         (connection, folder): (ConnectionId, Folder),
         result: Result<QueryOutput>,
     ) {
-        let loaded = result.map(|output| {
-            let items = output
-                .sets
-                .iter()
-                .find(|set| set.has_rows())
-                .map(|set| folder_items(folder, set))
-                .unwrap_or_default();
-            Arc::<[FolderItem]>::from(items)
-        });
-        self.explorer.folders.insert(
-            (connection, folder),
-            match loaded {
-                Ok(items) => Loadable::Ready(items),
-                Err(error) => Loadable::Failed(error.message),
-            },
-        );
+        self.explorer
+            .folders
+            .insert((connection, folder), folder_loaded(folder, result));
     }
 
     /// Opens the dialog that picks which schemas the tree shows for a
@@ -231,16 +234,16 @@ impl VioletApp {
 /// Picking the schemas a database shows, or the databases a connection
 /// shows.
 pub struct Chooser {
-    kind: TreeFilter,
-    scope: String,
-    all: Vec<String>,
-    picked: BTreeSet<String>,
-    filter: String,
+    pub kind: TreeFilter,
+    pub scope: String,
+    pub all: Vec<String>,
+    pub picked: BTreeSet<String>,
+    pub filter: String,
 }
 
 impl Chooser {
     /// Starts from the names picked before, or all of them.
-    fn new(
+    pub fn new(
         kind: TreeFilter,
         scope: String,
         all: Vec<String>,
@@ -254,6 +257,32 @@ impl Chooser {
             picked,
             filter: String::new(),
         }
+    }
+
+    /// The title, what is picked, and the button that hides the server's own.
+    pub fn wording(&self) -> (&'static str, &'static str, &'static str) {
+        match self.kind {
+            TreeFilter::Schemas => ("Schemas to show", "schemas", "Hide system schemas"),
+            TreeFilter::Databases => ("Databases to show", "databases", "Hide system databases"),
+        }
+    }
+
+    /// The names the filter box leaves.
+    pub fn shown(&self) -> impl Iterator<Item = &String> {
+        let filter = self.filter.trim().to_lowercase();
+        self.all
+            .iter()
+            .filter(move |name| filter.is_empty() || name.to_lowercase().contains(&filter))
+    }
+
+    pub fn hide_system(&mut self) {
+        self.picked.retain(|name| !is_system_name(name));
+    }
+
+    /// The choice to keep: all of them means none at all, so that ones
+    /// created later show too.
+    pub fn choice(&self) -> Option<BTreeSet<String>> {
+        (self.picked.len() != self.all.len()).then(|| self.picked.clone())
     }
 }
 
@@ -275,10 +304,7 @@ fn is_system_name(name: &str) -> bool {
 /// Shows the dialog. Returns whether it is still open.
 pub fn show_chooser(ctx: &egui::Context, chooser: &mut Chooser, actions: &mut Vec<Action>) -> bool {
     let palette = Palette::current(ctx);
-    let (title, noun, hide) = match chooser.kind {
-        TreeFilter::Schemas => ("Schemas to show", "schemas", "Hide system schemas"),
-        TreeFilter::Databases => ("Databases to show", "databases", "Hide system databases"),
-    };
+    let (title, noun, hide) = chooser.wording();
     let mut open = true;
     let modal = egui::Modal::new(egui::Id::new("tree-chooser"))
         .frame(super::edit_flow::frame(&palette))
@@ -307,19 +333,16 @@ pub fn show_chooser(ctx: &egui::Context, chooser: &mut Chooser, actions: &mut Ve
                     chooser.picked.clear();
                 }
                 if widgets::button(ui, Tone::Ghost, None, hide).clicked() {
-                    chooser.picked.retain(|name| !is_system_name(name));
+                    chooser.hide_system();
                 }
             });
-            let filter = chooser.filter.trim().to_lowercase();
+            let shown: Vec<String> = chooser.shown().cloned().collect();
             egui::ScrollArea::vertical()
                 .max_height(320.0)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
-                    for name in &chooser.all {
-                        if !filter.is_empty() && !name.to_lowercase().contains(&filter) {
-                            continue;
-                        }
+                    for name in &shown {
                         let mut on = chooser.picked.contains(name);
                         if widgets::checkbox(ui, &mut on, name).changed() {
                             if on {
@@ -340,8 +363,7 @@ pub fn show_chooser(ctx: &egui::Context, chooser: &mut Chooser, actions: &mut Ve
                         .inner
                         .on_disabled_hover_text(format!("Pick at least one of the {noun}"));
                     if save.clicked() {
-                        let all = chooser.picked.len() == chooser.all.len();
-                        let picked = (!all).then(|| chooser.picked.clone());
+                        let picked = chooser.choice();
                         actions.push(Action::SetTreeFilter(
                             chooser.kind,
                             chooser.scope.clone(),

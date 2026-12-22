@@ -16,9 +16,10 @@ use violet_app::tasks::TaskSummary;
 use violet_app::{Event, TaskId};
 use violet_core::{ConnectionId, DriverId, ErrorKind, ObjectRef, Secret, TaskKind};
 
-use super::{ComponentSize, Link, Shell, Toast, Variant, error_toast};
+use super::{ComponentSize, Link, Shell, Toast, Variant, answer_picker, error_toast};
 use crate::ui::providers::format_size;
 use crate::ui::tasks::{DEFAULT_NAME, TaskDialog, reveal};
+use crate::ui::workspace::format_duration;
 
 /// Lines of a task's output kept.
 const LOG_LINES: usize = 5_000;
@@ -39,7 +40,7 @@ pub struct TaskRun {
 }
 
 impl TaskRun {
-    fn running(&self) -> bool {
+    pub(super) fn running(&self) -> bool {
         self.result.is_none()
     }
 }
@@ -350,8 +351,7 @@ impl Shell {
                 self.prune_runs();
                 // A restore changed the catalog the tree shows, even one that
                 // stopped or failed partway.
-                if kind == TaskKind::Restore
-                    && matches!(self.link(connection), Link::Online { .. })
+                if kind == TaskKind::Restore && matches!(self.link(connection), Link::Online { .. })
                 {
                     self.refresh_connection(connection);
                 }
@@ -509,21 +509,25 @@ impl Shell {
                 let folder = FileField::new("task-folder", &ui.folder, |shell: &mut Self| {
                     &mut shell.task_ui.folder
                 })
+                .folder()
                 .placeholder("Folder the backup goes to")
                 .button_label("Choose…")
                 .on_browse(|shell: &mut Self, cx| {
                     let start = PathBuf::from(shell.task_ui.folder.text().trim());
-                    let mut picker = rfd::FileDialog::new().set_title("Choose a folder");
+                    let mut picker = rfd::AsyncFileDialog::new().set_title("Choose a folder");
                     if start.is_dir() {
                         picker = picker.set_directory(start);
                     }
-                    if let Some(path) = picker.pick_folder() {
-                        shell
-                            .task_ui
-                            .folder
-                            .set_text(path.to_string_lossy().into_owned());
-                    }
-                    cx.notify();
+                    let reply = cx.responder(|shell: &mut Self, path: Option<PathBuf>, cx| {
+                        if let Some(path) = path {
+                            shell
+                                .task_ui
+                                .folder
+                                .set_text(path.to_string_lossy().into_owned());
+                            cx.notify();
+                        }
+                    });
+                    answer_picker(picker.pick_folder(), reply);
                 })
                 .render(cx);
                 let file = Input::new("task-name", &ui.name, |shell: &mut Self| {
@@ -557,18 +561,20 @@ impl Shell {
                 })
                 .placeholder("File or folder to restore")
                 .button_label("Choose…")
-                .on_browse(move |shell: &mut Self, cx| {
-                    let picked = rfd::FileDialog::new()
-                        .set_title("Choose what to restore")
-                        .pick_file();
-                    if let Some(path) = picked {
-                        shell
-                            .task_ui
-                            .input
-                            .set_text(path.to_string_lossy().into_owned());
-                        shell.services.backend.inspect_input(driver.clone(), path);
-                    }
-                    cx.notify();
+                .on_browse(move |_: &mut Self, cx| {
+                    let driver = driver.clone();
+                    let reply = cx.responder(move |shell: &mut Self, path: Option<PathBuf>, cx| {
+                        if let Some(path) = path {
+                            shell
+                                .task_ui
+                                .input
+                                .set_text(path.to_string_lossy().into_owned());
+                            shell.services.backend.inspect_input(driver, path);
+                            cx.notify();
+                        }
+                    });
+                    let picker = rfd::AsyncFileDialog::new().set_title("Choose what to restore");
+                    answer_picker(picker.pick_file(), reply);
                 })
                 .render(cx);
                 form = form.field(
@@ -688,7 +694,7 @@ impl Shell {
             let (status, color) = match &run.result {
                 None => (String::new(), theme.muted_foreground),
                 Some(Ok(summary)) => (
-                    format!("Done in {} ms", summary.elapsed.as_millis()),
+                    format!("Done in {}", format_duration(summary.elapsed)),
                     theme.success,
                 ),
                 Some(Err(message)) => (message.clone(), theme.destructive),
@@ -713,16 +719,17 @@ impl Shell {
                     .render(cx)
             };
             let timing: Element<Self> = if run.running() {
-                RunTimer::new(&run.timer).size(11.0).render(cx)
+                RunTimer::new(&run.timer)
+                    .format(format_duration)
+                    .size(11.0)
+                    .render(cx)
             } else {
-                div()
-                    .max_w(140.0)
-                    .child(
-                        text(status)
-                            .text_size(11.0)
-                            .text_color(color)
-                            .whitespace_nowrap(),
-                    )
+                div().max_w(140.0).child(
+                    text(status)
+                        .text_size(11.0)
+                        .text_color(color)
+                        .whitespace_nowrap(),
+                )
             };
             let glyph = match run.kind {
                 TaskKind::Backup => "archive",
