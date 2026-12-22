@@ -248,6 +248,9 @@ linguagem está em `ui/assist.rs`, usado pelas duas interfaces.
 - **Sem foco pelo `render` nem por quem não tem `EventCx`**: para uma aba nova receber o cursor, o app
   marca o pedido, acorda pela `Mailbox` e foca no evento.
 
-### Falta portar
+## Realce por linguagem
 
-- Realce de Redis e MongoDB: o editor ainda usa o léxico de SQL nas três linguagens.
+Em `gpui/lexers.rs`. O trait `Highlighter` bastou; o `Language` do crate serve de base para o MongoDB.
+
+- **`Language` não distingue `obj.palavra` de uma palavra-chave** nem marca `$operador`: o app corrige as
+  fichas depois.

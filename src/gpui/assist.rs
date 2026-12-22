@@ -317,9 +317,25 @@ impl Shell {
     /// Loads what the list on show lacks, makes it again as that arrives,
     /// and reads the active text for problems once it stands still.
     pub(super) fn assist_step(&mut self) {
+        self.follow_language();
         self.refresh_list();
         self.find_problems();
         self.find_hints();
+    }
+
+    /// Has the active editor read the language of its connection, which may
+    /// have changed or only now be known.
+    fn follow_language(&mut self) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let language = self.tab_language(tab);
+        if tab.language != language {
+            let tab = &mut self.tabs[self.active];
+            tab.language = language;
+            let editor = std::mem::take(&mut tab.editor);
+            tab.editor = super::lexers::apply(editor, language);
+        }
     }
 
     fn refresh_list(&mut self) {

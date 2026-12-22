@@ -1116,3 +1116,84 @@ fn a_new_tab_takes_the_cursor() {
     shell.connection.open = true;
     assert!(shell.editor_to_focus().is_none());
 }
+
+/// A driver that never connects, for what it says of itself.
+struct Speaks(violet_core::Language);
+
+type Connecting<'a> = std::pin::Pin<
+    Box<dyn Future<Output = violet_core::Result<Box<dyn violet_core::Session>>> + Send + 'a>,
+>;
+
+impl violet_core::Driver for Speaks {
+    fn info(&self) -> violet_core::DriverInfo {
+        violet_core::DriverInfo {
+            id: violet_core::DriverId::new("spoken"),
+            name: "Spoken".into(),
+            default_port: 1,
+            default_database: String::new(),
+            default_user: String::new(),
+            capabilities: violet_core::Capabilities {
+                databases: false,
+                schemas: true,
+                cancel: false,
+                tls: false,
+            },
+            dialect: violet_core::SqlDialect::ANSI,
+            language: self.0,
+            user: violet_core::Login::Optional,
+            password: violet_core::Login::Optional,
+            schema_label: String::new(),
+        }
+    }
+
+    fn connect<'a: 'f, 'b: 'f, 'c: 'f, 'f>(
+        &'a self,
+        _: &'b ConnectionProfile,
+        _: &'c violet_core::Credentials,
+    ) -> Connecting<'f>
+    where
+        Self: 'f,
+    {
+        Box::pin(async { Err(DbError::new(ErrorKind::Query, "it never connects")) })
+    }
+}
+
+#[test]
+fn the_editor_reads_its_connections_language() {
+    use violet_core::Language;
+    let mut fixture = fixture();
+    let shell = &mut fixture.shell;
+    let speak = |shell: &Shell, language| {
+        let driver = Arc::new(Speaks(language));
+        shell.services.backend.registry().add(driver);
+    };
+    let mut other = ConnectionProfile::new(violet_core::DriverId::new("spoken"), 1);
+    other.name = "Cache".into();
+    let spoken = other.id;
+    shell.services.profiles.upsert(other, None).expect("saved");
+
+    shell.open_tab(Some(spoken), "GET user:1");
+    let active = shell.active;
+    shell.tabs[active].editor.set_caret(3, false);
+    let first = |shell: &Shell| shell.tabs[active].editor.snapshot().tokens()[0].kind;
+    use higanbana_gpui::code::TokenKind::{Identifier, Keyword};
+    // Its driver is not installed yet: read as SQL until it is.
+    draw(shell);
+    assert_eq!(shell.tabs[active].language, Language::Sql);
+    assert_eq!(first(shell), Identifier);
+    speak(shell, Language::Redis);
+    draw(shell);
+    assert_eq!(shell.tabs[active].language, Language::Redis);
+    assert_eq!(first(shell), Keyword);
+    // The text and the cursor stay as they were.
+    assert_eq!(shell.tabs[active].editor.text(), "GET user:1");
+    assert_eq!(shell.tabs[active].editor.caret(), 3);
+
+    speak(shell, Language::Mongodb);
+    draw(shell);
+    assert_eq!(shell.tabs[active].language, Language::Mongodb);
+    // Another connection, another language.
+    shell.tabs[active].connection = Some(fixture.id);
+    draw(shell);
+    assert_eq!(shell.tabs[active].language, Language::Sql);
+}

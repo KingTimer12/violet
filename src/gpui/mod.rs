@@ -11,6 +11,7 @@ mod grid;
 mod health;
 mod icons;
 mod keys;
+mod lexers;
 mod plan;
 mod revisions;
 mod run;
@@ -27,7 +28,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use higanbana_gpui::code::{CodeEditorState, Language as Lexer};
+use higanbana_gpui::code::CodeEditorState;
 use higanbana_gpui::components::{
     Button, CodeEditor, DocTab, DocTabsState, DocumentTabs, Component, ComponentSize, ContextMenu, DataGridState, DropdownMenu, IconButton, MenuItem,
     MenuState, NodeId, Panel, PanelSize, Selection, Splitter, SplitterState, Toast, Toaster,
@@ -116,6 +117,9 @@ struct Tab {
     title: String,
     connection: Option<ConnectionId>,
     editor: CodeEditorState,
+    /// The language the editor colours; its connection's from the first
+    /// frame on.
+    language: violet_core::Language,
     running: Option<RequestId>,
     /// What the last run sent, and the text it came from: its byte offset in
     /// the editor and what it held.
@@ -148,12 +152,11 @@ impl Tab {
             id,
             title,
             connection,
-            editor: CodeEditorState::with_text(sql)
-                .language(Lexer::sql())
-                .placeholder(format!(
-                    "-- Write SQL, then {} to run, ⌃Space completes",
-                    keys::hint(Command::RunStatement)
-                )),
+            editor: lexers::apply(
+                CodeEditorState::with_text(sql),
+                violet_core::Language::Sql,
+            ),
+            language: violet_core::Language::Sql,
             running: None,
             sent: String::new(),
             origin: (0, String::new()),
