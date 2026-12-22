@@ -1253,7 +1253,10 @@ impl View for Shell {
                 .syntax(syntax)
                 .font_size(13.0)
                 .gutter(true)
-                .render(cx);
+                .render(cx)
+                // The editor has no height of its own: without this it is 0 px tall.
+                .flex_1()
+                .min_h(0.0);
                 let toolbar = self.toolbar(cx, tab);
                 let results = self.results(cx, tab);
                 let share = f64::from(self.settings.results_share).clamp(0.1, 0.9) as f32;

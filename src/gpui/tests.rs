@@ -608,3 +608,32 @@ fn an_earlier_version_is_shown_commented_and_restored() {
     assert!(tab.editor.undo());
     assert_eq!(tab.editor.text(), "SELECT 2;\n-- same");
 }
+
+#[test]
+fn a_click_in_the_editor_takes_the_typing() {
+    let mut fixture = fixture();
+    let shell = &mut fixture.shell;
+    let mut tree = draw(shell);
+    let id = shell.tabs[shell.active].id;
+    let editor = higanbana_gpui::ElementId::from(("editor", id as usize));
+    let area = tree.rect(tree.find(editor).expect("an editor"));
+    assert!(
+        area.size.height > 100.0 && area.size.width > 300.0,
+        "{area:?}"
+    );
+
+    let middle = higanbana_gpui::point(
+        area.origin.x + area.size.width / 2.0,
+        area.origin.y + area.size.height / 2.0,
+    );
+    let (button, mods) = (
+        higanbana_gpui::MouseButton::Left,
+        higanbana_gpui::Modifiers::default(),
+    );
+    let mut cx = EventCx::default();
+    tree.mouse_down(middle, button, mods, shell, &mut cx);
+    tree.mouse_up(middle, button, mods, shell, &mut cx);
+    assert_eq!(tree.focused(), Some(editor));
+    assert!(tree.char_input('x', shell, &mut cx));
+    assert_eq!(shell.tabs[shell.active].editor.text(), "x");
+}
