@@ -37,5 +37,10 @@ pub fn set() -> IconSet {
         "archive",
         "archive-restore",
         "activity",
+        "keyboard",
+        "loader",
+        "bot",
+        "sparkles",
+        "save",
     ]
 }

@@ -14,7 +14,7 @@ use super::VioletApp;
 use super::action::Action;
 use super::editor;
 use super::icons::Icon;
-use super::state::{ConnectionCatalog, Link};
+use super::mcp_flow::Workbench as _;
 use super::theme::{self, Palette};
 use super::toasts::Toast;
 use super::widgets::{self, Tone};
@@ -30,6 +30,180 @@ pub enum Mode {
     Explain,
     /// The statement whose run failed, corrected.
     Fix,
+}
+
+/// Said when there is no statement to explain.
+pub const NO_STATEMENT: &str = "Put the cursor in a statement to explain";
+
+/// Said when the statement stays here.
+pub const SECRET: (&str, &str) = (
+    "Not sent to the AI",
+    "The statement sets a password or a secret.",
+);
+
+/// A run that failed, to fix.
+pub struct Failure<'a> {
+    pub error: &'a violet_core::DbError,
+    /// The user's text as it ran, and its byte offset in the editor.
+    pub original: String,
+    pub offset: usize,
+    /// Characters Violet sent before it.
+    pub shift: usize,
+}
+
+/// What a request is about.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Subject {
+    pub task: Task,
+    /// The statement the task is about, as sent.
+    pub statement: Option<String>,
+    /// Where a fix goes: the editor's range and the text it held.
+    pub target: Option<(Range<usize>, String)>,
+}
+
+/// Why there is nothing to send.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Unsent {
+    NoFailure,
+    NoStatement,
+    /// The statement sets a password.
+    Secret,
+}
+
+/// What `mode` asks about in an editor holding `sql`.
+pub fn subject(
+    mode: Mode,
+    language: Language,
+    sql: &str,
+    selection: Range<usize>,
+    failure: Option<Failure<'_>>,
+) -> Result<Subject, Unsent> {
+    let selection = selection.start.min(sql.len())..selection.end.min(sql.len());
+    let subject = match mode {
+        Mode::Write => {
+            let selected = sql[selection].trim();
+            Subject {
+                task: Task::Write,
+                statement: (!selected.is_empty())
+                    .then(|| crate::lang::redact_secrets(language, selected)),
+                target: None,
+            }
+        }
+        Mode::Explain => {
+            let range = if selection.is_empty() {
+                crate::lang::statement_at(language, sql, selection.start)
+            } else {
+                Some(selection)
+            };
+            let statement = range
+                .and_then(|range| sql.get(range))
+                .map(str::trim)
+                .filter(|statement| !statement.is_empty())
+                .ok_or(Unsent::NoStatement)?;
+            Subject {
+                task: Task::Explain,
+                statement: Some(statement.to_owned()),
+                target: None,
+            }
+        }
+        Mode::Fix => {
+            let Failure {
+                error,
+                original,
+                offset,
+                shift,
+            } = failure.ok_or(Unsent::NoFailure)?;
+            let range = offset..offset + original.len();
+            let target = (sql.get(range.clone()) == Some(original.as_str()))
+                .then(|| (range, original.clone()));
+            // The detail stays here: servers put row values in it, such as
+            // `Key (email)=(a@b.c) already exists` or `Failing row
+            // contains (…)`, and no row leaves without the user's say.
+            let mut why = error.message.clone();
+            if let Some(hint) = &error.hint {
+                why.push_str(&format!("\nHint: {hint}"));
+            }
+            if let Some(code) = &error.code {
+                why.push_str(&format!("\nCode: {code}"));
+            }
+            if let Some(position) = error.position {
+                let at = (position as usize).saturating_sub(shift);
+                why.push_str(&format!("\nAt character {at} of the statement."));
+            }
+            Subject {
+                task: Task::Fix(why),
+                statement: Some(original.trim().to_owned()),
+                target,
+            }
+        }
+    };
+    // Explaining or fixing sends the statement as it is: one that sets a
+    // password stays here.
+    if mode != Mode::Write
+        && subject
+            .statement
+            .as_deref()
+            .is_some_and(|statement| crate::lang::sets_secret(language, statement))
+    {
+        return Err(Unsent::Secret);
+    }
+    Ok(subject)
+}
+
+/// `sql` with the answer in it, selected: over the statement it fixes while
+/// that is unchanged, else in place of the selection or on lines of its own
+/// at the cursor.
+pub fn place_answer(
+    sql: &str,
+    selection: Range<usize>,
+    target: Option<&(Range<usize>, String)>,
+    language: Language,
+    answer: &str,
+) -> crate::editing::Edited {
+    let mut block = answer.trim().to_owned();
+    if let Some((range, original)) = target
+        && sql.get(range.clone()) == Some(original.as_str())
+    {
+        if language == Language::Sql {
+            block = ai::keep_leading_comments(original, &block);
+        }
+        if original.trim_end().ends_with(';') && !block.ends_with(';') {
+            block.push(';');
+        }
+        return crate::editing::Edited {
+            text: format!("{}{block}{}", &sql[..range.start], &sql[range.end..]),
+            selection: range.start..range.start + block.len(),
+        };
+    }
+    let range = selection.start.min(sql.len())..selection.end.min(sql.len());
+    if language == Language::Sql && !block.ends_with(';') {
+        block.push(';');
+    }
+    let mut start = range.start;
+    let mut text = sql[..range.start].to_owned();
+    if range.is_empty() && !text.is_empty() && !text.ends_with('\n') {
+        text.push_str("\n\n");
+        start = text.len();
+    }
+    text.push_str(&block);
+    let end = text.len();
+    if range.is_empty() && !sql[range.end..].starts_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&sql[range.end..]);
+    crate::editing::Edited {
+        text,
+        selection: start..end,
+    }
+}
+
+/// What a language is called to a model.
+pub fn language_name(language: Language) -> &'static str {
+    match language {
+        Language::Sql => "SQL",
+        Language::Redis => "Redis commands",
+        Language::Mongodb => "MongoDB queries",
+    }
 }
 
 /// The Ask AI dialog, for an editor tab.
@@ -65,22 +239,22 @@ enum State {
 }
 
 /// What the dialog shows about the schema it would send.
-struct SchemaStatus {
+pub struct SchemaStatus {
     /// The connection's name; `None` without one.
-    connection: Option<String>,
-    online: bool,
-    described: usize,
-    relations: usize,
-    loading: bool,
+    pub connection: Option<String>,
+    pub online: bool,
+    pub described: usize,
+    pub relations: usize,
+    pub loading: bool,
 }
 
-fn has_key(provider: Provider) -> bool {
+pub fn has_key(provider: Provider) -> bool {
     KeyringApiKeys
         .get(provider.key_name())
         .is_ok_and(|key| key.is_some_and(|key| !key.is_empty()))
 }
 
-fn index(provider: Provider) -> usize {
+pub fn index(provider: Provider) -> usize {
     match provider {
         Provider::Anthropic => 0,
         Provider::OpenAi => 1,
@@ -105,73 +279,32 @@ impl VioletApp {
         else {
             return;
         };
-        let selection =
-            tab.selection.start.min(tab.sql.len())..tab.selection.end.min(tab.sql.len());
-        let (task, statement, target) = match mode {
-            Mode::Write => {
-                let selected = tab.sql[selection].trim();
-                let statement =
-                    (!selected.is_empty()).then(|| crate::lang::redact_secrets(language, selected));
-                (Task::Write, statement, None)
+        let failure = match &tab.outcome {
+            Some(Outcome::Failed { error, executed }) => Some(Failure {
+                error,
+                original: executed.sql.chars().skip(executed.shift).collect(),
+                offset: executed.offset,
+                shift: executed.shift,
+            }),
+            _ => None,
+        };
+        let subject = subject(mode, language, &tab.sql, tab.selection.clone(), failure);
+        let Subject {
+            task,
+            statement,
+            target,
+        } = match subject {
+            Ok(subject) => subject,
+            Err(Unsent::NoFailure) => return,
+            Err(Unsent::NoStatement) => {
+                self.toasts.push(ctx, Toast::info(NO_STATEMENT));
+                return;
             }
-            Mode::Explain => {
-                let range = if selection.is_empty() {
-                    crate::lang::statement_at(language, &tab.sql, selection.start)
-                } else {
-                    Some(selection)
-                };
-                let statement = range
-                    .and_then(|range| tab.sql.get(range))
-                    .map(str::trim)
-                    .filter(|statement| !statement.is_empty());
-                let Some(statement) = statement else {
-                    self.toasts
-                        .push(ctx, Toast::info("Put the cursor in a statement to explain"));
-                    return;
-                };
-                (Task::Explain, Some(statement.to_owned()), None)
-            }
-            Mode::Fix => {
-                let Some(Outcome::Failed { error, executed }) = &tab.outcome else {
-                    return;
-                };
-                let original: String = executed.sql.chars().skip(executed.shift).collect();
-                let range = executed.offset..executed.offset + original.len();
-                let target = (tab.sql.get(range.clone()) == Some(original.as_str()))
-                    .then(|| (range, original.clone()));
-                // The detail stays here: servers put row values in it, such as
-                // `Key (email)=(a@b.c) already exists` or `Failing row
-                // contains (…)`, and no row leaves without the user's say.
-                let mut why = error.message.clone();
-                if let Some(hint) = &error.hint {
-                    why.push_str(&format!("\nHint: {hint}"));
-                }
-                if let Some(code) = &error.code {
-                    why.push_str(&format!("\nCode: {code}"));
-                }
-                if let Some(position) = error.position {
-                    let at = (position as usize).saturating_sub(executed.shift);
-                    why.push_str(&format!("\nAt character {at} of the statement."));
-                }
-                (Task::Fix(why), Some(original.trim().to_owned()), target)
+            Err(Unsent::Secret) => {
+                self.toasts.push(ctx, Toast::error(SECRET.0, SECRET.1));
+                return;
             }
         };
-        // Explaining or fixing sends the statement as it is: one that sets a
-        // password stays here.
-        if mode != Mode::Write
-            && statement
-                .as_deref()
-                .is_some_and(|statement| crate::lang::sets_secret(language, statement))
-        {
-            self.toasts.push(
-                ctx,
-                Toast::error(
-                    "Not sent to the AI",
-                    "The statement sets a password or a secret.",
-                ),
-            );
-            return;
-        }
         let keys = Provider::ALL.map(has_key);
         let mut dialog = AiDialog {
             tab: tab_id,
@@ -209,16 +342,7 @@ impl VioletApp {
         let Some(id) = self.workspace.get(tab).and_then(|tab| tab.connection) else {
             return (None, ai::Schema::default());
         };
-        let catalog = ConnectionCatalog {
-            explorer: &self.explorer,
-            id: Some(id),
-        };
-        let schemas = ai::schemas_to_describe(
-            self.search_path(id),
-            crate::completion::Catalog::schemas(&catalog),
-        );
-        let foreign_keys = self.language(id) == Language::Sql;
-        (Some(id), ai::describe(&catalog, &schemas, foreign_keys))
+        (Some(id), self.schema_for_ai(id))
     }
 
     pub(super) fn ai_modal(&mut self, ctx: &egui::Context) {
@@ -286,13 +410,7 @@ impl VioletApp {
         };
         let (connection, schema) = self.ai_schema(tab_id);
         let language = self.tab_language(tab_id);
-        let product = connection.map_or_else(
-            || "a SQL database".to_owned(),
-            |id| match self.explorer.link(id) {
-                Link::Online(server) => server.version.clone(),
-                _ => self.driver_name(id),
-            },
-        );
+        let product = self.product(connection);
         let Some(dialog) = &mut self.ai_dialog else {
             return;
         };
@@ -305,12 +423,7 @@ impl VioletApp {
         }
         let request = ai::Request {
             product,
-            language: match language {
-                Language::Sql => "SQL",
-                Language::Redis => "Redis commands",
-                Language::Mongodb => "MongoDB queries",
-            }
-            .to_owned(),
+            language: language_name(language).to_owned(),
             schema: schema.text,
             task: dialog.task.clone(),
             statement: dialog.statement.clone(),
@@ -353,50 +466,14 @@ impl VioletApp {
         let Some(tab) = self.workspace.get_mut(dialog.tab) else {
             return;
         };
-        if let Some((range, original)) = dialog.target
-            && tab.sql.get(range.clone()) == Some(original.as_str())
-        {
-            let mut block = answer.sql.trim().to_owned();
-            if language == Language::Sql {
-                block = ai::keep_leading_comments(&original, &block);
-            }
-            if original.trim_end().ends_with(';') && !block.ends_with(';') {
-                block.push(';');
-            }
-            let text = format!(
-                "{}{block}{}",
-                &tab.sql[..range.start],
-                &tab.sql[range.end..]
-            );
-            let selection = range.start..range.start + block.len();
-            editor::replace_text(ctx, tab, crate::editing::Edited { text, selection });
-            return;
-        }
-        let range = tab.selection.start.min(tab.sql.len())..tab.selection.end.min(tab.sql.len());
-        let mut block = answer.sql.trim().to_owned();
-        if language == Language::Sql && !block.ends_with(';') {
-            block.push(';');
-        }
-        let mut start = range.start;
-        let mut text = tab.sql[..range.start].to_owned();
-        if range.is_empty() && !text.is_empty() && !text.ends_with('\n') {
-            text.push_str("\n\n");
-            start = text.len();
-        }
-        text.push_str(&block);
-        let end = text.len();
-        if range.is_empty() && !tab.sql[range.end..].starts_with('\n') {
-            text.push('\n');
-        }
-        text.push_str(&tab.sql[range.end..]);
-        editor::replace_text(
-            ctx,
-            tab,
-            crate::editing::Edited {
-                text,
-                selection: start..end,
-            },
+        let edited = place_answer(
+            &tab.sql,
+            tab.selection.clone(),
+            dialog.target.as_ref(),
+            language,
+            &answer.sql,
         );
+        editor::replace_text(ctx, tab, edited);
     }
 
     /// Keeps the provider settings, and the key in the keychain.
@@ -616,7 +693,7 @@ fn show(
 }
 
 /// What goes to the provider, in a sentence.
-fn sent_note(status: &SchemaStatus, task: &Task) -> String {
+pub fn sent_note(status: &SchemaStatus, task: &Task) -> String {
     let request = match task {
         Task::Write => "your request and the selected statement if any",
         Task::Explain => "the statement",

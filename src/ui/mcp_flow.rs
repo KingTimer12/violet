@@ -4,14 +4,14 @@
 //! rows or runs a statement.
 
 use std::fmt::Write as _;
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use violet_core::{ConnectionId, Language};
+use violet_core::{ConnectionId, ConnectionProfile, Language};
 
 use super::VioletApp;
-use super::action::Action;
-use super::state::{ConnectionCatalog, Link};
+use super::state::{ConnectionCatalog, Explorer, Link};
 use crate::completion::{Catalog, Need};
 use crate::mcp::Call;
 
@@ -35,34 +35,121 @@ impl Pending {
 }
 
 /// A tool's answer: done, or waiting for these to load.
-enum Answer {
+pub enum Answer {
     Done(Result<String, String>),
     Loading(ConnectionId, Vec<Need>, String),
 }
 
-impl VioletApp {
-    /// Answers the calls that can be answered; the rest wait for the
-    /// catalog, up to [`WAIT`].
-    pub(super) fn answer_tools(&mut self, pending: Vec<Pending>) -> Vec<Pending> {
-        let mut waiting = Vec::new();
-        for pending in pending {
-            let answer = match self.tool(&pending.call.tool, &pending.call.arguments) {
-                Answer::Done(answer) => answer,
-                Answer::Loading(id, needs, partial) => {
-                    if pending.since.elapsed() < WAIT {
-                        self.actions.push(Action::LoadForCompletion(id, needs));
-                        waiting.push(pending);
-                        continue;
-                    }
-                    Ok(format!(
-                        "{partial}\n(Some of the catalog did not load in time; this is what \
-                         Violet has.)"
-                    ))
+/// The editor in front, as the agent and Ask AI see it.
+pub struct EditorText<'a> {
+    pub title: &'a str,
+    /// Its file, or its title when it has none.
+    pub name: String,
+    pub connection: Option<ConnectionId>,
+    pub sql: &'a str,
+    pub selection: Range<usize>,
+}
+
+/// Answers the calls that can be answered. The rest wait for the catalog,
+/// up to [`WAIT`]: returns them, and what to load for them.
+pub fn answer_tools(
+    bench: &impl Workbench,
+    pending: Vec<Pending>,
+) -> (Vec<Pending>, Vec<(ConnectionId, Vec<Need>)>) {
+    let mut waiting = Vec::new();
+    let mut loads = Vec::new();
+    for pending in pending {
+        let answer = match bench.tool(&pending.call.tool, &pending.call.arguments) {
+            Answer::Done(answer) => answer,
+            Answer::Loading(id, needs, partial) => {
+                if pending.since.elapsed() < WAIT {
+                    loads.push((id, needs));
+                    waiting.push(pending);
+                    continue;
                 }
-            };
-            let _ = pending.call.reply.send(answer);
+                Ok(format!(
+                    "{partial}\n(Some of the catalog did not load in time; this is what \
+                     Violet has.)"
+                ))
+            }
+        };
+        let _ = pending.call.reply.send(answer);
+    }
+    (waiting, loads)
+}
+
+impl Workbench for VioletApp {
+    fn explorer(&self) -> &Explorer {
+        &self.explorer
+    }
+
+    fn profiles(&self) -> &[ConnectionProfile] {
+        self.profiles.all()
+    }
+
+    fn profile_name(&self, id: ConnectionId) -> String {
+        self.profile_name(id)
+    }
+
+    fn driver_name(&self, id: ConnectionId) -> String {
+        self.driver_name(id)
+    }
+
+    fn language(&self, id: ConnectionId) -> Language {
+        self.language(id)
+    }
+
+    fn search_path(&self, id: ConnectionId) -> Vec<String> {
+        self.search_path(id)
+    }
+
+    fn editor(&self) -> Option<EditorText<'_>> {
+        let tab = self.workspace.active().filter(|tab| tab.data().is_none())?;
+        Some(EditorText {
+            title: &tab.title,
+            name: tab
+                .file
+                .as_ref()
+                .map_or_else(|| tab.title.clone(), |file| file.path.display().to_string()),
+            connection: tab.connection,
+            sql: &tab.sql,
+            selection: tab.selection.clone(),
+        })
+    }
+}
+
+/// What an interface knows of its connections and editors, and what the
+/// agent and Ask AI are told from it: names and types, never rows.
+pub trait Workbench {
+    fn explorer(&self) -> &Explorer;
+    fn profiles(&self) -> &[ConnectionProfile];
+    fn profile_name(&self, id: ConnectionId) -> String;
+    /// The name of a connection's driver, such as `PostgreSQL`.
+    fn driver_name(&self, id: ConnectionId) -> String;
+    fn language(&self, id: ConnectionId) -> Language;
+    /// Schemas whose objects need no qualifier on a connection.
+    fn search_path(&self, id: ConnectionId) -> Vec<String>;
+    /// The active SQL editor.
+    fn editor(&self) -> Option<EditorText<'_>>;
+
+    /// The schemas a model is told about, as loaded in the tree.
+    fn schema_for_ai(&self, id: ConnectionId) -> crate::ai::Schema {
+        let catalog = ConnectionCatalog {
+            explorer: self.explorer(),
+            id: Some(id),
+        };
+        let schemas =
+            crate::ai::schemas_to_describe(self.search_path(id), Catalog::schemas(&catalog));
+        crate::ai::describe(&catalog, &schemas, self.language(id) == Language::Sql)
+    }
+
+    /// The server's product and version, or its driver's name.
+    fn product(&self, id: Option<ConnectionId>) -> String {
+        match id.map(|id| (id, self.explorer().link(id))) {
+            None => "a SQL database".to_owned(),
+            Some((_, Link::Online(server))) => server.version.clone(),
+            Some((id, _)) => self.driver_name(id),
         }
-        waiting
     }
 
     fn tool(&self, tool: &str, arguments: &Value) -> Answer {
@@ -93,17 +180,17 @@ impl VioletApp {
     }
 
     fn active_connection(&self) -> Option<ConnectionId> {
-        self.workspace
-            .active()
-            .filter(|tab| tab.data().is_none())
-            .and_then(|tab| tab.connection)
+        self.editor().and_then(|editor| editor.connection)
     }
 
     fn list_connections(&self) -> String {
-        let active = self.active_connection().map(|id| self.profile_of(id));
+        let explorer = self.explorer();
+        let active = self
+            .active_connection()
+            .map(|id| explorer.opened.get(&id).map_or(id, |(parent, _)| *parent));
         let mut text = String::new();
-        for profile in self.profiles.all() {
-            let state = match self.explorer.link(profile.id) {
+        for profile in self.profiles() {
+            let state = match self.explorer().link(profile.id) {
                 Link::Online(server) => format!(
                     "connected: {}, database {}",
                     server.version, server.database
@@ -132,8 +219,7 @@ impl VioletApp {
     fn tool_connection(&self, name: Option<&str>) -> Result<ConnectionId, String> {
         let id = match name {
             Some(name) => self
-                .profiles
-                .all()
+                .profiles()
                 .iter()
                 .find(|profile| profile.name.eq_ignore_ascii_case(name))
                 .map(|profile| profile.id)
@@ -144,7 +230,7 @@ impl VioletApp {
                 .active_connection()
                 .ok_or("The active editor has no connection; name one from list_connections.")?,
         };
-        if self.explorer.link(id).is_online() {
+        if self.explorer().link(id).is_online() {
             Ok(id)
         } else {
             Err(format!(
@@ -157,7 +243,7 @@ impl VioletApp {
 
     fn describe_schema_tool(&self, id: ConnectionId, schema: Option<&str>) -> Answer {
         let catalog = ConnectionCatalog {
-            explorer: &self.explorer,
+            explorer: self.explorer(),
             id: Some(id),
         };
         let all = catalog.schemas();
@@ -175,14 +261,7 @@ impl VioletApp {
             None => crate::ai::schemas_to_describe(self.search_path(id), all),
         };
         let described = crate::ai::describe(&catalog, &schemas, self.language(id) == Language::Sql);
-        let mut text = format!(
-            "{} ({})\n",
-            self.profile_name(id),
-            match self.explorer.link(id) {
-                Link::Online(server) => server.version.clone(),
-                _ => self.driver_name(id),
-            }
-        );
+        let mut text = format!("{} ({})\n", self.profile_name(id), self.product(Some(id)));
         if !all.is_empty() {
             let _ = writeln!(text, "All schemas: {}", all.join(", "));
         }
@@ -196,14 +275,12 @@ impl VioletApp {
 
     fn describe_table_tool(&self, id: ConnectionId, schema: Option<&str>, table: &str) -> Answer {
         let catalog = ConnectionCatalog {
-            explorer: &self.explorer,
+            explorer: self.explorer(),
             id: Some(id),
         };
         let schemas = match schema {
             Some(schema) => vec![schema.to_owned()],
-            None => {
-                crate::ai::schemas_to_describe(self.search_path(id), catalog.schemas())
-            }
+            None => crate::ai::schemas_to_describe(self.search_path(id), catalog.schemas()),
         };
         // The table, in the first schema that has it.
         let mut needs = Vec::new();
@@ -291,24 +368,20 @@ impl VioletApp {
 
     /// The active editor for the agent: its text and selection, with
     /// passwords hidden, and its connection.
-    pub(super) fn editor_for_agent(&self) -> Result<String, String> {
-        let tab = self
-            .workspace
-            .active()
-            .filter(|tab| tab.data().is_none())
-            .ok_or("No SQL editor is open.")?;
+    fn editor_for_agent(&self) -> Result<String, String> {
+        let tab = self.editor().ok_or("No SQL editor is open.")?;
         let language = tab.connection.map_or(Language::Sql, |id| self.language(id));
         let mut text = format!("Editor \"{}\"", tab.title);
         match tab.connection {
             Some(id) => {
                 let _ = write!(text, " on the connection \"{}\"", self.profile_name(id));
-                if let Link::Online(server) = self.explorer.link(id) {
+                if let Link::Online(server) = self.explorer().link(id) {
                     let _ = write!(text, " ({}, database {})", server.version, server.database);
                 }
             }
             None => text.push_str(" with no connection"),
         }
-        let body = crate::lang::redact_secrets(language, &tab.sql);
+        let body = crate::lang::redact_secrets(language, tab.sql);
         let _ = write!(text, ":\n```\n{body}\n```\n");
         if let Some(selected) = tab
             .sql

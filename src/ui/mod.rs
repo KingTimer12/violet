@@ -2,11 +2,11 @@
 //! turns what the user does into [`action::Action`]s, and applies them
 //! against the application layer.
 
-mod action;
-mod agent_flow;
-mod ai_flow;
+pub(crate) mod action;
+pub(crate) mod agent_flow;
+pub(crate) mod ai_flow;
 mod backup_flow;
-mod catalog_flow;
+pub(crate) mod catalog_flow;
 mod cells;
 mod chrome;
 mod connection_form;
@@ -18,26 +18,26 @@ mod edit_flow;
 mod editor;
 mod export_flow;
 mod fonts;
-mod health_flow;
+pub(crate) mod health_flow;
 mod hints_flow;
 mod history;
 pub mod icons;
 mod key_flow;
-mod keys_flow;
-mod mcp_flow;
+pub(crate) mod keys_flow;
+pub(crate) mod mcp_flow;
 mod metrics_flow;
-mod plan_view;
+pub(crate) mod plan_view;
 mod project_flow;
 pub(crate) mod providers;
 mod reference;
 mod rename_flow;
 mod results;
-mod revisions_flow;
-mod script_flow;
+pub(crate) mod revisions_flow;
+pub(crate) mod script_flow;
 mod selection;
-mod shortcuts;
+pub(crate) mod shortcuts;
 mod sidebar;
-mod state;
+pub(crate) mod state;
 mod stats_flow;
 mod task_flow;
 pub(crate) mod tasks;
@@ -46,7 +46,7 @@ mod toasts;
 mod transaction_flow;
 mod vault_flow;
 mod widgets;
-mod workspace;
+pub(crate) mod workspace;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -226,7 +226,7 @@ pub struct VioletApp {
 
 /// An analyzed write that failed halfway left its transaction, or the
 /// savepoint it ran in, open: closes it.
-fn undo_explain(backend: &violet_app::Backend, connection: ConnectionId, sent: &str) {
+pub(crate) fn undo_explain(backend: &violet_app::Backend, connection: ConnectionId, sent: &str) {
     let undo =
         if sent.starts_with("BEGIN;\nEXPLAIN") || sent.starts_with("START TRANSACTION;\nEXPLAIN") {
             "ROLLBACK"
@@ -248,7 +248,7 @@ fn undo_explain(backend: &violet_app::Backend, connection: ConnectionId, sent: &
     );
 }
 
-fn connection_name(
+pub(crate) fn connection_name(
     profiles: &ProfileService,
     explorer: &Explorer,
     id: ConnectionId,
@@ -264,7 +264,7 @@ fn connection_name(
 /// The profile a session opens with: a saved connection's, or for another
 /// of its databases, the connection's on that database. Its id stays the
 /// connection's, where the password is kept.
-fn session_profile(
+pub(crate) fn session_profile(
     profiles: &ProfileService,
     explorer: &Explorer,
     id: ConnectionId,

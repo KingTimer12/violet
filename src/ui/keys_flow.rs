@@ -20,7 +20,7 @@ pub struct KeysDialog {
 }
 
 /// Shortcuts the text fields and the grid keep for themselves.
-fn reserved(shortcut: KeyboardShortcut) -> bool {
+pub fn reserved(shortcut: KeyboardShortcut) -> bool {
     let modifiers = shortcut.modifiers;
     modifiers.command
         && !modifiers.alt

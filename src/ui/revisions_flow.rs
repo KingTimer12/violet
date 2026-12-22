@@ -3,8 +3,10 @@
 //! the editor.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use egui::{Align2, CornerRadius, RichText, ScrollArea, Sense, Stroke, Vec2};
+use violet_core::QueryOutput;
 use violet_storage::{Performance, PlanSummary, Revision, RevisionNote, RunSummary};
 
 use super::VioletApp;
@@ -13,7 +15,7 @@ use super::icons::Icon;
 use super::theme::{self, Palette};
 use super::toasts::Toast;
 use super::widgets::{self, Tone};
-use super::workspace::{Outcome, QueryTab, TabKind};
+use super::workspace::{Outcome, PlanRun, QueryTab, TabKind};
 
 /// The most lines compared line by line; past it the whole text counts as
 /// changed.
@@ -44,37 +46,37 @@ pub struct History {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum View {
+pub(crate) enum View {
     Changes,
     Full,
 }
 
 /// A saved version, compared with the script as it is now.
-struct Version {
-    revision: Revision,
+pub(crate) struct Version {
+    pub revision: Revision,
     /// The comment, and how the script ran when it was saved.
-    note: RevisionNote,
-    added: usize,
-    removed: usize,
+    pub note: RevisionNote,
+    pub added: usize,
+    pub removed: usize,
     /// Only what changed, with a little around it.
-    changes: Vec<Row>,
-    full: Vec<Row>,
+    pub changes: Vec<Row>,
+    pub full: Vec<Row>,
     /// The longest line, in characters.
-    widest: usize,
+    pub widest: usize,
     /// The day it was saved: `Today`, `Yesterday` or a date.
-    day: String,
+    pub day: String,
     /// The time of day, to the second.
-    time: String,
+    pub time: String,
 }
 
-enum Row {
+pub(crate) enum Row {
     Line(Change, String),
     /// Unchanged lines left out.
     Gap(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Change {
+pub(crate) enum Change {
     Same,
     Removed,
     Added,
@@ -83,16 +85,6 @@ enum Change {
 impl VioletApp {
     /// Opens the history of the script at `path`.
     pub(super) fn show_script_history(&mut self, ctx: &egui::Context, path: PathBuf) {
-        let revisions = match self.scripts.revisions(&path) {
-            Ok(revisions) => revisions,
-            Err(error) => {
-                self.toasts.push(
-                    ctx,
-                    Toast::error("Could not read the history", error.to_string()),
-                );
-                return;
-            }
-        };
         // The editor's text when it is open, else the file's.
         let current = self
             .workspace
@@ -101,22 +93,18 @@ impl VioletApp {
             .map(|tab| tab.sql.clone())
             .or_else(|| violet_storage::scripts::read(&path).ok())
             .unwrap_or_default();
-        let now = jiff::Zoned::now();
-        let versions: Vec<Version> = revisions
-            .into_iter()
-            .filter_map(|revision| {
-                let text = self.scripts.read_revision(&path, revision.id).ok()?;
-                let note = self.scripts.revision_note(&path, revision.id);
-                Some(Version::new(revision, note, &text, &current, &now))
-            })
-            .collect();
+        let versions = match versions_of(&self.scripts, &path, &current) {
+            Ok(versions) => versions,
+            Err(error) => {
+                self.toasts.push(
+                    ctx,
+                    Toast::error("Could not read the history", error.to_string()),
+                );
+                return;
+            }
+        };
         let name = super::script_flow::script_title(&self.scripts, &path);
-        // The newest save is often the script as it is: start on the
-        // first one that shows something.
-        let selected = versions
-            .iter()
-            .position(|version| version.added + version.removed > 0)
-            .unwrap_or(0);
+        let selected = first_changed(&versions);
         self.script_history = Some(History {
             path,
             name,
@@ -161,6 +149,34 @@ impl VioletApp {
             Toast::success("Version restored. Save the script to keep it."),
         );
     }
+}
+
+/// The saved versions of the script at `path`, newest first, each compared
+/// with `current`, the script as it is now.
+pub(crate) fn versions_of(
+    store: &violet_storage::ScriptStore,
+    path: &std::path::Path,
+    current: &str,
+) -> violet_core::Result<Vec<Version>> {
+    let now = jiff::Zoned::now();
+    Ok(store
+        .revisions(path)?
+        .into_iter()
+        .filter_map(|revision| {
+            let text = store.read_revision(path, revision.id).ok()?;
+            let note = store.revision_note(path, revision.id);
+            Some(Version::new(revision, note, &text, current, &now))
+        })
+        .collect())
+}
+
+/// The version to start on. The newest save is often the script as it is:
+/// the first one that shows something.
+pub(crate) fn first_changed(versions: &[Version]) -> usize {
+    versions
+        .iter()
+        .position(|version| version.added + version.removed > 0)
+        .unwrap_or(0)
 }
 
 impl Version {
@@ -612,7 +628,7 @@ fn footer(
 
 /// The line under a version's time in the list: its comment, else how
 /// the script ran. `true` for a comment.
-fn second_line(note: &RevisionNote) -> Option<(String, bool)> {
+pub(crate) fn second_line(note: &RevisionNote) -> Option<(String, bool)> {
     if let Some(first) = note.comment.lines().find(|line| !line.trim().is_empty()) {
         return Some((first.trim().to_owned(), true));
     }
@@ -628,7 +644,7 @@ fn second_line(note: &RevisionNote) -> Option<(String, bool)> {
 }
 
 /// `0.8 ms`, `42 ms`, `1.25 s`.
-fn format_ms(ms: f64) -> String {
+pub(crate) fn format_ms(ms: f64) -> String {
     if ms >= 1000.0 {
         format!("{:.2} s", ms / 1000.0)
     } else if ms >= 10.0 {
@@ -735,7 +751,7 @@ fn performance_card(ui: &mut egui::Ui, palette: &Palette, performance: Option<&P
 }
 
 /// A statement on one line.
-fn statement_line(statement: &str) -> String {
+pub(crate) fn statement_line(statement: &str) -> String {
     statement.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -744,33 +760,46 @@ fn statement_line(statement: &str) -> String {
 pub(super) fn performance_of(tab: &QueryTab) -> Option<Performance> {
     let (executed, _) = tab.last_run.as_ref()?;
     let ran: String = executed.sql.chars().skip(executed.shift).collect();
-    let ran = ran.trim();
-    if ran.is_empty() || !tab.sql.contains(ran) {
-        return None;
-    }
-    let explain = crate::plan::is_explain(&executed.sql);
     let run = match &tab.outcome {
-        Some(Outcome::Done { output }) => Some(RunSummary {
-            statement: shorten(ran),
-            elapsed_ms: output.elapsed.as_secs_f64() * 1000.0,
-            rows: if explain {
-                None
-            } else {
-                output.sets.first().map(|set| {
-                    if set.rows.is_empty() {
-                        set.affected.unwrap_or(0)
-                    } else {
-                        set.rows.len() as u64
-                    }
-                })
-            },
-        }),
+        Some(Outcome::Done { output }) => Some((
+            output.elapsed,
+            row_count(output).filter(|_| !crate::plan::is_explain(&executed.sql)),
+        )),
         _ => None,
     };
-    let plan = tab
-        .plan_runs
-        .last()
-        .map(|run| summarize_plan(&run.sql, &run.plan));
+    performance(&tab.sql, &ran, run, tab.plan_runs.last())
+}
+
+/// The rows a run returned or changed.
+pub(crate) fn row_count(output: &QueryOutput) -> Option<u64> {
+    output.sets.first().map(|set| {
+        if set.rows.is_empty() {
+            set.affected.unwrap_or(0)
+        } else {
+            set.rows.len() as u64
+        }
+    })
+}
+
+/// How `script` ran: `ran`, the text sent last, with its time and rows when
+/// it finished, and the last plan. `None` once the script no longer holds
+/// what ran.
+pub(crate) fn performance(
+    script: &str,
+    ran: &str,
+    run: Option<(Duration, Option<u64>)>,
+    plan: Option<&PlanRun>,
+) -> Option<Performance> {
+    let ran = ran.trim();
+    if ran.is_empty() || !script.contains(ran) {
+        return None;
+    }
+    let run = run.map(|(elapsed, rows)| RunSummary {
+        statement: shorten(ran),
+        elapsed_ms: elapsed.as_secs_f64() * 1000.0,
+        rows,
+    });
+    let plan = plan.map(|run| summarize_plan(&run.sql, &run.plan));
     (run.is_some() || plan.is_some()).then_some(Performance { run, plan })
 }
 

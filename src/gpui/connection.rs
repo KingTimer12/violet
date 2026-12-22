@@ -15,7 +15,7 @@ use violet_core::{
     is_loopback,
 };
 
-use super::{ConnectionNode, Link, Shell, error_toast};
+use super::{Link, Shell, error_toast};
 
 /// File extensions SQLite databases go by.
 const DATABASE_FILES: [&str; 5] = ["db", "sqlite", "sqlite3", "db3", "s3db"];
@@ -352,11 +352,14 @@ impl Shell {
         let reconnect = matches!(self.link(id), Link::Online { .. } | Link::Connecting);
         match self.services.profiles.upsert(profile, password.as_ref()) {
             Ok(()) => {
+                // Its other databases were open on the old settings.
+                self.disconnect_opened(id);
                 self.connection = ConnectionDialog::default();
                 self.selected = Some(id);
                 if connect || reconnect {
                     // Settings changed: start over on the new ones.
-                    *self.node(id) = ConnectionNode::default();
+                    self.explorer.links.remove(&id);
+                    self.explorer.forget(id);
                     self.rebuild_tree();
                     let node = self.tree.connection_node(id);
                     self.expand(node);
@@ -381,13 +384,19 @@ impl Shell {
         }
         match self.services.profiles.remove(id) {
             Ok(()) => {
-                self.nodes.remove(&id);
+                self.disconnect_opened(id);
+                let mut gone = self.explorer.opened_under(id);
+                gone.push(id);
+                for gone in &gone {
+                    self.explorer.remove(*gone);
+                    self.explorer.opened.remove(gone);
+                }
                 for tab in &mut self.tabs {
-                    if tab.connection == Some(id) {
+                    if tab.connection.is_some_and(|id| gone.contains(&id)) {
                         tab.connection = None;
                     }
                 }
-                if self.selected == Some(id) {
+                if self.selected.is_some_and(|id| gone.contains(&id)) {
                     self.selected = self.services.profiles.all().first().map(|p| p.id);
                 }
                 self.rebuild_tree();

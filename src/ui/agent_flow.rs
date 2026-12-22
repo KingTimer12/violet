@@ -6,7 +6,7 @@
 //! databases comes from those MCP tools (`crate::mcp`), which read the
 //! catalog and the editor, never rows.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use egui::{CornerRadius, RichText, Stroke, Ui};
 use serde_json::{Value, json};
@@ -15,8 +15,8 @@ use violet_core::Language;
 use super::VioletApp;
 use super::action::Action;
 use super::icons::Icon;
-use super::mcp_flow::Pending;
-use super::state::{ConnectionCatalog, Link};
+use super::mcp_flow::{Pending, Workbench, answer_tools};
+use super::state::Link;
 use super::theme::{self, Palette};
 use super::widgets::{self, Tone};
 use crate::agent::{self, Agent, Incoming, RpcError};
@@ -27,15 +27,15 @@ pub struct AgentPanel {
     pub open: bool,
     conn: Option<Conn>,
     input: String,
-    entries: Vec<Entry>,
+    pub entries: Vec<Entry>,
     /// Leave the editor and schema out of the next messages.
-    no_context: bool,
+    pub no_context: bool,
     /// The command field, while the settings show.
     setup: Option<String>,
     /// Violet's MCP server, started with the first agent.
     mcp: Option<crate::mcp::Server>,
     /// Tool calls waiting for the catalog.
-    pending: Vec<Pending>,
+    pub pending: Vec<Pending>,
 }
 
 struct Conn {
@@ -118,8 +118,9 @@ enum Phase {
     Ready(String),
 }
 
+/// One thing in the conversation.
 #[derive(Debug)]
-enum Entry {
+pub enum Entry {
     User(String),
     Agent { id: Option<String>, text: String },
     Thought(String),
@@ -129,13 +130,13 @@ enum Entry {
 }
 
 #[derive(Debug, Default)]
-struct Tool {
+pub struct Tool {
     id: String,
-    title: String,
-    status: String,
-    text: String,
+    pub title: String,
+    pub status: String,
+    pub text: String,
     /// Files changed: path, then the new text's line count.
-    diffs: Vec<(String, usize)>,
+    pub diffs: Vec<(String, usize)>,
 }
 
 /// What the panel shows of the agent's state.
@@ -149,6 +150,11 @@ fn status(conn: Option<&Conn>) -> (&'static str, bool) {
 }
 
 impl AgentPanel {
+    /// The agent's state in a word, and whether it is busy.
+    pub fn status(&self) -> (&'static str, bool) {
+        status(self.conn.as_ref())
+    }
+
     fn notice(&mut self, text: impl Into<String>, error: bool) {
         self.entries.push(Entry::Notice {
             text: text.into(),
@@ -276,123 +282,174 @@ fn apply_tool(tool: &mut Tool, update: &Value) {
     }
 }
 
-impl VioletApp {
-    /// Where the agent works: the open workspace's scripts.
-    fn agent_cwd(&self) -> PathBuf {
-        self.scripts.root().to_path_buf()
+/// What goes with a message to the agent about the editor in front. With
+/// Violet's tools the agent reads the schema itself.
+pub fn context(bench: &impl Workbench, panel: &AgentPanel) -> Option<String> {
+    if panel.no_context {
+        None
+    } else if panel.conn.as_ref().is_some_and(|conn| conn.tools) {
+        bench.editor_for_agent().ok()
+    } else {
+        agent_context(bench)
     }
+}
 
-    pub(super) fn toggle_agent(&mut self, ctx: &egui::Context) {
-        self.agent.open = !self.agent.open;
-        if self.agent.open && self.agent.conn.is_none() {
-            self.start_agent(ctx);
+/// The active editor, its connection and schema, as a note for the
+/// agent. Secrets in the editor are taken out; no rows are read.
+fn agent_context(bench: &impl Workbench) -> Option<String> {
+    let tab = bench.editor()?;
+    let language = tab
+        .connection
+        .map_or(Language::Sql, |id| bench.language(id));
+    let mut note = String::from(
+        "Context from Violet, the database client the user is in. You cannot run \
+         queries on their databases: write a statement in a ```sql block and the user \
+         can insert it in the editor and run it there.\n",
+    );
+    if let Some(id) = tab.connection {
+        let product = match bench.explorer().link(id) {
+            Link::Online(server) => {
+                format!("{} (database {})", server.version, server.database)
+            }
+            _ => "not connected".to_owned(),
+        };
+        note.push_str(&format!(
+            "\nThe editor is on the connection \"{}\": {product}.\n",
+            bench.profile_name(id)
+        ));
+        let schema = bench.schema_for_ai(id);
+        if !schema.text.is_empty() {
+            note.push_str("\nSchema, as loaded in the tree:\n");
+            note.push_str(&schema.text);
         }
     }
+    let text = crate::lang::redact_secrets(language, tab.sql);
+    note.push_str(&format!(
+        "\nThe editor \"{}\" holds:\n```\n{text}\n```\n",
+        tab.name
+    ));
+    if !tab.selection.is_empty()
+        && let Some(selected) = tab.sql.get(tab.selection.clone())
+    {
+        let selected = crate::lang::redact_secrets(language, selected);
+        note.push_str(&format!("\nSelected in it:\n```\n{selected}\n```\n"));
+    }
+    Some(note)
+}
 
-    /// Starts the agent, ending the one running.
-    pub(super) fn start_agent(&mut self, ctx: &egui::Context) {
-        self.agent.conn = None;
-        let cwd = self.agent_cwd();
-        if let Err(error) = std::fs::create_dir_all(&cwd) {
-            self.agent.notice(
+impl AgentPanel {
+    /// Whether the agent takes messages.
+    pub fn ready(&self) -> bool {
+        self.conn
+            .as_ref()
+            .is_some_and(|conn| matches!(conn.phase, Phase::Ready(_)))
+    }
+
+    /// Whether the agent is on a message.
+    pub fn working(&self) -> bool {
+        self.conn.as_ref().is_some_and(|conn| conn.prompt.is_some())
+    }
+
+    pub fn running(&self) -> bool {
+        self.conn.is_some()
+    }
+
+    /// Starts the agent in `cwd`, ending the one running. `wake` is called
+    /// from other threads when there is something to [`Self::poll`].
+    pub fn start(
+        &mut self,
+        command: &str,
+        cwd: &Path,
+        wake: impl Fn() + Clone + Send + Sync + 'static,
+    ) {
+        self.conn = None;
+        if let Err(error) = std::fs::create_dir_all(cwd) {
+            self.notice(
                 format!("The scripts folder could not be made: {error}"),
                 true,
             );
             return;
         }
-        let command = self.settings.agent_command.trim();
-        let command = if command.is_empty() {
-            agent::DEFAULT_COMMAND
-        } else {
-            command
-        };
-        if self.agent.mcp.is_none() {
-            let wake = ctx.clone();
-            match crate::mcp::Server::start(move || wake.request_repaint()) {
-                Ok(server) => self.agent.mcp = Some(server),
-                Err(error) => self.agent.notice(
+        if self.mcp.is_none() {
+            match crate::mcp::Server::start(wake.clone()) {
+                Ok(server) => self.mcp = Some(server),
+                Err(error) => self.notice(
                     format!("Violet's tools could not start, so the agent will not see the schema: {error}"),
                     true,
                 ),
             }
         }
-        let wake = ctx.clone();
-        match Agent::spawn(command, &cwd, move || wake.request_repaint()) {
+        match Agent::spawn(command, cwd, wake) {
             Ok(agent) => {
                 let id = agent.request("initialize", agent::initialize_params());
-                self.agent.conn = Some(Conn {
+                self.conn = Some(Conn {
                     agent,
                     phase: Phase::Starting(id),
                     prompt: None,
                     tools: false,
                 });
             }
-            Err(error) => self
-                .agent
-                .notice(format!("`{command}` could not start: {error}"), true),
+            Err(error) => self.notice(format!("`{command}` could not start: {error}"), true),
         }
     }
 
-    pub(super) fn stop_agent(&mut self) {
-        if self.agent.conn.take().is_some() {
-            self.agent.notice("The agent was stopped.", false);
+    pub fn stop(&mut self) {
+        if self.conn.take().is_some() {
+            self.notice("The agent was stopped.", false);
         }
     }
 
-    /// Takes in what the agent sent since the last frame.
-    pub(super) fn poll_agent(&mut self, ctx: &egui::Context) {
-        if let Some(server) = &self.agent.mcp {
-            self.agent
-                .pending
-                .extend(server.calls.try_iter().map(Pending::new));
+    /// The tool calls to answer: those that waited, and the new ones.
+    pub fn take_calls(&mut self) -> Vec<Pending> {
+        let mut calls = std::mem::take(&mut self.pending);
+        if let Some(server) = &self.mcp {
+            calls.extend(server.calls.try_iter().map(Pending::new));
         }
-        if !self.agent.pending.is_empty() {
-            let pending = std::mem::take(&mut self.agent.pending);
-            self.agent.pending = self.answer_tools(pending);
-            if !self.agent.pending.is_empty() {
-                ctx.request_repaint_after(std::time::Duration::from_millis(200));
-            }
-        }
+        calls
+    }
+
+    /// Takes in what the agent sent since the last time.
+    pub fn poll(&mut self, cwd: &Path) {
         loop {
-            let Some(conn) = &self.agent.conn else { return };
+            let Some(conn) = &self.conn else { return };
             let Ok(message) = conn.agent.incoming.try_recv() else {
                 return;
             };
             match message {
-                Incoming::Response { id, result } => self.agent_response(id, result),
+                Incoming::Response { id, result } => self.response(id, result, cwd),
                 Incoming::Notification { method, params } => {
                     if method == "session/update"
                         && let Some(update) = params.get("update")
                     {
-                        self.agent.update(update);
+                        self.update(update);
                     }
                 }
                 Incoming::Request { id, method, params } => {
-                    self.agent_request(id, &method, &params);
+                    self.request(id, &method, &params);
                 }
                 Incoming::Exited(tail) => {
-                    self.agent.conn = None;
+                    self.conn = None;
                     let mut text = "The agent stopped.".to_owned();
                     if !tail.trim().is_empty() {
                         text.push_str("\n\n");
                         text.push_str(tail.trim());
                     }
-                    self.agent.notice(text, true);
+                    self.notice(text, true);
                 }
             }
         }
     }
 
-    fn agent_response(&mut self, id: u64, result: Result<Value, RpcError>) {
-        let Some(conn) = &mut self.agent.conn else {
+    fn response(&mut self, id: u64, result: Result<Value, RpcError>, cwd: &Path) {
+        let Some(conn) = &mut self.conn else {
             return;
         };
         match (&conn.phase, result) {
             (Phase::Starting(start), Ok(answer)) if *start == id => {
                 let version = answer.get("protocolVersion").and_then(Value::as_u64);
                 if version != Some(agent::PROTOCOL_VERSION) {
-                    self.agent.conn = None;
-                    self.agent.notice(
+                    self.conn = None;
+                    self.notice(
                         format!("The agent speaks ACP version {version:?}, not 1."),
                         true,
                     );
@@ -403,7 +460,7 @@ impl VioletApp {
                     .pointer("/agentCapabilities/mcpCapabilities/http")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let servers = match (&self.agent.mcp, http) {
+                let servers = match (&self.mcp, http) {
                     (Some(server), true) => json!([{
                         "type": "http",
                         "name": "violet",
@@ -415,8 +472,7 @@ impl VioletApp {
                 let tools = servers
                     .as_array()
                     .is_some_and(|servers| !servers.is_empty());
-                let cwd = self.agent_cwd();
-                let Some(conn) = &mut self.agent.conn else {
+                let Some(conn) = &mut self.conn else {
                     return;
                 };
                 conn.tools = tools;
@@ -434,13 +490,13 @@ impl VioletApp {
                 match answer.get("sessionId").and_then(Value::as_str) {
                     Some(session) => conn.phase = Phase::Ready(session.to_owned()),
                     None => {
-                        self.agent.conn = None;
-                        self.agent.notice("The agent opened no session.", true);
+                        self.conn = None;
+                        self.notice("The agent opened no session.", true);
                     }
                 }
             }
             (Phase::Starting(asked) | Phase::Opening(asked), Err(error)) if *asked == id => {
-                self.agent.conn = None;
+                self.conn = None;
                 let text = if error.code == agent::AUTH_REQUIRED {
                     "The agent needs you to log in. For Claude Code, run `claude` in a \
                      terminal and log in with /login, then restart the agent here."
@@ -448,7 +504,7 @@ impl VioletApp {
                 } else {
                     format!("The agent could not start: {error}")
                 };
-                self.agent.notice(text, true);
+                self.notice(text, true);
             }
             (_, result) if conn.prompt == Some(id) => {
                 conn.prompt = None;
@@ -459,7 +515,7 @@ impl VioletApp {
                         .unwrap_or("end_turn")
                         .to_owned(),
                     Err(error) => {
-                        self.agent.notice(error.to_string(), true);
+                        self.notice(error.to_string(), true);
                         return;
                     }
                 };
@@ -470,7 +526,7 @@ impl VioletApp {
                     _ => None,
                 };
                 if let Some(note) = note {
-                    self.agent.notice(note, false);
+                    self.notice(note, false);
                 }
             }
             _ => {}
@@ -479,7 +535,7 @@ impl VioletApp {
 
     /// Answers what the agent asks of the client: no permission is
     /// given and no file is read or written.
-    fn agent_request(&mut self, id: Value, method: &str, params: &Value) {
+    fn request(&mut self, id: Value, method: &str, params: &Value) {
         let answer = match method {
             "session/request_permission" if asks_for_violet_tool(params) => {
                 Ok(allowance(params).unwrap_or_else(|| refusal(params)))
@@ -491,13 +547,13 @@ impl VioletApp {
                     .map(str::to_owned)
                     .or_else(|| {
                         let call = params.pointer("/toolCall/toolCallId")?.as_str()?;
-                        self.agent.entries.iter().find_map(|entry| match entry {
+                        self.entries.iter().find_map(|entry| match entry {
                             Entry::Tool(tool) if tool.id == call => Some(tool.title.clone()),
                             _ => None,
                         })
                     })
                     .unwrap_or_else(|| "a tool".to_owned());
-                self.agent.notice(
+                self.notice(
                     format!("Refused: {title}. Here the agent only writes queries."),
                     false,
                 );
@@ -508,32 +564,22 @@ impl VioletApp {
                 message: format!("Violet does not answer {method}: the agent only writes queries"),
             }),
         };
-        if let Some(conn) = &self.agent.conn {
+        if let Some(conn) = &self.conn {
             conn.agent.respond(&id, answer);
         }
     }
 
-    /// Sends the typed message, with the active editor and its schema
-    /// unless left out.
-    pub(super) fn send_to_agent(&mut self) {
-        let text = self.agent.input.trim().to_owned();
-        let tools = self.agent.conn.as_ref().is_some_and(|conn| conn.tools);
-        // With Violet's tools the agent reads the schema itself.
-        let context = if self.agent.no_context {
-            None
-        } else if tools {
-            self.editor_for_agent().ok()
-        } else {
-            self.agent_context()
-        };
-        let Some(conn) = &mut self.agent.conn else {
-            return;
+    /// Sends `text`, with what the interface says of the editor.
+    pub fn send(&mut self, text: &str, context: Option<String>) -> bool {
+        let text = text.trim();
+        let Some(conn) = &mut self.conn else {
+            return false;
         };
         let Phase::Ready(session) = &conn.phase else {
-            return;
+            return false;
         };
         if text.is_empty() || conn.prompt.is_some() {
-            return;
+            return false;
         }
         let mut prompt = vec![json!({"type": "text", "text": text})];
         if let Some(context) = context {
@@ -543,64 +589,13 @@ impl VioletApp {
             "session/prompt",
             json!({"sessionId": session, "prompt": prompt}),
         ));
-        self.agent.entries.push(Entry::User(text));
-        self.agent.input.clear();
+        self.entries.push(Entry::User(text.to_owned()));
+        true
     }
 
-    /// The active editor, its connection and schema, as a note for the
-    /// agent. Secrets in the editor are taken out; no rows are read.
-    fn agent_context(&self) -> Option<String> {
-        let tab = self.workspace.active().filter(|tab| tab.data().is_none())?;
-        let language = tab.connection.map_or(Language::Sql, |id| self.language(id));
-        let mut note = String::from(
-            "Context from Violet, the database client the user is in. You cannot run \
-             queries on their databases: write a statement in a ```sql block and the user \
-             can insert it in the editor and run it there.\n",
-        );
-        if let Some(id) = tab.connection {
-            let product = match self.explorer.link(id) {
-                Link::Online(server) => {
-                    format!("{} (database {})", server.version, server.database)
-                }
-                _ => "not connected".to_owned(),
-            };
-            note.push_str(&format!(
-                "\nThe editor is on the connection \"{}\": {product}.\n",
-                self.profile_name(id)
-            ));
-            let catalog = ConnectionCatalog {
-                explorer: &self.explorer,
-                id: Some(id),
-            };
-            let schemas = crate::ai::schemas_to_describe(
-                self.search_path(id),
-                crate::completion::Catalog::schemas(&catalog),
-            );
-            let schema = crate::ai::describe(&catalog, &schemas, language == Language::Sql);
-            if !schema.text.is_empty() {
-                note.push_str("\nSchema, as loaded in the tree:\n");
-                note.push_str(&schema.text);
-            }
-        }
-        let name = tab
-            .file
-            .as_ref()
-            .map_or_else(|| tab.title.clone(), |file| file.path.display().to_string());
-        let text = crate::lang::redact_secrets(language, &tab.sql);
-        note.push_str(&format!(
-            "\nThe editor \"{name}\" holds:\n```\n{text}\n```\n"
-        ));
-        if !tab.selection.is_empty()
-            && let Some(selected) = tab.sql.get(tab.selection.clone())
-        {
-            let selected = crate::lang::redact_secrets(language, selected);
-            note.push_str(&format!("\nSelected in it:\n```\n{selected}\n```\n"));
-        }
-        Some(note)
-    }
-
-    pub(super) fn cancel_agent(&mut self) {
-        let Some(conn) = &mut self.agent.conn else {
+    /// Stops the agent's turn.
+    pub fn cancel(&mut self) {
+        let Some(conn) = &mut self.conn else {
             return;
         };
         let Phase::Ready(session) = &conn.phase else {
@@ -608,6 +603,76 @@ impl VioletApp {
         };
         conn.agent
             .notify("session/cancel", json!({"sessionId": session}));
+    }
+}
+
+/// The command `setting` stands for: empty is Claude Code.
+pub fn command_or_default(setting: &str) -> &str {
+    let command = setting.trim();
+    if command.is_empty() {
+        agent::DEFAULT_COMMAND
+    } else {
+        command
+    }
+}
+
+impl VioletApp {
+    /// Where the agent works: the open workspace's scripts.
+    fn agent_cwd(&self) -> PathBuf {
+        self.scripts.root().to_path_buf()
+    }
+
+    pub(super) fn toggle_agent(&mut self, ctx: &egui::Context) {
+        self.agent.open = !self.agent.open;
+        if self.agent.open && !self.agent.running() {
+            self.start_agent(ctx);
+        }
+    }
+
+    /// Starts the agent, ending the one running.
+    pub(super) fn start_agent(&mut self, ctx: &egui::Context) {
+        let cwd = self.agent_cwd();
+        let wake = ctx.clone();
+        self.agent.start(
+            command_or_default(&self.settings.agent_command),
+            &cwd,
+            move || wake.request_repaint(),
+        );
+    }
+
+    pub(super) fn stop_agent(&mut self) {
+        self.agent.stop();
+    }
+
+    /// Takes in what the agent sent since the last frame.
+    pub(super) fn poll_agent(&mut self, ctx: &egui::Context) {
+        let calls = self.agent.take_calls();
+        if !calls.is_empty() {
+            let (waiting, loads) = answer_tools(self, calls);
+            for (id, needs) in loads {
+                self.actions.push(Action::LoadForCompletion(id, needs));
+            }
+            self.agent.pending = waiting;
+            if !self.agent.pending.is_empty() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            }
+        }
+        let cwd = self.agent_cwd();
+        self.agent.poll(&cwd);
+    }
+
+    /// Sends the typed message, with the active editor and its schema
+    /// unless left out.
+    pub(super) fn send_to_agent(&mut self) {
+        let context = context(self, &self.agent);
+        let text = std::mem::take(&mut self.agent.input);
+        if !self.agent.send(&text, context) {
+            self.agent.input = text;
+        }
+    }
+
+    pub(super) fn cancel_agent(&mut self) {
+        self.agent.cancel();
     }
 
     pub(super) fn set_agent_command(&mut self, ctx: &egui::Context, command: String) {
@@ -643,11 +708,8 @@ fn refusal(params: &Value) -> Value {
 /// The panel's content.
 pub fn show(ui: &mut Ui, panel: &mut AgentPanel, command: &str, actions: &mut Vec<Action>) {
     let palette = Palette::current(ui.ctx());
-    let (state, busy) = status(panel.conn.as_ref());
-    let working = panel
-        .conn
-        .as_ref()
-        .is_some_and(|conn| conn.prompt.is_some());
+    let (state, busy) = panel.status();
+    let working = panel.working();
     egui::Frame::new()
         .inner_margin(egui::Margin::symmetric(12, 8))
         .show(ui, |ui| {
@@ -751,10 +813,7 @@ pub fn show(ui: &mut Ui, panel: &mut AgentPanel, command: &str, actions: &mut Ve
     egui::Frame::new()
         .inner_margin(egui::Margin::symmetric(12, 8))
         .show(ui, |ui| {
-            let ready = panel
-                .conn
-                .as_ref()
-                .is_some_and(|conn| matches!(conn.phase, Phase::Ready(_)));
+            let ready = panel.ready();
             let id = egui::Id::new("agent-input");
             // Enter sends; Shift+Enter breaks the line.
             let send_key = ui.ctx().memory(|memory| memory.has_focus(id))
@@ -914,8 +973,7 @@ fn message(ui: &mut Ui, palette: &Palette, index: usize, text: &str, actions: &m
                 code: body,
             } => {
                 code(ui, palette, body);
-                let sql = matches!(language, "" | "sql" | "SQL" | "psql" | "mysql" | "sqlite");
-                if sql {
+                if is_sql(language) {
                     ui.push_id(("agent-code", index, part), |ui| {
                         ui.horizontal(|ui| {
                             if widgets::button(
@@ -959,14 +1017,19 @@ fn code(ui: &mut Ui, palette: &Palette, text: &str) {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Block<'a> {
+pub enum Block<'a> {
     Text(&'a str),
     Code { language: &'a str, code: &'a str },
 }
 
+/// Whether a code block marked `language` holds SQL to put in an editor.
+pub fn is_sql(language: &str) -> bool {
+    matches!(language, "" | "sql" | "SQL" | "psql" | "mysql" | "sqlite")
+}
+
 /// `text` cut at its Markdown code fences. An unclosed fence, as while
 /// the message streams in, runs to the end.
-fn split_fences(text: &str) -> Vec<Block<'_>> {
+pub fn split_fences(text: &str) -> Vec<Block<'_>> {
     let mut blocks = Vec::new();
     let mut rest = text;
     while let Some(start) = rest.find("```") {

@@ -21,7 +21,7 @@ pub enum Mode {
 
 /// The vault dialog. Always in the shell; `open` says whether it shows.
 pub struct VaultDialog {
-    open: bool,
+    pub open: bool,
     mode: Mode,
     form: FormState,
     current: PasswordState,

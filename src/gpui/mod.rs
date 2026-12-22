@@ -2,32 +2,47 @@
 //! screen by screen. This first step has the window, the theme, the
 //! connection tree, SQL editors in tabs and a results grid.
 
+mod agent;
+mod ai;
+mod catalog;
 mod connection;
 mod grid;
+mod health;
 mod icons;
+mod keys;
+mod plan;
+mod revisions;
+mod run;
+mod scripts;
 mod theme;
 mod tasks;
+#[cfg(test)]
+mod tests;
 mod tree;
 mod vault;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use higanbana_gpui::code::{CodeEditorState, Language as Lexer};
 use higanbana_gpui::components::{
-    Button, CodeEditor, DocTab, DocTabsState, DocumentTabs, Component, ComponentSize, ContextMenu, DataGridState, IconButton, MenuItem,
+    Button, CodeEditor, DocTab, DocTabsState, DocumentTabs, Component, ComponentSize, ContextMenu, DataGridState, DropdownMenu, IconButton, MenuItem,
     MenuState, NodeId, Panel, PanelSize, Selection, Splitter, SplitterState, Toast, Toaster,
     Toasts, TreeState, TreeView, Variant,
 };
 use higanbana_gpui::prelude::*;
 use higanbana_gpui::{Decorations, size};
-use violet_app::{CachePolicy, Event, ExecOptions, RequestId};
+use violet_app::{Event, RequestId};
 use violet_core::{ConnectionId, DbObject, ObjectKind};
-use violet_storage::AppDirs;
+use violet_storage::{AppDirs, SavedScript, ScriptFolder};
 
 use crate::settings::Settings;
 use crate::ui::Services;
+use crate::ui::action::RunScope;
+use crate::ui::plan_view::View as PlanView;
+use crate::ui::shortcuts::{self, Command};
+use crate::ui::state::{Explorer, Link, Loadable};
 use crate::{Startup, Wake, read_settings, start};
 
 use connection::{ConnectionDialog, PasswordPrompt};
@@ -43,7 +58,13 @@ pub fn run(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let settings = read_settings(&dirs);
     let theme = theme::for_choice(settings.theme);
+    shortcuts::apply(&settings.shortcuts);
     let mut app = App::new().theme(theme).icons(icons::set());
+    for (command, stroke) in keys::bindings() {
+        app = app.bind(&stroke, move |shell: &mut Shell, cx| {
+            shell.command(command, cx);
+        });
+    }
     let mailbox = app.mailbox::<Shell>();
     // Worker threads only say that something is new; the view drains the
     // backend's events itself.
@@ -51,11 +72,12 @@ pub fn run(
         mailbox.send(|shell: &mut Shell, cx| shell.drain(cx));
     });
     let saved = settings.clone();
+    let shell_wake = Arc::clone(&wake);
     let Startup {
         services, errors, ..
     } = start(dirs, launch, settings, wake).map_err(|error| error.to_string())?;
 
-    let mut shell = Shell::new(services, saved);
+    let mut shell = Shell::new(services, saved, shell_wake);
     for (title, detail) in errors {
         shell.toasts.push(error_toast(title, detail));
     }
@@ -78,44 +100,11 @@ fn error_toast(title: impl Into<String>, detail: impl Into<String>) -> Toast {
         .duration(Duration::from_secs(8))
 }
 
-/// How far a connection got.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Link {
-    Offline,
-    Connecting,
-    Online { database: String },
-    Failed(String),
-}
-
-/// A schema in the tree, with its objects once listed.
-#[derive(Debug, Default)]
-struct SchemaNode {
-    objects: Option<Vec<DbObject>>,
-}
-
-/// One connection in the tree.
-#[derive(Debug)]
-struct ConnectionNode {
-    link: Link,
-    schemas: Option<Vec<String>>,
-    schema_nodes: HashMap<String, SchemaNode>,
-}
-
-impl Default for ConnectionNode {
-    fn default() -> Self {
-        Self {
-            link: Link::Offline,
-            schemas: None,
-            schema_nodes: HashMap::new(),
-        }
-    }
-}
-
 /// What a tab's last run left.
 enum Outcome {
     Rows(ResultGrid),
     Done(String),
-    Failed(String),
+    Failed(violet_core::DbError),
 }
 
 /// An editor tab.
@@ -125,7 +114,25 @@ struct Tab {
     connection: Option<ConnectionId>,
     editor: CodeEditorState,
     running: Option<RequestId>,
+    /// What the last run sent, and the text it came from: its byte offset in
+    /// the editor and what it held.
+    sent: String,
+    origin: (usize, String),
+    /// How long the last run took and the rows it read or changed, once it
+    /// is done.
+    measured: Option<(Duration, Option<u64>)>,
+    /// The file the script is saved in, and its text there.
+    file: Option<crate::ui::workspace::ScriptFile>,
     outcome: Option<Outcome>,
+    /// What the tab's explain asks of the server.
+    explain: crate::dialect::Explain,
+    /// The plan the last run returned, when it was an explain.
+    plan: Option<crate::plan::Plan>,
+    plan_view: PlanView,
+    /// The plans this tab's explains returned, oldest first, to compare.
+    plan_runs: Vec<crate::ui::workspace::PlanRun>,
+    /// The step of the flame graph under the mouse.
+    flame_hover: Option<Vec<usize>>,
 }
 
 impl Tab {
@@ -136,9 +143,21 @@ impl Tab {
             connection,
             editor: CodeEditorState::with_text(sql)
                 .language(Lexer::sql())
-                .placeholder("-- Write SQL, then Ctrl+Enter (⌘↩) to run"),
+                .placeholder(format!(
+                    "-- Write SQL, then {} to run",
+                    keys::hint(Command::RunStatement)
+                )),
             running: None,
+            sent: String::new(),
+            origin: (0, String::new()),
+            measured: None,
+            file: None,
             outcome: None,
+            explain: crate::dialect::Explain::default(),
+            plan: None,
+            plan_view: PlanView::default(),
+            plan_runs: Vec::new(),
+            flame_hover: None,
         }
     }
 }
@@ -146,7 +165,16 @@ impl Tab {
 /// The root view.
 pub struct Shell {
     services: Services,
-    nodes: HashMap<ConnectionId, ConnectionNode>,
+    /// Wakes the window from another thread.
+    wake: Wake,
+    /// Connections and what is loaded of their catalogs.
+    explorer: Explorer,
+    /// The Ask AI dialog, always there, and the toolbar's menu for it.
+    ai: ai::AiDialog,
+    ai_menu: MenuState,
+    /// The agent panel, and its splitter.
+    agent: agent::AgentUi,
+    split_agent: SplitterState,
     /// The connection new tabs run on.
     selected: Option<ConnectionId>,
     tabs: Vec<Tab>,
@@ -154,10 +182,36 @@ pub struct Shell {
     /// The strip's order and active tab; `tabs` and `active` follow it.
     doc_tabs: DocTabsState,
     next_tab: u64,
+    /// The saved scripts and the folders they are in.
+    scripts: Vec<SavedScript>,
+    script_folders: Vec<ScriptFolder>,
+    /// The toolbar's menu for the script's file.
+    script_menu: MenuState,
+    /// Asks a script's name or comment, or a folder's name; always there.
+    script_prompt: scripts::ScriptPrompt,
+    /// Tabs closing with changes not saved to their files.
+    close_confirm: Option<scripts::CloseConfirm>,
+    /// A script's earlier versions, always there.
+    revisions: revisions::RevisionsDialog,
     /// Runs by request, to find their tab.
     requests: HashMap<RequestId, u64>,
     /// Tabs waiting for their connection to open before they run.
-    queued: HashSet<u64>,
+    queued: HashMap<u64, RunScope>,
+    /// Explains running, with their connection and what was sent: one that
+    /// fails may leave its transaction open, even once its tab is closed.
+    explains: HashMap<RequestId, (ConnectionId, String)>,
+    /// Connections with a transaction open.
+    open_transactions: HashSet<ConnectionId>,
+    /// Writes without a `WHERE` waiting for the user's word.
+    run_review: Option<run::RunReview>,
+    /// The toolbar's Explain menu.
+    explain_menu: MenuState,
+    /// The shortcuts dialog, always there.
+    keys: keys::KeysDialog,
+    /// The server health panel, what panels asked, and how many opened.
+    health: Option<health::Health>,
+    health_requests: HashMap<RequestId, (u64, crate::ui::health_flow::Asked)>,
+    health_generation: u64,
     toasts: Toasts,
     settings: Settings,
     /// Sidebar | main area.
@@ -198,18 +252,37 @@ pub struct Shell {
 }
 
 impl Shell {
-    fn new(services: Services, settings: Settings) -> Self {
+    fn new(services: Services, settings: Settings, wake: Wake) -> Self {
         let selected = services.profiles.all().first().map(|profile| profile.id);
         let mut shell = Self {
             services,
-            nodes: HashMap::new(),
+            wake,
+            explorer: Explorer::default(),
+            ai: ai::AiDialog::default(),
+            ai_menu: MenuState::default(),
+            agent: agent::AgentUi::default(),
+            split_agent: SplitterState::default(),
             selected,
             tabs: Vec::new(),
             active: 0,
             doc_tabs: DocTabsState::new(),
             next_tab: 1,
+            scripts: Vec::new(),
+            script_folders: Vec::new(),
+            script_menu: MenuState::default(),
+            script_prompt: scripts::ScriptPrompt::default(),
+            close_confirm: None,
+            revisions: revisions::RevisionsDialog::default(),
             requests: HashMap::new(),
-            queued: HashSet::new(),
+            queued: HashMap::new(),
+            explains: HashMap::new(),
+            open_transactions: HashSet::new(),
+            run_review: None,
+            explain_menu: MenuState::default(),
+            keys: keys::KeysDialog::default(),
+            health: None,
+            health_requests: HashMap::new(),
+            health_generation: 0,
             toasts: Toasts::new().max_visible(4),
             settings,
             split_main: SplitterState::default(),
@@ -234,7 +307,7 @@ impl Shell {
             runs: Vec::new(),
             task_log: None,
         };
-        shell.rebuild_tree();
+        shell.reload_scripts();
         if shell
             .services
             .vault
@@ -248,33 +321,27 @@ impl Shell {
     }
 
     fn name(&self, id: ConnectionId) -> String {
-        self.services
-            .profiles
-            .get(id)
-            .map_or_else(|| "Connection".to_owned(), |p| p.display_name())
+        crate::ui::connection_name(&self.services.profiles, &self.explorer, id)
+            .unwrap_or_else(|| "Connection".to_owned())
     }
 
-    fn node(&mut self, id: ConnectionId) -> &mut ConnectionNode {
-        self.nodes.entry(id).or_default()
-    }
-
-    fn link(&self, id: ConnectionId) -> Link {
-        self.nodes
-            .get(&id)
-            .map_or(Link::Offline, |node| node.link.clone())
+    fn link(&self, id: ConnectionId) -> &Link {
+        self.explorer.link(id)
     }
 
     // ---- backend ------------------------------------------------------
 
     fn drain(&mut self, cx: &mut EventCx) {
         let events = self.services.backend.drain();
-        if events.is_empty() {
-            return;
+        if !events.is_empty() {
+            for event in events {
+                self.handle(event);
+            }
+            self.rebuild_tree();
+            self.schedule_retries(cx);
         }
-        for event in events {
-            self.handle(event);
-        }
-        self.rebuild_tree();
+        self.poll_agent(cx);
+        self.ai_step(cx);
         cx.notify();
     }
 
@@ -283,26 +350,27 @@ impl Shell {
             Event::Connected { id, server } => {
                 let name = self.name(id);
                 self.toasts.push_success(format!("Connected to {name}"));
-                self.node(id).link = Link::Online {
-                    database: server.database,
-                };
+                self.explorer.links.insert(id, Link::Online(server));
+                self.explorer.schemas.insert(id, Loadable::Loading);
                 self.rebuild_tree();
                 self.expand(self.tree.connection_node(id));
                 self.services.backend.load_schemas(id);
-                let ready: Vec<u64> = self
+                let ready: Vec<(u64, RunScope)> = self
                     .tabs
                     .iter()
-                    .filter(|tab| tab.connection == Some(id) && self.queued.contains(&tab.id))
-                    .map(|tab| tab.id)
+                    .filter(|tab| tab.connection == Some(id))
+                    .filter_map(|tab| Some((tab.id, *self.queued.get(&tab.id)?)))
                     .collect();
-                for tab in ready {
+                for (tab, scope) in ready {
                     self.queued.remove(&tab);
-                    self.run_tab(tab);
+                    self.run_tab(tab, scope, false);
                 }
             }
             Event::ConnectFailed { id, error } => {
                 let name = self.name(id);
-                self.node(id).link = Link::Failed(error.to_string());
+                self.explorer
+                    .links
+                    .insert(id, Link::Failed(error.to_string()));
                 self.rebuild_tree();
                 self.expand(self.tree.connection_node(id));
                 let waiting: Vec<u64> = self
@@ -311,10 +379,10 @@ impl Shell {
                     .filter(|tab| tab.connection == Some(id))
                     .map(|tab| tab.id)
                     .collect();
-                self.queued.retain(|tab| !waiting.contains(tab));
+                self.queued.retain(|tab, _| !waiting.contains(tab));
                 // A password the profile does not keep, or one bound to
                 // another server, is asked for rather than reported.
-                let ask = match self.services.profiles.get(id) {
+                let ask = match self.profile(id) {
                     Some(profile) if error.kind == violet_core::ErrorKind::Authentication => {
                         if !profile.save_password {
                             Some(None)
@@ -348,47 +416,55 @@ impl Shell {
                 self.test_finished(request, result.map_err(|error| error.to_string()));
             }
             Event::Disconnected { id } => {
-                *self.node(id) = ConnectionNode::default();
+                self.explorer.links.insert(id, Link::Offline);
+                self.explorer.forget(id);
+                self.open_transactions.remove(&id);
                 self.rebuild_tree();
                 if let Some(node) = self.tree.connection_node(id) {
                     self.tree_state.collapse(node);
                 }
             }
-            Event::Schemas { id, result } => match result {
-                Ok(schemas) => {
-                    let node = self.node(id);
-                    // Open `public` the first time, as the egui tree does.
-                    let first = node.schemas.is_none() && schemas.iter().any(|s| s == "public");
-                    self.node(id).schemas = Some(schemas);
-                    if first {
-                        self.rebuild_tree();
-                        self.expand(self.tree.schema_node(id, "public"));
-                        self.services.backend.load_objects(id, "public".to_owned());
-                    }
+            Event::Schemas { id, result } => self.schemas_listed(id, result),
+            Event::Objects { id, schema, result } => self.objects_listed(id, schema, result),
+            Event::Columns {
+                id,
+                schema,
+                relation,
+                result,
+            } => {
+                self.explorer.columns_loaded(
+                    id,
+                    schema,
+                    relation,
+                    result.map(Into::into),
+                    Instant::now(),
+                );
+            }
+            Event::ForeignKeys { id, schema, result } => {
+                self.explorer.foreign_keys_loaded(
+                    id,
+                    schema,
+                    result.map(Into::into),
+                    Instant::now(),
+                );
+            }
+            Event::Transaction { id, state } => {
+                if state.open {
+                    self.open_transactions.insert(id);
+                } else {
+                    self.open_transactions.remove(&id);
                 }
-                Err(error) => {
-                    self.toasts.push(error_toast(
-                        "Schemas could not be listed",
-                        error.to_string(),
-                    ));
-                }
-            },
-            Event::Objects { id, schema, result } => match result {
-                Ok(objects) => {
-                    self.node(id)
-                        .schema_nodes
-                        .entry(schema)
-                        .or_default()
-                        .objects = Some(objects);
-                }
-                Err(error) => {
-                    self.toasts.push(error_toast(
-                        format!("Objects of {schema} could not be listed"),
-                        error.to_string(),
-                    ));
-                }
-            },
+            }
             Event::QueryFinished { request, result } => {
+                if let Some((generation, asked)) = self.health_requests.remove(&request) {
+                    self.health_answered(generation, asked, result);
+                    return;
+                }
+                if let Some((connection, sent)) = self.explains.remove(&request)
+                    && result.is_err()
+                {
+                    crate::ui::undo_explain(&self.services.backend, connection, &sent);
+                }
                 let Some(tab_id) = self.requests.remove(&request) else {
                     return;
                 };
@@ -396,16 +472,49 @@ impl Shell {
                     return;
                 };
                 tab.running = None;
+                tab.measured = result.as_ref().ok().map(|output| {
+                    let rows = crate::ui::revisions_flow::row_count(output);
+                    let explain = crate::plan::is_explain(&tab.sent);
+                    (output.elapsed, rows.filter(|_| !explain))
+                });
+                let connection = tab.connection;
+                let ddl = connection.filter(|id| {
+                    crate::ui::catalog_flow::run_reloads_catalog(
+                        self.services
+                            .backend
+                            .language(*id)
+                            .unwrap_or(violet_core::Language::Sql),
+                        &tab.sent,
+                        result.is_ok(),
+                    )
+                });
                 tab.outcome = Some(match result {
-                    Ok(output) => {
+                    Ok(mut output) => {
+                        // A key's profile is four answers: show it as one.
+                        if tab.sent.starts_with("TYPE ")
+                            && tab.connection.is_some_and(|id| {
+                                self.services.backend.language(id)
+                                    == Some(violet_core::Language::Redis)
+                            })
+                            && let Some(report) = crate::lang::redis_profile_report(&output.sets)
+                        {
+                            output.sets = vec![report];
+                        }
+                        tab.keep_plan(&output.sets);
                         let elapsed = output.elapsed;
                         match output.sets.into_iter().rev().find(|set| set.has_rows()) {
                             Some(set) => Outcome::Rows(ResultGrid::new(set, elapsed)),
                             None => Outcome::Done(format!("Done in {} ms", elapsed.as_millis())),
                         }
                     }
-                    Err(error) => Outcome::Failed(error.to_string()),
+                    Err(error) => Outcome::Failed(error),
                 });
+                // DDL that ran leaves the loaded catalog behind.
+                if let Some(id) = ddl
+                    && self.link(id).is_online()
+                {
+                    self.refresh_connection(id);
+                }
             }
             // The tasks' events, then those of screens not ported yet.
             other => {
@@ -425,12 +534,33 @@ impl Shell {
 
     /// Connects `id`, with a password typed for this one time when given.
     fn connect_with(&mut self, id: ConnectionId, password: Option<violet_core::Secret>) {
-        let Some(profile) = self.services.profiles.get(id).cloned() else {
+        let Some(profile) = self.profile(id) else {
             return;
         };
-        self.node(id).link = Link::Connecting;
+        self.explorer.links.insert(id, Link::Connecting);
         self.rebuild_tree();
         self.services.backend.connect_to(id, profile, password);
+    }
+
+    /// The profile a session opens with.
+    fn profile(&self, id: ConnectionId) -> Option<violet_core::ConnectionProfile> {
+        crate::ui::session_profile(&self.services.profiles, &self.explorer, id)
+    }
+
+    /// Disconnects a connection and the sessions on its other databases.
+    fn disconnect(&mut self, id: ConnectionId) {
+        self.disconnect_opened(id);
+        self.services.backend.disconnect(id);
+    }
+
+    /// Closes the sessions on other databases of `parent`.
+    fn disconnect_opened(&mut self, parent: ConnectionId) {
+        for id in self.explorer.opened_under(parent) {
+            if self.services.backend.is_connected(id) {
+                self.services.backend.disconnect(id);
+            }
+            self.explorer.links.insert(id, Link::Offline);
+        }
     }
 
     /// Rebuilds the sidebar's tree data after the connections, schemas or
@@ -444,31 +574,21 @@ impl Shell {
             .iter()
             .map(|profile| (profile.id, profile.display_name()))
             .collect();
-        self.tree = TreeModel::build(&connections, &self.nodes, self.tree_generation);
+        self.tree = TreeModel::build(
+            &connections,
+            &self.explorer,
+            &tree::Saved {
+                scripts: &self.scripts,
+                folders: &self.script_folders,
+                profiles: self.services.profiles.all(),
+            },
+            self.tree_generation,
+        );
     }
 
     fn expand(&mut self, node: Option<NodeId>) {
         if let Some(node) = node {
             self.tree_state.expand(node);
-        }
-    }
-
-    /// Reloads a connection's schemas and the objects of those listed.
-    fn refresh_connection(&mut self, id: ConnectionId) {
-        self.services.backend.load_schemas(id);
-        let listed: Vec<String> = self
-            .nodes
-            .get(&id)
-            .map(|node| {
-                node.schema_nodes
-                    .iter()
-                    .filter(|(_, schema)| schema.objects.is_some())
-                    .map(|(name, _)| name.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        for schema in listed {
-            self.services.backend.load_objects(id, schema);
         }
     }
 
@@ -481,12 +601,11 @@ impl Shell {
             Some(NodeKey::Connection(id)) => self.connect(id),
             Some(NodeKey::Schema(id, schema)) => {
                 let listed = self
-                    .nodes
-                    .get(&id)
-                    .and_then(|n| n.schema_nodes.get(&schema))
-                    .is_some_and(|s| s.objects.is_some());
+                    .explorer
+                    .objects
+                    .contains_key(&(id, schema.clone()));
                 if !listed {
-                    self.services.backend.load_objects(id, schema);
+                    self.load_objects(id, schema);
                 }
             }
             _ => {}
@@ -503,6 +622,8 @@ impl Shell {
                 }
             }
             Some(NodeKey::Object(id, object)) if browsable(&object) => self.browse(id, &object),
+            Some(NodeKey::Script(script)) => self.open_script(script.path),
+            Some(NodeKey::Failure(id)) => self.retry_connection(id),
             _ => {}
         }
     }
@@ -520,6 +641,7 @@ impl Shell {
         id
     }
 
+    /// Closes a tab, whatever its script holds; `ask_close` asks first.
     fn close_tab(&mut self, index: usize) {
         if index >= self.tabs.len() {
             return;
@@ -581,53 +703,7 @@ impl Shell {
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab) {
             tab.title.clone_from(&object.name);
         }
-        self.run_tab(tab);
-    }
-
-    /// Runs the selection, or the whole editor, of tab `tab_id`.
-    fn run_tab(&mut self, tab_id: u64) {
-        let Some(tab) = self.tabs.iter().find(|tab| tab.id == tab_id) else {
-            return;
-        };
-        let Some(connection) = tab.connection.or(self.selected) else {
-            self.toasts.push(error_toast(
-                "No connection",
-                "Pick a connection in the sidebar first.",
-            ));
-            return;
-        };
-        let sql = if tab.editor.has_selection() {
-            tab.editor.selected_text().to_owned()
-        } else {
-            tab.editor.text().to_owned()
-        };
-        if sql.trim().is_empty() {
-            return;
-        }
-        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
-            tab.connection = Some(connection);
-        }
-        if !matches!(self.link(connection), Link::Online { .. }) {
-            self.queued.insert(tab_id);
-            self.connect(connection);
-            return;
-        }
-        let options = ExecOptions {
-            cache: CachePolicy::Refresh,
-            page: None,
-        };
-        let request = self.services.backend.execute(connection, sql, options);
-        self.requests.insert(request, tab_id);
-        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
-            tab.running = Some(request);
-            tab.outcome = None;
-        }
-    }
-
-    fn run_active(&mut self) {
-        if let Some(id) = self.tabs.get(self.active).map(|tab| tab.id) {
-            self.run_tab(id);
-        }
+        self.run_tab(tab, RunScope::Script, false);
     }
 
     // ---- view ---------------------------------------------------------
@@ -654,14 +730,29 @@ impl Shell {
         .on_toggle(|shell: &mut Self, node, open, _| shell.tree_toggled(node, open))
         .on_activate(|shell: &mut Self, node, _| shell.tree_activated(node))
         .on_retry(|shell: &mut Self, node, _| {
-            if let Some(NodeKey::Connection(id)) = shell.tree.key(node).cloned() {
-                shell.connect(id);
+            match shell.tree.key(node).cloned() {
+                Some(NodeKey::Connection(id)) => shell.retry_connection(id),
+                Some(NodeKey::Schema(id, schema)) => {
+                    shell.load_objects(id, schema);
+                    shell.rebuild_tree();
+                }
+                _ => {}
             }
         })
         .on_select(|shell: &mut Self, selected, _| {
             if let Some(key) = selected.first().and_then(|node| shell.tree.key(*node)) {
                 shell.selected = Some(key.connection());
             }
+        })
+        .draggable(|id| {
+            matches!(
+                model.key(id),
+                Some(NodeKey::Script(_) | NodeKey::ScriptFolder(_))
+            )
+        })
+        .on_drop(|shell: &mut Self, dragged, target, _, cx| {
+            shell.drop_scripts(dragged, target);
+            cx.notify();
         })
         .on_context_menu(|shell: &mut Self, node, point, _| {
             shell.menu_node = Some(node);
@@ -699,6 +790,15 @@ impl Shell {
                                     })
                                     .render(cx)
                             }))
+                            .child(
+                                IconButton::new("shortcuts", "keyboard")
+                                    .size(ComponentSize::Sm)
+                                    .on_click(|shell: &mut Self, _, cx| {
+                                        shell.open_keys(cx);
+                                        cx.notify();
+                                    })
+                                    .render(cx),
+                            )
                             .child(
                                 IconButton::new("new-connection", "plus")
                                     .size(ComponentSize::Sm)
@@ -789,9 +889,13 @@ impl Shell {
                     })
                     .icon("refresh-cw"),
                     MenuItem::action("Disconnect", move |shell: &mut Self, _| {
-                        shell.services.backend.disconnect(id);
+                        shell.disconnect(id);
                     })
                     .icon("power"),
+                    MenuItem::action("Server health", move |shell: &mut Self, _| {
+                        shell.open_health(id);
+                    })
+                    .icon("activity"),
                     MenuItem::separator(),
                     copy("Copy name", self.name(id)),
                 ];
@@ -799,7 +903,10 @@ impl Shell {
                 items.extend(manage());
                 items
             }
-            NodeKey::Connection(_) => {
+            NodeKey::Scripts(..) | NodeKey::ScriptFolder(_) | NodeKey::Script(_) => {
+                self.script_items(&key)
+            }
+            NodeKey::Connection(_) | NodeKey::Failure(_) => {
                 let mut items = vec![
                     MenuItem::action("Connect", move |shell: &mut Self, _| {
                         shell.connect(id);
@@ -823,7 +930,7 @@ impl Shell {
                 MenuItem::action("Refresh", {
                     let schema = schema.clone();
                     move |shell: &mut Self, _| {
-                        shell.services.backend.load_objects(id, schema.clone())
+                        shell.services.backend.load_objects(id, schema.clone());
                     }
                 })
                 .icon("refresh-cw"),
@@ -880,21 +987,16 @@ impl Shell {
         .tabs(self.tabs.iter().map(|tab| {
             DocTab::new(tab.id, tab.title.clone())
                 .icon("file-code")
-                .loading(tab.running.is_some() || self.queued.contains(&tab.id))
+                .loading(tab.running.is_some() || self.queued.contains_key(&tab.id))
+                .unsaved(tab.unsaved())
         }))
         .on_select(|shell: &mut Self, _, _| shell.resync_tabs())
         .on_close(|shell: &mut Self, id, _| {
-            shell.close_tab_id(id);
-            true
+            shell.ask_close(id)
         })
         .on_reorder(|shell: &mut Self, _, _, _| shell.resync_tabs())
         .on_rename(|shell: &mut Self, id, name, _| {
-            let name = name.trim();
-            if let Some(tab) = shell.tabs.iter_mut().find(|tab| tab.id == id)
-                && !name.is_empty()
-            {
-                tab.title = name.to_owned();
-            }
+            shell.rename_tab(id, name.trim());
         })
         .render(cx);
         div()
@@ -924,6 +1026,15 @@ impl Shell {
                     })
                     .child(icon("plus")),
             )
+            .child(
+                IconButton::new("toggle-agent", "bot")
+                    .size(ComponentSize::Sm)
+                    .on_click(|shell: &mut Self, _, cx| {
+                        shell.toggle_agent(cx);
+                        cx.notify();
+                    })
+                    .render(cx),
+            )
     }
 
     fn toolbar(&self, cx: &mut RenderCx<'_, Self>, tab: &Tab) -> Element<Self> {
@@ -932,15 +1043,35 @@ impl Shell {
             .connection
             .or(self.selected)
             .map_or_else(|| "No connection".to_owned(), |id| self.name(id));
-        let running = tab.running.is_some() || self.queued.contains(&tab.id);
+        let running = tab.running.is_some() || self.queued.contains_key(&tab.id);
         let run = Button::new("run", if running { "Running…" } else { "Run" })
             .icon(icon("play"))
             .disabled(running)
             .on_click(|shell: &mut Self, _, cx| {
-                shell.run_active();
+                shell.run_active(RunScope::Statement);
                 cx.notify();
             })
             .render(cx);
+        let script = Button::new("run-script", "Run script")
+            .variant(Variant::Outline)
+            .disabled(running)
+            .on_click(|shell: &mut Self, _, cx| {
+                shell.run_active(RunScope::Script);
+                cx.notify();
+            })
+            .render(cx);
+        let explain = self.explain_button(cx, tab, running);
+        let ask = self.ai_button(cx, tab);
+        let file = self.script_button(cx, tab);
+        let stop = running.then(|| {
+            let id = tab.id;
+            IconButton::new("cancel-run", "stop")
+                .on_click(move |shell: &mut Self, _, cx| {
+                    shell.cancel_run(id);
+                    cx.notify();
+                })
+                .render(cx)
+        });
         div()
             .h(44.0)
             .px(12.0)
@@ -948,6 +1079,11 @@ impl Shell {
             .items_center()
             .flex_shrink_0()
             .child(run)
+            .child(script)
+            .child(explain)
+            .child(ask)
+            .child(file)
+            .children(stop)
             .child(
                 div()
                     .gap(6.0)
@@ -958,14 +1094,130 @@ impl Shell {
             )
     }
 
+    /// The Explain menu: SQL and MongoDB explain a query; Redis has no
+    /// plans, so its menu profiles the key of a command.
+    fn explain_button(
+        &self,
+        cx: &mut RenderCx<'_, Self>,
+        tab: &Tab,
+        running: bool,
+    ) -> Element<Self> {
+        let theme = cx.theme().clone();
+        let connection = tab.connection.or(self.selected);
+        let language = connection.map_or(violet_core::Language::Sql, |id| self.language(id));
+        let redis = language == violet_core::Language::Redis;
+        let trigger = div()
+            .h(32.0)
+            .px(12.0)
+            .gap(6.0)
+            .items_center()
+            .rounded(theme.radius)
+            .border(1.0, theme.border)
+            .child(icon("zap").size(14.0))
+            .child(text(if redis { "Analyze" } else { "Explain" }));
+        if running {
+            return trigger.opacity(0.5).disabled(true);
+        }
+        let item = |label: &'static str, command: Command, scope: RunScope| {
+            let item = MenuItem::action(label, move |shell: &mut Self, _| {
+                shell.run_active(scope);
+            });
+            match keys::keystroke(command) {
+                Some(stroke) => item.keystroke(&stroke),
+                None => item,
+            }
+        };
+        let mut items = vec![item(
+            if redis { "Profile the key" } else { "Explain plan" },
+            Command::Explain,
+            RunScope::Explain,
+        )];
+        if !redis {
+            items.push(item(
+                if language == violet_core::Language::Sql {
+                    "Explain analyze (writes rolled back)"
+                } else {
+                    "Explain analyze (reads only)"
+                },
+                Command::ExplainAnalyze,
+                RunScope::ExplainAnalyze,
+            ));
+        }
+        // Only Postgres counts pages and can leave the clock out.
+        if connection.is_some_and(|id| self.family(id) == crate::dialect::Family::Postgres) {
+            let id = tab.id;
+            items.push(MenuItem::separator());
+            items.push(MenuItem::check(
+                "Buffers",
+                tab.explain.buffers,
+                move |shell: &mut Self, _| {
+                    if let Some(tab) = shell.tabs.iter_mut().find(|tab| tab.id == id) {
+                        tab.explain.buffers = !tab.explain.buffers;
+                    }
+                },
+            ));
+            items.push(MenuItem::check(
+                "Timing",
+                tab.explain.timing,
+                move |shell: &mut Self, _| {
+                    if let Some(tab) = shell.tabs.iter_mut().find(|tab| tab.id == id) {
+                        tab.explain.timing = !tab.explain.timing;
+                    }
+                },
+            ));
+        }
+        DropdownMenu::new(
+            "explain-menu",
+            &self.explain_menu,
+            |shell: &mut Self| &mut shell.explain_menu,
+            trigger,
+        )
+        .items(items)
+        .render(cx)
+    }
+
     fn results(&self, cx: &mut RenderCx<'_, Self>, tab: &Tab) -> Element<Self> {
         let theme = &cx.theme().clone();
         let body: Element<Self> = match &tab.outcome {
             _ if tab.running.is_some() => message("Running…", theme.muted_foreground),
             None => message("Run a query to see its rows here.", theme.muted_foreground),
             Some(Outcome::Done(text)) => message(text, theme.success),
-            Some(Outcome::Failed(error)) => message(error, theme.destructive),
-            Some(Outcome::Rows(grid)) => grid.render(cx, tab.id),
+            Some(Outcome::Failed(error)) => {
+                let fix = Button::new("fix-with-ai", "Fix with AI")
+                    .variant(Variant::Outline)
+                    .size(ComponentSize::Sm)
+                    .icon(icon("sparkles"))
+                    .on_click(|shell: &mut Self, _, cx| {
+                        shell.open_ai(crate::ui::ai_flow::Mode::Fix, cx);
+                        cx.notify();
+                    })
+                    .render(cx);
+                div()
+                    .flex_1()
+                    .flex_col()
+                    .items_start()
+                    .gap(10.0)
+                    .p(16.0)
+                    .child(text(error.to_string()).text_color(theme.destructive))
+                    .child(fix)
+            }
+            Some(Outcome::Rows(grid)) => match &tab.plan {
+                Some(plan) => {
+                    let header = plan::header(cx, tab);
+                    let body = if tab.plan_view == PlanView::Rows {
+                        grid.render(cx, tab.id)
+                    } else {
+                        plan::body(cx, tab, plan)
+                    };
+                    div()
+                        .size_full()
+                        .flex_col()
+                        .min_h(0.0)
+                        .child(header)
+                        .child(body)
+                }
+                None => grid.render(cx, tab.id),
+            },
         };
         let menu = ContextMenu::new("grid-menu", &self.grid_menu, |shell: &mut Self| {
             &mut shell.grid_menu
@@ -985,6 +1237,7 @@ impl Shell {
 impl View for Shell {
     fn render(&mut self, cx: &mut RenderCx<'_, Self>) -> Element<Self> {
         self.sync_task();
+        self.sync_health();
         self.resync_tabs();
         let theme = cx.theme().clone();
         let active = self.active.min(self.tabs.len().saturating_sub(1));
@@ -1000,14 +1253,6 @@ impl View for Shell {
                 .syntax(syntax)
                 .font_size(13.0)
                 .gutter(true)
-                .on_key(|shell: &mut Self, ev, cx| {
-                    if ev.key == Key::Enter && ev.mods.ctrl {
-                        shell.run_active();
-                        cx.notify();
-                        return true;
-                    }
-                    false
-                })
                 .render(cx);
                 let toolbar = self.toolbar(cx, tab);
                 let results = self.results(cx, tab);
@@ -1047,14 +1292,15 @@ impl View for Shell {
         };
 
         self.save_layout();
-        let sidebar = self.sidebar(cx);
         let main = div()
             .size_full()
             .flex_col()
             .min_w(0.0)
             .child(self.tab_strip(cx))
             .child(editor_area);
-        let split = Splitter::horizontal("split-main", &self.split_main, |shell: &mut Self| {
+        let split = if self.settings.sidebar {
+            let sidebar = self.sidebar(cx);
+            Splitter::horizontal("split-main", &self.split_main, |shell: &mut Self| {
             &mut shell.split_main
         })
         .panel(
@@ -1073,9 +1319,35 @@ impl View for Shell {
                 shell.layout_dirty = true;
             }
         })
-        .render(cx);
+        .render(cx)
+        } else {
+            main
+        };
+        let split = if self.agent.panel.open {
+            let agent = self.agent_panel(cx);
+            Splitter::horizontal("split-agent", &self.split_agent, |shell: &mut Self| {
+                &mut shell.split_agent
+            })
+            .panel(Panel::new(split).flex().min(520.0))
+            .panel(
+                Panel::new(agent)
+                    .size(PanelSize::Px(380.0))
+                    .min(280.0)
+                    .max(640.0),
+            )
+            .render(cx)
+        } else {
+            split
+        };
         let mut dialogs = self.connection_dialogs(cx);
+        dialogs.push(self.ai_dialog(cx));
         dialogs.push(self.vault_dialog(cx));
+        dialogs.push(self.keys_dialog(cx));
+        dialogs.push(self.health_dialog(cx));
+        dialogs.push(self.run_review_dialog(cx));
+        dialogs.push(self.script_prompt_dialog(cx));
+        dialogs.push(self.close_dialog(cx));
+        dialogs.push(self.revisions_dialog(cx));
         dialogs.extend(self.task_dialogs(cx));
         let toaster =
             Toaster::new("toasts", &self.toasts, |shell: &mut Self| &mut shell.toasts).render(cx);
@@ -1087,6 +1359,10 @@ impl View for Shell {
             .child(split)
             .children(dialogs)
             .child(toaster)
+    }
+
+    fn on_close(&mut self, cx: &mut EventCx) -> bool {
+        self.closes_window(cx)
     }
 }
 

@@ -1,0 +1,610 @@
+//! The shell without a window: events go in, and what it would draw is laid
+//! out. Nothing here reaches a server or the keychain.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use higanbana_gpui::anim::Animator;
+use higanbana_gpui::layout::TextMeasurer;
+use higanbana_gpui::prelude::*;
+use higanbana_gpui::{Size, Stats, TextStyle, Tree, size};
+use violet_app::Event;
+use violet_core::ports::SecretStore;
+use violet_core::{
+    ColumnInfo, ConnectionId, ConnectionProfile, DbError, DbObject, ErrorKind, ForeignKey,
+    ObjectKind, ServerInfo,
+};
+use violet_storage::{AppDirs, JsonFile, MemorySecretStore, ScriptStore};
+
+use super::{Outcome, Shell, theme};
+use crate::completion::Need;
+use crate::settings::Settings;
+use crate::ui::Services;
+use crate::ui::mcp_flow::Workbench as _;
+use crate::ui::state::Link;
+
+/// A shell on a folder of its own, with one saved connection.
+pub(super) struct Fixture {
+    pub(super) shell: Shell,
+    pub(super) id: ConnectionId,
+    root: PathBuf,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+pub(super) fn fixture() -> Fixture {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "violet-gpui-{}-{}",
+        std::process::id(),
+        COUNT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let dirs = AppDirs::at(&root);
+    let project = dirs.project(None);
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
+    let wasm = violet_wasm::Runtime::new(None).expect("a wasm runtime");
+    let index = violet_providers::Source::parse(violet_providers::DEFAULT_INDEX).expect("an index");
+    let providers = violet_providers::Providers::new(dirs.providers_dir(), wasm, index);
+    let backend = violet_app::Backend::start(
+        Arc::new(providers),
+        Arc::clone(&secrets),
+        Arc::new(violet_storage::MemoryResultCache::default()),
+        || {},
+    )
+    .expect("a backend");
+    let repository = violet_storage::JsonProfileRepository::new(&project.profiles_file);
+    let (mut profiles, _) = violet_app::ProfileService::load(Arc::new(repository), secrets);
+    let mut profile = ConnectionProfile::new(violet_core::DriverId::new("postgres"), 5432);
+    profile.name = "Shop".into();
+    let id = profile.id;
+    profiles.upsert(profile, None).expect("it saves");
+    let services = Services {
+        backend,
+        profiles,
+        settings: JsonFile::new(dirs.settings_file()),
+        providers_dir: dirs.providers_dir(),
+        history: Arc::new(violet_storage::JsonLinesHistory::new(
+            dirs.history_file(),
+            10,
+        )),
+        session: JsonFile::new(project.session_file),
+        scripts: ScriptStore::new(project.scripts_dir),
+        dirs,
+        updates: None,
+        update_receipt: None,
+        vault: None,
+    };
+    Fixture {
+        shell: Shell::new(services, Settings::default(), Arc::new(|| {})),
+        id,
+        root,
+    }
+}
+
+fn table(name: &str) -> DbObject {
+    DbObject {
+        schema: "public".into(),
+        name: name.into(),
+        kind: ObjectKind::Table,
+        comment: None,
+        estimated_rows: None,
+        subtype: None,
+        detail: None,
+    }
+}
+
+/// Connected, with `public` and its table `orders` listed.
+pub(super) fn connect(shell: &mut Shell, id: ConnectionId) {
+    shell.handle(Event::Connected {
+        id,
+        server: ServerInfo {
+            version: "PostgreSQL 17.2".into(),
+            database: "shop".into(),
+            user: "me".into(),
+        },
+    });
+    shell.handle(Event::Schemas {
+        id,
+        result: Ok(vec!["public".into()]),
+    });
+    shell.handle(Event::Objects {
+        id,
+        schema: "public".into(),
+        result: Ok(vec![table("orders")]),
+    });
+    shell.rebuild_tree();
+}
+
+struct Monospace;
+
+impl TextMeasurer for Monospace {
+    fn measure(&mut self, text: &str, style: &TextStyle, max_width: Option<f32>) -> Size {
+        let wide = text.chars().count() as f32 * style.size * 0.6;
+        let line = style.size * 1.4;
+        match max_width {
+            Some(max) if style.wrap && wide > max && max > 0.0 => {
+                size(max, line * (wide / max).ceil())
+            }
+            _ => size(wide, line),
+        }
+    }
+}
+
+/// Draws a few frames, for what depends on the one before; returns the last.
+pub(super) fn draw(shell: &mut Shell) -> Tree<Shell> {
+    let theme = theme::for_choice(shell.settings.theme);
+    let window = size(1360.0, 860.0);
+    let mut animator = Animator::default();
+    let mut tree = Tree::new();
+    for _ in 0..3 {
+        let mut cx = RenderCx::new(
+            &theme,
+            BackendKind::default(),
+            &[],
+            Stats::default(),
+            &mut animator,
+        );
+        cx.load_tree_state(&tree, window);
+        let root = shell.render(&mut cx);
+        tree.rebuild(root, &TextStyle::default(), window, &mut Monospace);
+    }
+    tree
+}
+
+#[test]
+fn the_catalog_loads_what_the_ai_needs() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    connect(shell, id);
+    let needs = shell.schema_for_ai(id).needs;
+    assert_eq!(
+        needs,
+        [
+            Need::Columns("public".into(), "orders".into()),
+            Need::ForeignKeys("public".into()),
+        ]
+    );
+    shell.load_needs(id, needs);
+    shell.handle(Event::Columns {
+        id,
+        schema: "public".into(),
+        relation: "orders".into(),
+        result: Ok(vec![ColumnInfo {
+            name: "customer_id".into(),
+            data_type: "bigint".into(),
+            nullable: false,
+            primary_key: false,
+            default: None,
+            comment: None,
+        }]),
+    });
+    shell.handle(Event::ForeignKeys {
+        id,
+        schema: "public".into(),
+        result: Ok(vec![ForeignKey {
+            name: "fk".into(),
+            schema: "public".into(),
+            table: "orders".into(),
+            columns: vec!["customer_id".into()],
+            ref_schema: "public".into(),
+            ref_table: "customers".into(),
+            ref_columns: vec!["id".into()],
+        }]),
+    });
+    let schema = shell.schema_for_ai(id);
+    assert!(schema.needs.is_empty());
+    assert!(schema.text.contains("customer_id bigint NOT NULL"));
+    assert!(
+        schema
+            .text
+            .contains("orders(customer_id) -> public.customers(id)")
+    );
+    assert_eq!(shell.product(Some(id)), "PostgreSQL 17.2");
+    // Refreshing drops them, so that a changed table is read again.
+    shell.refresh_connection(id);
+    assert_eq!(shell.schema_for_ai(id).needs.len(), 2);
+}
+
+#[test]
+fn a_failed_load_is_asked_again_before_it_stands() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    connect(shell, id);
+    let fail = |shell: &mut Shell| {
+        shell.handle(Event::Columns {
+            id,
+            schema: "public".into(),
+            relation: "orders".into(),
+            result: Err(DbError::new(ErrorKind::Query, "busy")),
+        });
+        shell.explorer.retries.next_due(std::time::Instant::now())
+    };
+    assert!(fail(shell).is_some_and(|wait| wait <= Duration::from_millis(250)));
+    let later = std::time::Instant::now() + Duration::from_secs(5);
+    assert_eq!(shell.explorer.retries.due(later).len(), 1);
+    assert!(fail(shell).is_some());
+    shell.explorer.retries.due(later);
+    assert!(fail(shell).is_none());
+}
+
+#[test]
+fn disconnecting_forgets_the_catalog() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    connect(&mut fixture.shell, id);
+    fixture.shell.handle(Event::Disconnected { id });
+    assert!(matches!(fixture.shell.link(id), Link::Offline));
+    assert!(fixture.shell.explorer.objects.is_empty());
+}
+
+#[test]
+fn answers_go_in_the_editor_and_never_run() {
+    let mut fixture = fixture();
+    let shell = &mut fixture.shell;
+    let tab = shell.tabs[shell.active].id;
+    shell.place_in_editor(tab, None, "SELECT 1");
+    let editor = &shell.tabs[shell.active].editor;
+    assert_eq!(editor.text(), "SELECT 1;\n");
+    assert_eq!(editor.selection(), 0..9);
+    assert!(shell.requests.is_empty() && shell.queued.is_empty());
+}
+
+#[test]
+fn the_window_draws_with_the_agent_and_a_failed_run() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    connect(shell, id);
+    let tree = draw(shell);
+    assert!(tree.find("run").is_some() && tree.find("agent-input").is_none());
+    assert!(tree.find("fix-with-ai").is_none());
+
+    shell.agent.panel.open = true;
+    let active = shell.active;
+    shell.tabs[active].outcome = Some(Outcome::Failed(DbError::new(ErrorKind::Query, "no")));
+    let tree = draw(shell);
+    let panel = tree.rect(tree.find("agent-input").expect("the composer"));
+    assert!(
+        panel.size.width > 200.0 && panel.origin.x > 900.0,
+        "{panel:?}"
+    );
+    assert!(panel.origin.y + panel.size.height <= 860.0, "{panel:?}");
+    assert!(tree.find("fix-with-ai").is_some());
+}
+
+#[test]
+fn every_icon_the_shell_names_exists() {
+    let sources = [
+        include_str!("mod.rs"),
+        include_str!("agent.rs"),
+        include_str!("ai.rs"),
+        include_str!("health.rs"),
+        include_str!("keys.rs"),
+        include_str!("plan.rs"),
+        include_str!("connection.rs"),
+        include_str!("tasks.rs"),
+        include_str!("vault.rs"),
+        include_str!("scripts.rs"),
+        include_str!("revisions.rs"),
+        include_str!("tree.rs"),
+    ];
+    higanbana_gpui::icon::register(super::icons::set());
+    for source in sources {
+        let named = source.split("icon(\"").skip(1);
+        // `IconButton::new(id, "name")`, and `small` in the agent panel.
+        let buttons = source
+            .lines()
+            .filter(|line| line.contains("IconButton::new(\"") || line.contains(" small(\""))
+            .filter_map(|line| line.split(", \"").nth(1));
+        for part in named.chain(buttons) {
+            let name = part.split('"').next().unwrap_or_default();
+            assert!(higanbana_gpui::icon::exists(name), "no icon {name}");
+        }
+    }
+}
+
+#[test]
+fn the_shortcuts_and_health_dialogs_draw() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    connect(shell, id);
+    shell.open_keys(&mut EventCx::default());
+    assert!(draw(shell).find("keys-done").is_some());
+    shell.keys.open = false;
+    shell.open_health(id);
+    assert!(shell.health.is_some());
+    draw(shell);
+}
+
+/// Saves the active editor as `name`, as the prompt does.
+fn save_as(shell: &mut Shell, name: &str, comment: &str) -> PathBuf {
+    let mut cx = EventCx::default();
+    shell.save_script(shell.tabs[shell.active].id, "", &mut cx);
+    assert!(shell.script_prompt.is_open());
+    assert!(draw(shell).find("script-name").is_some());
+    shell.script_prompt.name.set_text(name);
+    shell.script_prompt.comment.set_text(comment);
+    shell.submit_script_prompt(&mut cx);
+    assert!(
+        !shell.script_prompt.is_open(),
+        "{:?}",
+        shell.script_prompt.error
+    );
+    let file = shell.tabs[shell.active].file.as_ref();
+    file.expect("a file").path.clone()
+}
+
+fn type_in(shell: &mut Shell, text: &str) {
+    let active = shell.active;
+    shell.tabs[active].editor.set_text(text);
+}
+
+fn labels(shell: &Shell, parent: higanbana_gpui::components::NodeId) -> Vec<String> {
+    match shell.tree.children(parent) {
+        higanbana_gpui::components::Children::Nodes(kids) => kids
+            .iter()
+            .map(|kid| shell.tree.name(*kid).to_owned())
+            .collect(),
+        other => panic!("no children: {other:?}"),
+    }
+}
+
+#[test]
+fn a_script_is_saved_listed_and_opened_again() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    connect(shell, id);
+    type_in(shell, "SELECT 1;");
+    let path = save_as(shell, "100% sales", "first");
+    assert_eq!(std::fs::read_to_string(&path).expect("a file"), "SELECT 1;");
+    let tab = &shell.tabs[shell.active];
+    assert_eq!(tab.title, "100% sales");
+    assert!(!tab.unsaved());
+
+    let root = shell.tree.connection_node(id).expect("the connection");
+    assert_eq!(labels(shell, root), ["Scripts", "public"]);
+    let scripts = shell.tree.scripts_node(id, "", "").expect("its scripts");
+    assert_eq!(labels(shell, scripts), ["100% sales"]);
+
+    // Open already: its tab comes forward.
+    shell.open_tab(Some(id), "");
+    let tabs = shell.tabs.len();
+    shell.open_script(path.clone());
+    assert_eq!(shell.tabs.len(), tabs);
+    assert!(shell.tabs[shell.active].file.is_some());
+    // Closed: it opens on its connection.
+    shell.close_tab(shell.active);
+    shell.open_script(path);
+    let tab = &shell.tabs[shell.active];
+    assert_eq!((tab.connection, tab.editor.text()), (Some(id), "SELECT 1;"));
+
+    // Another script cannot take its name.
+    shell.open_tab(Some(id), "SELECT 2;");
+    let mut cx = EventCx::default();
+    shell.save_script(shell.tabs[shell.active].id, "", &mut cx);
+    shell.script_prompt.name.set_text("100% sales");
+    shell.submit_script_prompt(&mut cx);
+    assert!(shell.script_prompt.is_open() && shell.script_prompt.error.is_some());
+    draw(shell);
+}
+
+#[test]
+fn scripts_show_while_the_connection_fails() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    connect(shell, id);
+    save_as(shell, "q", "");
+    shell
+        .explorer
+        .links
+        .insert(id, Link::Failed("refused".into()));
+    shell.rebuild_tree();
+    let root = shell.tree.connection_node(id).expect("the connection");
+    assert_eq!(labels(shell, root), ["Scripts", "refused"]);
+    draw(shell);
+}
+
+#[test]
+fn a_script_of_another_database_opens_a_session_there() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    connect(shell, id);
+    let path = shell.services.scripts.path_for(id, "audit", "log", "sql");
+    violet_storage::scripts::write(&path, "SELECT 1").expect("it is written");
+    shell.reload_scripts();
+    let scripts = shell.tree.scripts_node(id, "", "").expect("its scripts");
+    assert_eq!(labels(shell, scripts), ["log · audit"]);
+    shell.open_script(path);
+    let session = shell.tabs[shell.active].connection.expect("a session");
+    assert_ne!(session, id);
+    assert_eq!(shell.name(session), "Shop · audit");
+    let profile = shell.profile(session).expect("a profile");
+    assert_eq!((profile.id, profile.database.as_str()), (id, "audit"));
+    // Deleting the connection takes the session with it.
+    shell.delete_connection(id);
+    assert!(shell.explorer.opened.is_empty());
+    assert_eq!(shell.tabs[shell.active].connection, None);
+}
+
+#[test]
+fn closing_asks_about_unsaved_scripts() {
+    use super::scripts::CloseAnswer;
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    connect(shell, id);
+    type_in(shell, "SELECT 1;");
+    let path = save_as(shell, "q", "");
+    let mut cx = EventCx::default();
+    assert!(shell.closes_window(&mut cx));
+
+    type_in(shell, "SELECT 2;");
+    let tab = shell.tabs[shell.active].id;
+    assert!(!shell.closes_window(&mut cx));
+    assert!(draw(shell).find("close-discard").is_some());
+    shell.close_confirm = None;
+
+    assert!(!shell.ask_close(tab) && !shell.ask_close(tab));
+    assert_eq!(shell.close_confirm.as_ref().map(|c| c.tabs.len()), Some(1));
+    shell.answer_close(CloseAnswer::Save, &mut cx);
+    assert!(shell.tabs.iter().all(|t| t.id != tab));
+    assert_eq!(std::fs::read_to_string(&path).expect("a file"), "SELECT 2;");
+
+    // Not saving leaves the file as it was.
+    shell.open_script(path.clone());
+    type_in(shell, "SELECT 3;");
+    let tab = shell.tabs[shell.active].id;
+    assert!(!shell.ask_close(tab));
+    shell.answer_close(CloseAnswer::Discard, &mut cx);
+    assert!(shell.tabs.iter().all(|t| t.id != tab));
+    assert_eq!(std::fs::read_to_string(&path).expect("a file"), "SELECT 2;");
+}
+
+#[test]
+fn a_script_that_cannot_be_saved_stays_open() {
+    use super::scripts::CloseAnswer;
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    connect(shell, id);
+    let path = save_as(shell, "q", "");
+    // A folder where the file was: writing over it fails.
+    std::fs::remove_file(&path).expect("it goes");
+    std::fs::create_dir_all(path.join("in the way")).expect("a folder");
+    type_in(shell, "SELECT 2;");
+    let tab = shell.tabs[shell.active].id;
+    assert!(!shell.ask_close(tab));
+    shell.answer_close(CloseAnswer::Save, &mut EventCx::default());
+    let tab = shell.tabs.iter().find(|t| t.id == tab).expect("still open");
+    assert_eq!(tab.editor.text(), "SELECT 2;");
+}
+
+#[test]
+fn moving_and_renaming_keep_the_editor_and_the_history() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    connect(shell, id);
+    type_in(shell, "SELECT 1;");
+    let old = save_as(shell, "q", "why");
+    let tab = shell.tabs[shell.active].id;
+    shell
+        .services
+        .scripts
+        .create_folder(id, "shop", "a")
+        .expect("a folder");
+    shell
+        .services
+        .scripts
+        .create_folder(id, "shop", "b")
+        .expect("a folder");
+    shell.reload_scripts();
+    let node = |shell: &Shell, folder: &str| {
+        let node = shell.tree.scripts_node(id, "shop", folder);
+        node.expect("a node")
+    };
+    let script = shell.tree.children(node(shell, ""));
+    let higanbana_gpui::components::Children::Nodes(kids) = script else {
+        panic!("no scripts");
+    };
+    let script = *kids.last().expect("the script");
+    let target = node(shell, "a");
+    shell.drop_scripts(&[script], target);
+    // Then its folder goes into the other, and the script gets a new name.
+    let (from, to) = (node(shell, "a"), node(shell, "b"));
+    shell.drop_scripts(&[from], to);
+    shell.rename_tab(tab, "r");
+
+    let file = shell.tabs[shell.active].file.as_ref().expect("a file");
+    let path = file.path.clone();
+    assert!(path.ends_with("b/a/r.sql") && path.exists() && !old.exists());
+    assert_eq!(shell.tabs[shell.active].title, "r");
+    let store = &shell.services.scripts;
+    let versions = store.revisions(&path).expect("a history");
+    assert_eq!(versions.len(), 1);
+    assert_eq!(store.revision_note(&path, versions[0].id).comment, "why");
+    // Dropped on itself, a folder stays.
+    let at = node(shell, "b/a");
+    shell.drop_scripts(&[at], at);
+    assert!(path.exists());
+}
+
+#[test]
+fn an_earlier_version_is_shown_commented_and_restored() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    connect(shell, id);
+    type_in(shell, "SELECT 1;\n-- same");
+    // It ran before it was saved: the version says how.
+    let active = shell.active;
+    shell.tabs[active].origin = (0, "SELECT 1;".into());
+    shell.tabs[active].measured = Some((Duration::from_millis(42), Some(1)));
+    let path = save_as(shell, "q", "first");
+    type_in(shell, "SELECT 2;\n-- same");
+    let mut cx = EventCx::default();
+    let tab = shell.tabs[active].id;
+    shell.save_script(tab, "second", &mut cx);
+
+    shell.open_revisions(path.clone());
+    let d = &shell.revisions;
+    assert_eq!((d.versions.len(), d.selected), (2, 1));
+    assert_eq!(d.comment.text(), "first");
+    let old = &d.versions[1];
+    assert_eq!((old.added, old.removed), (1, 1));
+    let run = old.note.performance.as_ref().and_then(|p| p.run.as_ref());
+    assert_eq!(run.expect("a run").rows, Some(1));
+    // The statement measured is gone from the second version.
+    assert!(d.versions[0].note.performance.is_none());
+    let tree = draw(shell);
+    let restore = tree.rect(tree.find("revision-restore").expect("the button"));
+    assert!(
+        restore.origin.y + restore.size.height <= 860.0,
+        "{restore:?}"
+    );
+    let diff = tree.rect(tree.find("revisions-diff").expect("the diff"));
+    assert!(
+        diff.size.width > 400.0 && diff.size.height > 100.0,
+        "{diff:?}"
+    );
+    shell.revisions.shown = crate::ui::revisions_flow::View::Full;
+    draw(shell);
+
+    // A comment typed is kept when another version is picked.
+    shell.revisions.comment.set_text("the first one");
+    shell.select_revision(0, &mut cx);
+    assert_eq!(shell.revisions.comment.text(), "second");
+    shell.select_revision(1, &mut cx);
+    assert_eq!(shell.revisions.comment.text(), "the first one");
+    let kept = shell.revisions.versions[1].revision.id;
+    assert_eq!(
+        shell.services.scripts.revision_note(&path, kept).comment,
+        "the first one"
+    );
+
+    shell.restore_revision();
+    assert!(!shell.revisions.open);
+    let tab = &mut shell.tabs[active];
+    assert_eq!(tab.editor.text(), "SELECT 1;\n-- same");
+    assert!(tab.unsaved());
+    // The file waits for a save, and undo brings the text back.
+    assert!(
+        std::fs::read_to_string(&path)
+            .expect("a file")
+            .contains("SELECT 2")
+    );
+    assert!(tab.editor.undo());
+    assert_eq!(tab.editor.text(), "SELECT 2;\n-- same");
+}

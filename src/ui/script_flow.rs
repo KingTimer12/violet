@@ -8,13 +8,14 @@
 use std::path::{Path, PathBuf};
 
 use egui::{CornerRadius, RichText, Stroke};
+use violet_app::ProfileService;
 use violet_core::ConnectionId;
-use violet_storage::scripts;
+use violet_storage::{ScriptStore, scripts};
 
 use super::VioletApp;
 use super::action::Action;
 use super::icons::Icon;
-use super::state::{Link, NodeKey};
+use super::state::{Explorer, Link, NodeKey};
 use super::theme::{self, Palette};
 use super::toasts::Toast;
 use super::widgets::{self, Tone};
@@ -187,46 +188,17 @@ impl VioletApp {
         }
     }
 
-    /// The saved connection and database a session runs on, which its
-    /// scripts are saved for.
     fn script_target(&self, session: ConnectionId) -> Option<(ConnectionId, String)> {
-        if let Some((parent, database)) = self.explorer.opened.get(&session) {
-            return Some((*parent, database.clone()));
-        }
-        let profile = self.profiles.get(session)?;
-        let database = match self.explorer.link(session) {
-            Link::Online(server) if !server.database.is_empty() => server.database.clone(),
-            _ => profile.database.clone(),
-        };
-        (!database.is_empty()).then_some((session, database))
+        script_target(&self.profiles, &self.explorer, session)
     }
 
-    /// The session for `database` of saved connection `parent`: the
-    /// connection's own when it is its database, else one of its own,
-    /// made the first time it is asked for.
+    /// The session for `database` of saved connection `parent`.
     pub(super) fn database_session(
         &mut self,
         parent: ConnectionId,
         database: &str,
     ) -> Option<ConnectionId> {
-        let profile = self.profiles.get(parent)?;
-        let own = match self.explorer.link(parent) {
-            Link::Online(server) => server.database == database,
-            _ => profile.database == database,
-        };
-        if own {
-            return Some(parent);
-        }
-        Some(match self.explorer.opened(parent, database) {
-            Some(id) => id,
-            None => {
-                let id = ConnectionId::new();
-                self.explorer
-                    .opened
-                    .insert(id, (parent, database.to_owned()));
-                id
-            }
-        })
+        database_session(&self.profiles, &mut self.explorer, parent, database)
     }
 
     pub(super) fn script_action(&mut self, ctx: &egui::Context, action: Action) {
@@ -297,34 +269,15 @@ impl VioletApp {
     /// Moves a script of the scripts folder to another folder of its
     /// database; an editor open on it follows.
     fn move_script(&mut self, ctx: &egui::Context, path: &Path, folder: &str) {
-        let Some(saved) = self.scripts.locate(path) else {
-            return;
+        let to = match move_to_folder(&self.scripts, path, folder) {
+            Ok(Some(to)) => to,
+            Ok(None) => return,
+            Err(error) => {
+                self.toasts
+                    .push(ctx, Toast::error("Could not move the script", error));
+                return;
+            }
         };
-        let Some(file_name) = path.file_name() else {
-            return;
-        };
-        let to = self
-            .scripts
-            .folder_path(saved.connection, &saved.database, folder)
-            .join(file_name);
-        if to.exists() {
-            self.toasts.push(
-                ctx,
-                Toast::error(
-                    "Could not move the script",
-                    format!("That folder already has a script named {}.", saved.name),
-                ),
-            );
-            return;
-        }
-        if let Err(error) = scripts::rename(path, &to) {
-            self.toasts.push(
-                ctx,
-                Toast::error("Could not move the script", error.to_string()),
-            );
-            return;
-        }
-        self.scripts.move_revisions(path, &to);
         for tab in &mut self.workspace.tabs {
             if let Some(file) = &mut tab.file
                 && file.path == path
@@ -419,50 +372,17 @@ impl VioletApp {
             .and_then(|session| self.script_target(session));
         match (tab.file.clone(), target) {
             (Some(file), target) => {
-                // A script of the scripts folder follows its editor to
-                // another connection or database.
-                let path = match (self.scripts.locate(&file.path), target) {
-                    (Some(saved), Some((connection, database)))
-                        if (saved.connection, &saved.database) != (connection, &database) =>
-                    {
-                        let extension = file
-                            .path
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .unwrap_or(scripts::EXTENSION)
-                            .to_owned();
-                        let moved = self.scripts.path_in(
-                            connection,
-                            &database,
-                            &saved.folder,
-                            &saved.name,
-                            &extension,
-                        );
-                        if moved.exists() {
-                            self.toasts.push(
-                                ctx,
-                                Toast::error(
-                                    "Could not move the script",
-                                    format!(
-                                        "{} already has a script named {}.",
-                                        self.target_name(connection, &database),
-                                        saved.name
-                                    ),
-                                ),
-                            );
-                            return;
-                        }
-                        if let Err(error) = scripts::rename(&file.path, &moved) {
-                            self.toasts.push(
-                                ctx,
-                                Toast::error("Could not move the script", error.to_string()),
-                            );
-                            return;
-                        }
-                        self.scripts.move_revisions(&file.path, &moved);
-                        moved
+                let moved =
+                    follow_target(&self.scripts, &file.path, target, |connection, database| {
+                        target_name(&self.profiles, connection, database)
+                    });
+                let path = match moved {
+                    Ok(path) => path,
+                    Err(error) => {
+                        self.toasts
+                            .push(ctx, Toast::error("Could not move the script", error));
+                        return;
                     }
-                    _ => file.path,
                 };
                 self.write_script(ctx, tab_id, path);
             }
@@ -471,7 +391,7 @@ impl VioletApp {
                 self.script_prompt = Some(ScriptPrompt {
                     tab: tab_id,
                     name,
-                    target: self.target_name(connection, &database),
+                    target: target_name(&self.profiles, connection, &database),
                     error: None,
                     comment: String::new(),
                     ask_name: true,
@@ -550,21 +470,20 @@ impl VioletApp {
         let Some(tab) = self.workspace.get_mut(tab_id) else {
             return;
         };
-        if let Err(error) = scripts::write(&path, &tab.sql) {
-            self.toasts.push(
-                ctx,
-                Toast::error("Could not save the script", error.to_string()),
-            );
-            return;
-        }
         let note = violet_storage::RevisionNote {
             comment: comment.trim().to_owned(),
             performance: super::revisions_flow::performance_of(tab),
         };
-        if let Err(error) = self.scripts.record_revision(&path, &tab.sql, &note) {
-            log::warn!("script history: {error}");
+        match write(&self.scripts, &path, &tab.sql, &note) {
+            Ok(title) => tab.title = title,
+            Err(error) => {
+                self.toasts.push(
+                    ctx,
+                    Toast::error("Could not save the script", error.to_string()),
+                );
+                return;
+            }
         }
-        tab.title = script_title(&self.scripts, &path);
         tab.file = Some(ScriptFile {
             path: path.clone(),
             saved: tab.sql.clone(),
@@ -645,30 +564,181 @@ impl VioletApp {
         }
     }
 
-    /// `connection · database`, as the user knows them.
-    fn target_name(&self, connection: ConnectionId, database: &str) -> String {
-        let name = self
-            .profiles
-            .get(connection)
-            .map_or_else(|| "connection".to_owned(), |p| p.display_name());
-        format!("{name} · {database}")
-    }
-
-    /// Where the last script was saved, else the scripts folder.
     fn last_script_folder(&self) -> Option<PathBuf> {
-        let last = PathBuf::from(&self.settings.script_folder);
-        if !self.settings.script_folder.is_empty() && last.is_dir() {
-            return Some(last);
-        }
-        self.scripts
-            .root()
-            .is_dir()
-            .then(|| self.scripts.root().to_path_buf())
+        last_folder(&self.settings.script_folder, &self.scripts)
     }
 }
 
+/// The saved connection and database a session runs on, which its scripts
+/// are saved for.
+pub(crate) fn script_target(
+    profiles: &ProfileService,
+    explorer: &Explorer,
+    session: ConnectionId,
+) -> Option<(ConnectionId, String)> {
+    if let Some((parent, database)) = explorer.opened.get(&session) {
+        return Some((*parent, database.clone()));
+    }
+    let profile = profiles.get(session)?;
+    let database = match explorer.link(session) {
+        Link::Online(server) if !server.database.is_empty() => server.database.clone(),
+        _ => profile.database.clone(),
+    };
+    (!database.is_empty()).then_some((session, database))
+}
+
+/// The session for `database` of saved connection `parent`: the
+/// connection's own when it is its database, else one of its own, made the
+/// first time it is asked for.
+pub(crate) fn database_session(
+    profiles: &ProfileService,
+    explorer: &mut Explorer,
+    parent: ConnectionId,
+    database: &str,
+) -> Option<ConnectionId> {
+    let profile = profiles.get(parent)?;
+    let own = match explorer.link(parent) {
+        Link::Online(server) => server.database == database,
+        _ => profile.database == database,
+    };
+    if own {
+        return Some(parent);
+    }
+    Some(explorer.opened(parent, database).unwrap_or_else(|| {
+        let id = ConnectionId::new();
+        explorer.opened.insert(id, (parent, database.to_owned()));
+        id
+    }))
+}
+
+/// `connection · database`, as the user knows them.
+pub(crate) fn target_name(
+    profiles: &ProfileService,
+    connection: ConnectionId,
+    database: &str,
+) -> String {
+    let name = profiles
+        .get(connection)
+        .map_or_else(|| "connection".to_owned(), |p| p.display_name());
+    format!("{name} · {database}")
+}
+
+/// Where the last script was saved, else the scripts folder.
+pub(crate) fn last_folder(last: &str, store: &ScriptStore) -> Option<PathBuf> {
+    let folder = PathBuf::from(last);
+    if !last.is_empty() && folder.is_dir() {
+        return Some(folder);
+    }
+    store.root().is_dir().then(|| store.root().to_path_buf())
+}
+
+/// Moves a script, with its history, to a path nothing is at.
+fn relocate(store: &ScriptStore, from: &Path, to: &Path) -> Result<(), String> {
+    scripts::rename(from, to).map_err(|error| error.to_string())?;
+    store.move_revisions(from, to);
+    Ok(())
+}
+
+/// Moves a script of the scripts folder to another folder of its database.
+/// `None` for a file kept elsewhere.
+pub(crate) fn move_to_folder(
+    store: &ScriptStore,
+    path: &Path,
+    folder: &str,
+) -> Result<Option<PathBuf>, String> {
+    let (Some(saved), Some(file_name)) = (store.locate(path), path.file_name()) else {
+        return Ok(None);
+    };
+    let to = store
+        .folder_path(saved.connection, &saved.database, folder)
+        .join(file_name);
+    if to.exists() {
+        return Err(format!(
+            "That folder already has a script named {}.",
+            saved.name
+        ));
+    }
+    relocate(store, path, &to)?;
+    Ok(Some(to))
+}
+
+/// Where the script at `path` is saved to now: one of the scripts folder
+/// follows its editor to another connection or database, `target`.
+pub(crate) fn follow_target(
+    store: &ScriptStore,
+    path: &Path,
+    target: Option<(ConnectionId, String)>,
+    target_name: impl FnOnce(ConnectionId, &str) -> String,
+) -> Result<PathBuf, String> {
+    let (Some(saved), Some((connection, database))) = (store.locate(path), target) else {
+        return Ok(path.to_path_buf());
+    };
+    if (saved.connection, &saved.database) == (connection, &database) {
+        return Ok(path.to_path_buf());
+    }
+    let extension = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or(scripts::EXTENSION);
+    let moved = store.path_in(connection, &database, &saved.folder, &saved.name, extension);
+    if moved.exists() {
+        return Err(format!(
+            "{} already has a script named {}.",
+            target_name(connection, &database),
+            saved.name
+        ));
+    }
+    relocate(store, path, &moved)?;
+    Ok(moved)
+}
+
+/// Renames a script's file to `name`, in the folder it is in; its history
+/// goes with it. Returns where it is now.
+pub(crate) fn rename_file(store: &ScriptStore, path: &Path, name: &str) -> Result<PathBuf, String> {
+    if name.contains(['/', '\\']) {
+        return Err("A name cannot hold / or \\.".into());
+    }
+    let extension = path.extension().and_then(|extension| extension.to_str());
+    let to = match (store.locate(path), extension) {
+        (Some(saved), Some(extension)) => store.path_in(
+            saved.connection,
+            &saved.database,
+            &saved.folder,
+            name,
+            extension,
+        ),
+        (_, Some(extension)) => path.with_file_name(format!("{name}.{extension}")),
+        (_, None) => path.with_file_name(name),
+    };
+    if to == path {
+        return Ok(to);
+    }
+    if to.exists() {
+        return Err("A script with this name is already saved here.".into());
+    }
+    if path.exists() {
+        relocate(store, path, &to)?;
+    }
+    Ok(to)
+}
+
+/// Writes a script and keeps this version of it, with `note`. Returns its
+/// title.
+pub(crate) fn write(
+    store: &ScriptStore,
+    path: &Path,
+    text: &str,
+    note: &violet_storage::RevisionNote,
+) -> violet_core::Result<String> {
+    scripts::write(path, text)?;
+    if let Err(error) = store.record_revision(path, text, note) {
+        log::warn!("script history: {error}");
+    }
+    Ok(script_title(store, path))
+}
+
 /// A tab's title for the script at `path`: its name as saved.
-pub(super) fn script_title(store: &violet_storage::ScriptStore, path: &Path) -> String {
+pub(crate) fn script_title(store: &ScriptStore, path: &Path) -> String {
     store.locate(path).map_or_else(
         || {
             path.file_stem()
@@ -699,10 +769,7 @@ pub fn show_prompt(
             ui.spacing_mut().item_spacing.y = 12.0;
             let first_frame = ui.memory(|memory| memory.focused().is_none());
             let (title, hint) = if prompt.ask_name {
-                (
-                    "Save script",
-                    format!("Saved for {}.", prompt.target),
-                )
+                ("Save script", format!("Saved for {}.", prompt.target))
             } else {
                 (
                     "Save with comment",
@@ -766,6 +833,26 @@ pub fn show_prompt(
     open && !modal.should_close()
 }
 
+/// The title and text of the question about unsaved scripts.
+pub(crate) fn close_question(names: &[String], quit: bool) -> (&'static str, String) {
+    let title = if quit {
+        "Save changes before closing?"
+    } else {
+        "Save changes?"
+    };
+    let text = match names {
+        [name] => format!(
+            "\u{201C}{name}\u{201D} has changes not saved to its file. They are lost if you don\u{2019}t save them."
+        ),
+        names => format!(
+            "{} scripts have changes not saved to their files: {}. They are lost if you don\u{2019}t save them.",
+            names.len(),
+            names.join(", ")
+        ),
+    };
+    (title, text)
+}
+
 /// Asks whether to save the scripts of the tabs being closed. `None`
 /// while open.
 pub fn confirm_close(ctx: &egui::Context, confirm: &CloseConfirm) -> Option<CloseAnswer> {
@@ -782,26 +869,12 @@ pub fn confirm_close(ctx: &egui::Context, confirm: &CloseConfirm) -> Option<Clos
         .show(ctx, |ui| {
             ui.set_width(380.0);
             ui.spacing_mut().item_spacing.y = 12.0;
-            let title = if confirm.quit {
-                "Save changes before closing?"
-            } else {
-                "Save changes?"
-            };
+            let (title, text) = close_question(&confirm.names, confirm.quit);
             ui.label(
                 RichText::new(title)
                     .font(theme::semibold(16.0))
                     .color(palette.text),
             );
-            let text = match confirm.names.as_slice() {
-                [name] => format!(
-                    "\u{201C}{name}\u{201D} has changes not saved to its file. They are lost if you don\u{2019}t save them."
-                ),
-                names => format!(
-                    "{} scripts have changes not saved to their files: {}. They are lost if you don\u{2019}t save them.",
-                    names.len(),
-                    names.join(", ")
-                ),
-            };
             ui.add(egui::Label::new(RichText::new(text).color(palette.secondary)).wrap());
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

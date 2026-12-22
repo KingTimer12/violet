@@ -238,7 +238,7 @@ fn compare(ui: &mut Ui, palette: &Palette, old: &Plan, new: &Plan) {
 }
 
 /// `cost 800 → 80 (-90%)`.
-fn delta_text(name: &str, delta: Delta, unit: &str) -> Option<String> {
+pub fn delta_text(name: &str, delta: Delta, unit: &str) -> Option<String> {
     let figure = |value: f64| {
         if value.abs() >= 100.0 {
             format!("{value:.0}{unit}")
@@ -260,7 +260,7 @@ fn delta_text(name: &str, delta: Delta, unit: &str) -> Option<String> {
 }
 
 /// What a step cost and did, as short phrases.
-fn facts(step: &PlanNode) -> Vec<String> {
+pub fn facts(step: &PlanNode) -> Vec<String> {
     let mut facts = Vec::new();
     if let Some(cost) = step.cost {
         facts.push(format!("cost {cost:.2}"));
@@ -354,7 +354,7 @@ fn flame(ui: &mut Ui, palette: &Palette, plan: &Plan) {
 }
 
 /// The pages a step touched, and how many came from the cache.
-fn pages(buffers: &Buffers) -> String {
+pub fn pages(buffers: &Buffers) -> String {
     let mut text = format!("pages hit {:.0} read {:.0}", buffers.hit, buffers.read);
     if let Some(ratio) = buffers.hit_ratio() {
         text.push_str(&format!(" ({:.0}% cached)", ratio * 100.0));
@@ -372,7 +372,7 @@ fn pages(buffers: &Buffers) -> String {
 }
 
 /// A time in milliseconds, in the unit that reads best.
-fn millis(ms: f64) -> String {
+pub fn millis(ms: f64) -> String {
     if ms >= 1000.0 {
         format!("{:.2} s", ms / 1000.0)
     } else {

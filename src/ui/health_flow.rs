@@ -400,7 +400,7 @@ fn body(ui: &mut egui::Ui, view: &mut Health, actions: &mut Vec<Action>, palette
 }
 
 /// How `section`'s answer reads as a table.
-fn section_table(server: Server, section: &str, sets: &[ResultSet]) -> Table {
+pub fn section_table(server: Server, section: &str, sets: &[ResultSet]) -> Table {
     match (server, section) {
         (Server::Redis, "commands") => health::redis_commands(sets),
         (Server::Redis, "slowlog") => health::redis_slowlog(sets),

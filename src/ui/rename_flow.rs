@@ -488,22 +488,9 @@ impl VioletApp {
             tab.title = to.to_owned();
             return Ok(());
         };
-        if to.contains(['/', '\\']) {
-            return Err("A name cannot hold / or \\.".into());
-        }
-        let mut name = to.to_owned();
-        if let Some(extension) = file.path.extension() {
-            name = format!("{name}.{}", extension.to_string_lossy());
-        }
-        let path = file.path.with_file_name(name);
+        let path = super::script_flow::rename_file(&self.scripts, &file.path, to)?;
         if path == file.path {
             return Ok(());
-        }
-        if path.exists() {
-            return Err("A script with this name is already saved here.".into());
-        }
-        if file.path.exists() {
-            std::fs::rename(&file.path, &path).map_err(|error| error.to_string())?;
         }
         tab.title = super::script_flow::script_title(&self.scripts, &path);
         file.path = path;
