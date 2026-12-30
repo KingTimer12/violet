@@ -28,7 +28,9 @@ use chacha20poly1305::aead::AeadInOut as _;
 use chacha20poly1305::{Key, KeyInit as _, XChaCha20Poly1305, XNonce};
 use serde::{Deserialize, Serialize};
 use violet_core::ports::{SavedSecret, SecretStore};
-use violet_core::{ConnectionId, DbError, ErrorKind, Result, Secret, SecretTarget};
+use violet_core::{
+    ConnectionId, DbError, ErrorKind, Result, Secret, SecretTarget, SslMode, is_loopback,
+};
 use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::json::{JsonFile, storage_error};
@@ -72,10 +74,59 @@ enum KeySource {
     },
 }
 
+/// A [`SecretTarget`] as the vault keeps it. It is part of what a password
+/// is sealed with, so its fields are written in this order and as they were.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct SealedTarget {
+    driver: String,
+    host: String,
+    port: u16,
+    user: String,
+    /// Missing from the passwords saved before targets had it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ssl: Option<SslMode>,
+}
+
+impl From<&SecretTarget> for SealedTarget {
+    fn from(target: &SecretTarget) -> Self {
+        Self {
+            driver: target.driver.clone(),
+            host: target.host.clone(),
+            port: target.port,
+            user: target.user.clone(),
+            ssl: Some(target.ssl),
+        }
+    }
+}
+
+impl SealedTarget {
+    /// Whether this is `target` but for a TLS mode it does not tell.
+    fn is_untold(&self, target: &SecretTarget) -> bool {
+        self.ssl.is_none()
+            && *self
+                == Self {
+                    ssl: None,
+                    ..Self::from(target)
+                }
+    }
+
+    /// The target to tell the user of; one that does not say its TLS mode
+    /// is taken to have had the one asked about.
+    fn told(&self, asked: &SecretTarget) -> SecretTarget {
+        SecretTarget {
+            driver: self.driver.clone(),
+            host: self.host.clone(),
+            port: self.port,
+            user: self.user.clone(),
+            ssl: self.ssl.unwrap_or(asked.ssl),
+        }
+    }
+}
+
 /// A sealed password and the target it was saved for.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Sealed {
-    target: SecretTarget,
+    target: SealedTarget,
     nonce: String,
     /// The password sealed, then its tag.
     sealed: String,
@@ -363,13 +414,24 @@ impl SecretStore for VaultSecretStore {
             return Err(locked_error());
         };
         if let Some(sealed) = vault.entries.get(&id) {
-            if sealed.target != *target {
-                return Ok(SavedSecret::Elsewhere(sealed.target.clone()));
+            if sealed.target == SealedTarget::from(target) {
+                return open_entry(key, id, sealed).map(SavedSecret::Found);
             }
-            return open_entry(key, id, sealed).map(SavedSecret::Found);
+            if !sealed.target.is_untold(target) {
+                return Ok(SavedSecret::Elsewhere(sealed.target.told(target)));
+            }
         }
-        // Saved before the vault: move it in, then out of the keychain.
-        let saved = self.legacy.get(id, target)?;
+        // Saved before the vault, or while it would not open: move it in,
+        // then out of the keychain.
+        let mut saved = self.legacy.get(id, target)?;
+        if saved == SavedSecret::None
+            && let Some(sealed) = vault.entries.get(&id)
+            // It does not say which TLS mode it was saved for. Where it
+            // could go over a network in clear, it is asked for again.
+            && (target.ssl == SslMode::Require || is_loopback(&target.host))
+        {
+            saved = SavedSecret::Found(open_entry(key, id, sealed)?);
+        }
         if let SavedSecret::Found(secret) = &saved {
             let mut next = vault.clone();
             next.entries
@@ -413,7 +475,7 @@ impl SecretStore for VaultSecretStore {
 
 /// What a sealed password is bound to: its connection, the field, and the
 /// target it was saved for.
-fn entry_aad(id: ConnectionId, target: &SecretTarget) -> Result<Vec<u8>> {
+fn entry_aad(id: ConnectionId, target: &SealedTarget) -> Result<Vec<u8>> {
     let target = serde_json::to_string(target).map_err(|error| damaged(&error.to_string()))?;
     Ok(format!("{id}:password\n{target}").into_bytes())
 }
@@ -426,7 +488,8 @@ fn seal_entry(
 ) -> Result<Sealed> {
     let mut nonce = [0u8; NONCE_LEN];
     random(&mut nonce)?;
-    let aad = entry_aad(id, target)?;
+    let target = SealedTarget::from(target);
+    let aad = entry_aad(id, &target)?;
     let plain = secret.expose().as_bytes();
     let mut buffer = Zeroizing::new(Vec::with_capacity(plain.len() + TAG_LEN));
     buffer.extend_from_slice(plain);
@@ -436,7 +499,7 @@ fn seal_entry(
         .map_err(|_| storage_error("Cannot seal the password"))?;
     buffer.extend_from_slice(&tag);
     Ok(Sealed {
-        target: target.clone(),
+        target,
         nonce: hex(&nonce),
         sealed: hex(&buffer),
     })
@@ -705,13 +768,13 @@ mod tests {
 
         // Rewrite the target beside the sealed password: the tag fails.
         let mut file: VaultFile = serde_json::from_str(&fixture.text()).expect("parse");
-        file.entries.get_mut(&prod).expect("entry").target = target("evil");
+        file.entries.get_mut(&prod).expect("entry").target = (&target("evil")).into();
         // And paste prod's sealed password onto the other connection.
         let stolen = file.entries[&prod].clone();
         file.entries.insert(
             other,
             Sealed {
-                target: target("test"),
+                target: (&target("test")).into(),
                 ..stolen
             },
         );
@@ -801,6 +864,77 @@ mod tests {
         assert_eq!(
             vault.get(id, &target("prod")).expect("get"),
             SavedSecret::Found(Secret::new("old"))
+        );
+    }
+
+    /// Rewrites `id`'s entry as Violet sealed it before targets had a TLS
+    /// mode.
+    fn seal_as_before(fixture: &Fixture, vault: &VaultSecretStore, id: ConnectionId, to: &str) {
+        let mut inner = lock(&vault.inner);
+        let (State::Open(key), file) = &mut *inner else {
+            panic!("locked");
+        };
+        let mut old = SealedTarget::from(&target(to));
+        old.ssl = None;
+        let nonce = [7u8; NONCE_LEN];
+        let aad = entry_aad(id, &old).expect("aad");
+        assert!(!String::from_utf8_lossy(&aad).contains("ssl"));
+        let mut buffer = b"old".to_vec();
+        let tag = key
+            .cipher()
+            .encrypt_inout_detached(&XNonce::from(nonce), &aad, buffer.as_mut_slice().into())
+            .expect("seal");
+        buffer.extend_from_slice(&tag);
+        file.entries.insert(
+            id,
+            Sealed {
+                target: old,
+                nonce: hex(&nonce),
+                sealed: hex(&buffer),
+            },
+        );
+        std::fs::write(fixture.path(), serde_json::to_string(file).expect("json")).expect("write");
+    }
+
+    #[test]
+    fn passwords_saved_before_the_tls_mode_open_only_where_they_are_safe() {
+        let fixture = Fixture::new();
+        let id = ConnectionId::new();
+        let clear = |host| SecretTarget {
+            ssl: SslMode::Disable,
+            ..target(host)
+        };
+        let vault = fixture.open().expect("open");
+        seal_as_before(&fixture, &vault, id, "prod");
+        drop(vault);
+        assert!(!fixture.text().contains("ssl"));
+
+        let vault = fixture.open().expect("an old vault opens");
+        assert_eq!(vault.get(id, &clear("prod")).expect("get"), SavedSecret::None);
+        assert!(matches!(
+            vault.get(id, &target("evil")).expect("get"),
+            SavedSecret::Elsewhere(saved) if saved.host == "prod"
+        ));
+        let found = SavedSecret::Found(Secret::new("old"));
+        assert_eq!(vault.get(id, &target("prod")).expect("get"), found);
+        // Bound to the mode from then on.
+        assert_eq!(
+            vault.get(id, &clear("prod")).expect("get"),
+            SavedSecret::Elsewhere(target("prod"))
+        );
+
+        seal_as_before(&fixture, &vault, id, "localhost");
+        assert_eq!(vault.get(id, &clear("localhost")).expect("get"), found);
+
+        // One typed while the vault would not open is the newer.
+        seal_as_before(&fixture, &vault, id, "prod");
+        fixture
+            .legacy
+            .set(id, &clear("prod"), &Secret::new("new"))
+            .expect("legacy");
+        assert_eq!(
+            vault.get(id, &clear("prod")).expect("get"),
+            SavedSecret::Found(Secret::new("new"))
         );
     }
 

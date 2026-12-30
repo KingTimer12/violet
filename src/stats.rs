@@ -147,7 +147,7 @@ impl TableStats {
     /// Dead rows as a share of live and dead, in Postgres.
     pub fn dead_share(&self) -> Option<f64> {
         let (rows, dead) = (self.rows?, self.dead_rows?);
-        (rows + dead > 0.0).then(|| dead / (rows + dead))
+        (rows + dead > 0.0).then_some(dead / (rows + dead))
     }
 }
 

@@ -1,4 +1,4 @@
-# Builds Violet for Windows, macOS and Linux, and the database providers
+# Builds Violet for Windows and macOS, and the database providers
 # (WebAssembly components). Called by ci.yml (nothing published) and by
 # release.yml (on a tag, with `bump` set); it publishes nothing itself.
 #
@@ -162,47 +162,5 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos
-          path: package/
-          if-no-files-found: error
-
-  linux:
-    name: Linux ${{ matrix.arch }}
-    strategy:
-      matrix:
-        include:
-          # The oldest supported Ubuntu, so the binary needs no newer glibc
-          # than most desktops have.
-          - runner: ubuntu-22.04
-            arch: x86_64
-          - runner: ubuntu-22.04-arm
-            arch: aarch64
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
-
-      # D-Bus for the keychain (Secret Service); the window libraries are
-      # loaded at run time.
-      - name: System libraries
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
-
-      # A release builds what the tag names: the version in Cargo.toml and in
-      # every Cargo.lock follows the tag, whatever the commit says.
-      - name: Set the version from the tag
-        if: inputs.bump
-        shell: bash
-        run: scripts/bump-version.sh "${VERSION#v}"
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref_type != 'tag' }}
-
-      - name: Build and package
-        run: scripts/package-linux.sh "$VERSION" package
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: linux-${{ matrix.arch }}
           path: package/
           if-no-files-found: error

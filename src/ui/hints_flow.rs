@@ -1,108 +1,110 @@
 //! Hints on a query's performance: refreshed as the text or the catalog
 //! changes, and the indexes they need read on demand.
 
-use violet_app::{CachePolicy, ExecOptions};
-use violet_core::{ConnectionId, Language, QueryOutput, Result};
+use violet_app::{Backend, CachePolicy, ExecOptions, RequestId};
+use violet_core::{ConnectionId, QueryOutput, Result};
 
-use super::VioletApp;
-use super::action::Action;
-use super::state::{ConnectionFacts, Explorer, Loadable};
-use super::workspace::QueryTab;
+use super::state::{ConnectionFacts, Explorer, Loadable, RelationKey};
 use crate::dialect::Family;
 use crate::hints::{self, Hint};
 
-/// A tab's hints, and what they were made from.
+/// A text's hints, and what they were made from.
 #[derive(Default)]
 pub struct Hints {
-    text: String,
+    connection: Option<ConnectionId>,
+    /// The version of the text.
+    text: u64,
     revision: u64,
     pub list: Vec<Hint>,
 }
 
-/// Makes `tab`'s hints again when its text or the catalog changed, and asks
-/// for the indexes they lack.
-pub fn refresh(
-    tab: &mut QueryTab,
-    explorer: &Explorer,
-    language: Language,
-    family: Family,
-    actions: &mut Vec<Action>,
-) {
-    let Some(connection) = tab.connection.filter(|_| language == Language::Sql) else {
-        tab.hints.list.clear();
-        return;
-    };
-    let revision = explorer.hint_rev;
-    if !explorer.link(connection).is_online()
-        || (tab.hints.text == tab.sql && tab.hints.revision == revision)
-    {
-        return;
-    }
-    let facts = ConnectionFacts {
-        explorer,
-        id: connection,
-        family,
-    };
-    let analysis = hints::analyze(&tab.sql, &facts);
-    for table in &analysis.missing {
-        let (schema, name) = facts.resolve(table);
-        let key = (connection, schema.clone(), name.clone());
-        if !explorer.indexes.contains_key(&key) {
-            actions.push(Action::LoadIndexes(
-                connection,
-                schema.clone(),
-                name.clone(),
-            ));
+impl Hints {
+    /// Makes the hints again when the text, its connection or the catalog
+    /// changed. Returns the tables whose indexes and columns would tell
+    /// more, loaded or not.
+    pub fn refresh(
+        &mut self,
+        (version, text): (u64, &str),
+        connection: ConnectionId,
+        explorer: &Explorer,
+        family: Family,
+    ) -> Vec<RelationKey> {
+        let revision = explorer.hint_rev;
+        if !explorer.link(connection).is_online()
+            || (self.connection == Some(connection)
+                && self.text == version
+                && self.revision == revision)
+        {
+            return Vec::new();
         }
-        if !explorer.columns.contains_key(&key) {
-            actions.push(Action::LoadColumns(connection, schema, name));
+        let facts = ConnectionFacts {
+            explorer,
+            id: connection,
+            family,
+        };
+        let analysis = hints::analyze(text, &facts);
+        *self = Self {
+            connection: Some(connection),
+            text: version,
+            revision,
+            list: analysis.hints,
+        };
+        analysis
+            .missing
+            .iter()
+            .map(|table| {
+                let (schema, name) = facts.resolve(table);
+                (connection, schema, name)
+            })
+            .collect()
+    }
+
+    /// The hints on version `text`; none when they were made from another.
+    pub fn on(&self, text: u64) -> &[Hint] {
+        if self.connection.is_some() && self.text == text {
+            &self.list
+        } else {
+            &[]
         }
     }
-    tab.hints = Hints {
-        text: tab.sql.clone(),
-        revision,
-        list: analysis.hints,
-    };
 }
 
-impl VioletApp {
-    /// Reads a table's indexes, unless they are read or on their way.
-    pub(super) fn load_indexes(&mut self, connection: ConnectionId, schema: String, table: String) {
-        let key = (connection, schema.clone(), table.clone());
-        if self.explorer.indexes.contains_key(&key) {
-            return;
-        }
-        let Some(sql) = self.family(connection).index_query(&schema, &table) else {
-            return;
-        };
-        self.explorer.indexes.insert(key, Loadable::Loading);
-        let options = ExecOptions {
-            cache: CachePolicy::Refresh,
-            page: None,
-        };
-        let request = self.backend.execute(connection, sql, options);
-        self.index_requests
-            .insert(request, (connection, schema, table));
+/// Asks for a table's indexes, unless they are read or on their way.
+pub fn request_indexes(
+    backend: &Backend,
+    explorer: &mut Explorer,
+    family: Family,
+    table: &RelationKey,
+) -> Option<RequestId> {
+    if explorer.indexes.contains_key(table) {
+        return None;
     }
+    let (connection, schema, name) = table;
+    let sql = family.index_query(schema, name)?;
+    explorer.indexes.insert(table.clone(), Loadable::Loading);
+    let options = ExecOptions {
+        cache: CachePolicy::Refresh,
+        page: None,
+    };
+    Some(backend.execute(*connection, sql, options))
+}
 
-    /// A table's indexes arrived.
-    pub(super) fn indexes_read(
-        &mut self,
-        table: (ConnectionId, String, String),
-        result: &Result<QueryOutput>,
-    ) {
-        let loaded = match result {
-            Ok(output) => Loadable::Ready(
-                output
-                    .sets
-                    .first()
-                    .map(hints::parse_indexes)
-                    .unwrap_or_default()
-                    .into(),
-            ),
-            Err(error) => Loadable::Failed(error.message.clone()),
-        };
-        self.explorer.indexes.insert(table, loaded);
-        self.explorer.hint_rev += 1;
-    }
+/// Keeps a table's indexes as they arrive, unless the connection was
+/// forgotten meanwhile.
+pub fn store_indexes(explorer: &mut Explorer, table: RelationKey, result: &Result<QueryOutput>) {
+    let Some(indexes) = explorer.indexes.get_mut(&table) else {
+        return;
+    };
+    *indexes = match result {
+        Ok(output) => Loadable::Ready(
+            output
+                .sets
+                .first()
+                .map(hints::parse_indexes)
+                .unwrap_or_default()
+                .into(),
+        ),
+        Err(error) => Loadable::Failed(error.message.clone()),
+    };
+    explorer.hint_rev += 1;
 }

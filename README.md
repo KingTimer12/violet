@@ -1,7 +1,8 @@
 # Violet
 
 A modern, fast database client in the spirit of DBeaver, built with
-[egui](https://github.com/emilk/egui) and [fastframe](https://fastframe.dev).
+[higanbana-gpui](https://github.com/KingTimer12/higanbana-client), for
+Windows and macOS.
 Databases come as **providers**: WebAssembly components Violet downloads
 the first time a connection needs one, and runs in a sandbox. PostgreSQL,
 MySQL (with MariaDB) and SQLite come first; anyone can write another with the
@@ -27,7 +28,8 @@ machine.
 ## Architecture
 
 ```
-violet (bin)            composition root + egui interface (src/ui)
+violet (bin)            composition root + interface: src/gpui draws it,
+  │                     src/ui decides what it says and does
   │
   ├── violet-app        application layer: Backend (async runtime, sessions,
   │                     commands → events, providers installed on demand),
@@ -442,28 +444,6 @@ had failed, Violet says so instead of reporting a commit.
 cargo run --release
 ```
 
-### Linux and WSL: the keychain
-
-On Linux, saved passwords go to the Secret Service over D-Bus. GNOME and
-KDE desktops run one; WSL, minimal window managers and headless sessions
-usually do not, and saving a connection fails with:
-
-```
-Keychain: Platform secure storage failure: DBus error: The name
-org.freedesktop.secrets was not provided by any .service files
-```
-
-Install `gnome-keyring`, then start it with a default keyring, unlocked
-(the password you pipe in becomes the keyring's):
-
-```sh
-sudo apt install gnome-keyring
-echo -n '<keyring password>' | gnome-keyring-daemon --replace --unlock --components=secrets -d
-```
-
-On WSL the daemon does not survive a restart: run the second line again
-before starting Violet, or add it to your shell's startup file.
-
 ### Releases
 
 `.github/workflows/release.yml` builds Violet for every platform, and the
@@ -481,13 +461,12 @@ any other, as installed copies compare the two.
 | Windows x64 | `violet-<tag>-x86_64-pc-windows-msvc.msi` | Run it: installs for this user (no administrator) into `%LOCALAPPDATA%\Programs\Violet`, with a Start menu shortcut |
 | Windows x64, portable | `violet-<tag>-x86_64-pc-windows-msvc.zip` | Unzip and run `violet.exe`; keep `violet-portable.txt` beside it, or it cannot update itself |
 | macOS 11+ (Apple silicon and Intel) | `violet-<tag>-macos-universal.dmg` | Drag Violet to Applications; the first time, right click it > Open (the app is not notarized) |
-| Linux x86_64 / aarch64 | `violet-<tag>-<arch>-unknown-linux-gnu.tar.gz` | Unpack and run `./install.sh` (to `~/.local`), or `./violet` in place |
 
 Each comes with its SHA-256 (`.sha256`). At the release's top level sit
 `providers.json` and each provider's `.wasm`, where Violet's default
 catalogue URL finds them. Running the workflow by hand builds the same
 files as artifacts without publishing. The packages are made by
-`scripts/package-{macos,linux}.sh` and `scripts/package-windows.ps1`
+`scripts/package-macos.sh` and `scripts/package-windows.ps1`
 (the `.msi` from `packaging/windows/violet.wxs`, with the WiX Toolset 5),
 which work the same locally; the app
 icons come from `assets/app/violet.svg` (`scripts/app-icons.sh`).
@@ -548,7 +527,7 @@ cargo test --workspace
 # The PostgreSQL provider against a real server:
 docker run -d --rm -e POSTGRES_PASSWORD=violet -e POSTGRES_USER=violet -p 55499:5432 postgres:17-alpine
 VIOLET_TEST_PG=localhost:55499:violet:violet:violet cargo test -p violet-wasm
-# Debug builds can capture the window (see src/ui/devtools.rs):
+# Debug builds can capture the window (see src/gpui/devtools.rs):
 VIOLET_HOME=/tmp/v VIOLET_SNAPSHOT=/tmp/shot.png VIOLET_SCENE=welcome cargo run
 ```
 
@@ -573,6 +552,3 @@ hotpath
 builds on Windows have no console); `HOTPATH_OUTPUT_FORMAT=json-pretty`
 for JSON; `HOTPATH_FOCUS=WasmSession` to show some functions only. The
 live data is served on `localhost:6770`.
-
-The egui and winit forks fastframe needs are patched in the root
-`Cargo.toml` (`[patch.crates-io]`).

@@ -100,7 +100,7 @@ impl Buffers {
     /// Share of the pages read that were found in the cache.
     pub fn hit_ratio(&self) -> Option<f64> {
         let total = self.hit + self.read;
-        (total > 0.0).then(|| self.hit / total)
+        (total > 0.0).then_some(self.hit / total)
     }
 }
 
