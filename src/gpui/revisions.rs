@@ -1,7 +1,7 @@
 //! The earlier versions of a saved script: a list of them, what changed
 //! from each to the script as it is now, and a way to put one back in the
-//! editor. The versions are the egui dialog's (`ui::revisions_flow`); the
-//! diff is higanbana-gpui's.
+//! editor. The versions are `ui::revisions_flow`'s; the diff is the
+//! library's.
 
 use std::path::PathBuf;
 
@@ -174,6 +174,7 @@ impl Shell {
         // An edit like any other: undo brings the text back.
         let all = 0..tab.editor.text().len();
         tab.editor.replace_range(all, &text);
+        self.focus_editor = true;
         self.toasts
             .push_success("Version restored. Save the script to keep it.");
     }

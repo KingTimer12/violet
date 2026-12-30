@@ -6,15 +6,104 @@
 use std::collections::BTreeMap;
 use std::sync::RwLock;
 
-use egui::{InputState, Key, KeyboardShortcut, Modifiers};
+/// A key, by the name the settings keep it under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Key(&'static str);
 
-const COMMAND_SHIFT: Modifiers = Modifiers {
-    alt: false,
-    ctrl: false,
-    shift: true,
-    mac_cmd: false,
-    command: true,
-};
+/// The keys whose name is not how a keystroke spells them.
+const NAMED: [(&str, &str); 26] = [
+    ("Enter", "enter"),
+    ("Escape", "escape"),
+    ("Tab", "tab"),
+    ("Space", "space"),
+    ("Backspace", "backspace"),
+    ("Delete", "delete"),
+    ("Insert", "insert"),
+    ("Up", "up"),
+    ("Down", "down"),
+    ("Left", "left"),
+    ("Right", "right"),
+    ("Home", "home"),
+    ("End", "end"),
+    ("PageUp", "pageup"),
+    ("PageDown", "pagedown"),
+    ("Period", "."),
+    ("Slash", "/"),
+    ("Comma", ","),
+    ("Semicolon", ";"),
+    ("Minus", "-"),
+    ("Equals", "="),
+    ("Backtick", "`"),
+    ("OpenBracket", "["),
+    ("CloseBracket", "]"),
+    ("Backslash", "\\"),
+    ("Quote", "'"),
+];
+
+/// Letters, digits and function keys: a keystroke spells them in lower
+/// case.
+const PLAIN: [&str; 60] = [
+    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S",
+    "T", "U", "V", "W", "X", "Y", "Z", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "F1",
+    "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12", "F13", "F14", "F15",
+    "F16", "F17", "F18", "F19", "F20", "F21", "F22", "F23", "F24",
+];
+
+impl Key {
+    pub fn all() -> impl Iterator<Item = Self> {
+        let named = NAMED.iter().map(|(name, _)| *name);
+        named.chain(PLAIN).map(Self)
+    }
+
+    /// How a keystroke spells it: `enter`, `.`, `f5`.
+    pub fn token(self) -> String {
+        NAMED.iter().find(|(name, _)| *name == self.0).map_or_else(
+            || self.0.to_ascii_lowercase(),
+            |(_, token)| (*token).to_owned(),
+        )
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        Self::all().find(|key| key.0.eq_ignore_ascii_case(name))
+    }
+}
+
+/// The keys held with another; `command` is ⌘ on macOS and Ctrl elsewhere.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Modifiers {
+    pub command: bool,
+    pub alt: bool,
+    pub shift: bool,
+}
+
+impl Modifiers {
+    const NONE: Self = Self {
+        command: false,
+        alt: false,
+        shift: false,
+    };
+    pub const COMMAND: Self = Self {
+        command: true,
+        ..Self::NONE
+    };
+    const COMMAND_SHIFT: Self = Self {
+        shift: true,
+        ..Self::COMMAND
+    };
+}
+
+/// A key and what is held with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shortcut {
+    pub modifiers: Modifiers,
+    pub key: Key,
+}
+
+impl Shortcut {
+    pub const fn new(modifiers: Modifiers, key: Key) -> Self {
+        Self { modifiers, key }
+    }
+}
 
 /// What a shortcut does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,39 +214,39 @@ impl Command {
         }
     }
 
-    pub const fn default_shortcut(self) -> KeyboardShortcut {
+    pub const fn default_shortcut(self) -> Shortcut {
         let (modifiers, key) = match self {
-            Self::RunStatement => (Modifiers::COMMAND, Key::Enter),
-            Self::RunScript => (COMMAND_SHIFT, Key::Enter),
-            Self::Cancel => (Modifiers::COMMAND, Key::Period),
-            Self::Explain => (Modifiers::COMMAND, Key::E),
-            Self::ExplainAnalyze => (COMMAND_SHIFT, Key::E),
-            Self::NewEditor => (Modifiers::COMMAND, Key::T),
-            Self::CloseTab => (Modifiers::COMMAND, Key::W),
-            Self::NewConnection => (Modifiers::COMMAND, Key::N),
-            Self::ToggleSidebar => (Modifiers::COMMAND, Key::B),
-            Self::Save => (Modifiers::COMMAND, Key::S),
-            Self::SaveAs => (COMMAND_SHIFT, Key::S),
-            Self::Open => (Modifiers::COMMAND, Key::O),
-            Self::History => (Modifiers::COMMAND, Key::Y),
-            Self::Find => (Modifiers::COMMAND, Key::F),
-            Self::Replace => (Modifiers::COMMAND, Key::H),
-            Self::Format => (COMMAND_SHIFT, Key::F),
-            Self::Comment => (Modifiers::COMMAND, Key::Slash),
-            Self::Refresh => (Modifiers::NONE, Key::F5),
-            Self::Rename => (Modifiers::NONE, Key::F2),
-            Self::EditConnection => (Modifiers::NONE, Key::F4),
-            Self::AskAi => (Modifiers::COMMAND, Key::K),
-            Self::ToggleAgent => (Modifiers::COMMAND, Key::I),
+            Self::RunStatement => (Modifiers::COMMAND, Key("Enter")),
+            Self::RunScript => (Modifiers::COMMAND_SHIFT, Key("Enter")),
+            Self::Cancel => (Modifiers::COMMAND, Key("Period")),
+            Self::Explain => (Modifiers::COMMAND, Key("E")),
+            Self::ExplainAnalyze => (Modifiers::COMMAND_SHIFT, Key("E")),
+            Self::NewEditor => (Modifiers::COMMAND, Key("T")),
+            Self::CloseTab => (Modifiers::COMMAND, Key("W")),
+            Self::NewConnection => (Modifiers::COMMAND, Key("N")),
+            Self::ToggleSidebar => (Modifiers::COMMAND, Key("B")),
+            Self::Save => (Modifiers::COMMAND, Key("S")),
+            Self::SaveAs => (Modifiers::COMMAND_SHIFT, Key("S")),
+            Self::Open => (Modifiers::COMMAND, Key("O")),
+            Self::History => (Modifiers::COMMAND, Key("Y")),
+            Self::Find => (Modifiers::COMMAND, Key("F")),
+            Self::Replace => (Modifiers::COMMAND, Key("H")),
+            Self::Format => (Modifiers::COMMAND_SHIFT, Key("F")),
+            Self::Comment => (Modifiers::COMMAND, Key("Slash")),
+            Self::Refresh => (Modifiers::NONE, Key("F5")),
+            Self::Rename => (Modifiers::NONE, Key("F2")),
+            Self::EditConnection => (Modifiers::NONE, Key("F4")),
+            Self::AskAi => (Modifiers::COMMAND, Key("K")),
+            Self::ToggleAgent => (Modifiers::COMMAND, Key("I")),
         };
-        KeyboardShortcut::new(modifiers, key)
+        Shortcut::new(modifiers, key)
     }
 }
 
-type Keymap = [KeyboardShortcut; Command::ALL.len()];
+type Keymap = [Shortcut; Command::ALL.len()];
 
 const DEFAULTS: Keymap = {
-    let mut keymap = [KeyboardShortcut::new(Modifiers::NONE, Key::A); Command::ALL.len()];
+    let mut keymap = [Shortcut::new(Modifiers::NONE, Key("A")); Command::ALL.len()];
     let mut index = 0;
     while index < keymap.len() {
         keymap[index] = Command::ALL[index].default_shortcut();
@@ -166,12 +255,11 @@ const DEFAULTS: Keymap = {
     keymap
 };
 
-/// The shortcuts in force. Global, as every view reads them, some inside
-/// egui's input lock where the context cannot be read.
+/// The shortcuts in force. Global, as every view reads them.
 static KEYMAP: RwLock<Keymap> = RwLock::new(DEFAULTS);
 
 /// `command`'s shortcut.
-pub fn get(command: Command) -> KeyboardShortcut {
+pub fn get(command: Command) -> Shortcut {
     KEYMAP.read().map_or_else(
         |_| command.default_shortcut(),
         |keymap| keymap[command as usize],
@@ -192,45 +280,15 @@ pub fn apply(changed: &BTreeMap<String, String>) {
     }
 }
 
-/// Whether `command`'s shortcut was pressed, consuming it. Shift and Alt
-/// must match too, so `Command+Shift+F` never runs what `Command+F` does.
-pub fn consume(input: &mut InputState, command: Command) -> bool {
-    let shortcut = get(command);
-    let mut found = false;
-    input.events.retain(|event| {
-        let hit = matches!(
-            event,
-            egui::Event::Key { key, modifiers, pressed: true, .. }
-                if *key == shortcut.logical_key && same(*modifiers, shortcut.modifiers)
-        );
-        found |= hit;
-        !hit
-    });
-    // With Alt, or no Ctrl, the keys also type their letter: it is the
-    // shortcut's, not the text's.
-    if found {
-        input
-            .events
-            .retain(|event| !matches!(event, egui::Event::Text(_)));
-    }
-    found
-}
-
-/// Whether two shortcuts' modifiers are the same, as [`consume`] tells.
-pub fn same(a: Modifiers, b: Modifiers) -> bool {
-    a.command == b.command && a.shift == b.shift && a.alt == b.alt
-}
-
 /// The command `shortcut` is taken by, if any.
-pub fn taken_by(shortcut: KeyboardShortcut) -> Option<Command> {
-    Command::ALL.into_iter().find(|command| {
-        let current = get(*command);
-        current.logical_key == shortcut.logical_key && same(current.modifiers, shortcut.modifiers)
-    })
+pub fn taken_by(shortcut: Shortcut) -> Option<Command> {
+    Command::ALL
+        .into_iter()
+        .find(|command| get(*command) == shortcut)
 }
 
 /// `shortcut` as the settings keep it: `Command+Shift+F`.
-pub fn to_text(shortcut: KeyboardShortcut) -> String {
+pub fn to_text(shortcut: Shortcut) -> String {
     let mut parts = Vec::new();
     let modifiers = shortcut.modifiers;
     if modifiers.command {
@@ -242,30 +300,25 @@ pub fn to_text(shortcut: KeyboardShortcut) -> String {
     if modifiers.shift {
         parts.push("Shift");
     }
-    parts.push(shortcut.logical_key.name());
+    parts.push(shortcut.key.0);
     parts.join("+")
 }
 
-/// Whether `key` is Shift, Ctrl, Alt or Super itself, which egui reports
-/// as keys too: held with others, never a shortcut's key.
-pub fn is_modifier(key: Key) -> bool {
-    matches!(
-        key,
-        Key::ShiftLeft
-            | Key::ShiftRight
-            | Key::ControlLeft
-            | Key::ControlRight
-            | Key::AltLeft
-            | Key::AltRight
-            | Key::SuperLeft
-            | Key::SuperRight
-    )
+/// Whether `shortcut` is one text fields need: copying, pasting, undoing.
+pub fn reserved(shortcut: Shortcut) -> bool {
+    let modifiers = shortcut.modifiers;
+    modifiers.command
+        && !modifiers.alt
+        && matches!(
+            (shortcut.key.0, modifiers.shift),
+            ("A" | "C" | "V" | "X" | "Z" | "Space", false) | ("Z" | "C", true)
+        )
 }
 
 /// Reads [`to_text`]'s form back; `Ctrl` and `Cmd` stand for `Command`.
-pub fn parse(text: &str) -> Option<KeyboardShortcut> {
+pub fn parse(text: &str) -> Option<Shortcut> {
     let mut parts: Vec<&str> = text.split('+').map(str::trim).collect();
-    let key = Key::from_name(parts.pop()?).filter(|key| !is_modifier(*key))?;
+    let key = Key::from_name(parts.pop()?)?;
     let mut modifiers = Modifiers::NONE;
     for part in parts {
         match part.to_ascii_lowercase().as_str() {
@@ -275,7 +328,7 @@ pub fn parse(text: &str) -> Option<KeyboardShortcut> {
             _ => return None,
         }
     }
-    Some(KeyboardShortcut::new(modifiers, key))
+    Some(Shortcut::new(modifiers, key))
 }
 
 #[cfg(test)]
@@ -290,12 +343,12 @@ mod tests {
         }
         assert_eq!(
             parse("Ctrl+Alt+K"),
-            Some(KeyboardShortcut::new(
+            Some(Shortcut::new(
                 Modifiers {
                     alt: true,
                     ..Modifiers::COMMAND
                 },
-                Key::K
+                Key("K")
             ))
         );
         assert_eq!(parse("Hyper+K"), None);
@@ -307,7 +360,7 @@ mod tests {
     fn defaults_are_all_different() {
         for (index, a) in DEFAULTS.iter().enumerate() {
             for b in &DEFAULTS[index + 1..] {
-                assert!(!(a.logical_key == b.logical_key && same(a.modifiers, b.modifiers)));
+                assert_ne!(a, b);
             }
         }
         assert!(

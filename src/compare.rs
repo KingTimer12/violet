@@ -67,7 +67,7 @@ impl RunStats {
         let [.., before, last] = self.times.as_slice() else {
             return None;
         };
-        (*before > 0).then(|| (*last as f64 - *before as f64) / *before as f64)
+        (*before > 0).then_some((*last as f64 - *before as f64) / *before as f64)
     }
 }
 
@@ -83,7 +83,7 @@ impl Delta {
     /// of the old; `None` when either is missing or the old one is zero.
     pub fn change(self) -> Option<f64> {
         let (old, new) = (self.old?, self.new?);
-        (old > 0.0).then(|| (new - old) / old)
+        (old > 0.0).then_some((new - old) / old)
     }
 }
 

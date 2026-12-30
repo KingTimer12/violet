@@ -2,12 +2,9 @@
 //! changes, and the indexes they need read on demand.
 
 use violet_app::{Backend, CachePolicy, ExecOptions, RequestId};
-use violet_core::{ConnectionId, Language, QueryOutput, Result};
+use violet_core::{ConnectionId, QueryOutput, Result};
 
-use super::VioletApp;
-use super::action::Action;
 use super::state::{ConnectionFacts, Explorer, Loadable, RelationKey};
-use super::workspace::QueryTab;
 use crate::dialect::Family;
 use crate::hints::{self, Hint};
 
@@ -15,7 +12,8 @@ use crate::hints::{self, Hint};
 #[derive(Default)]
 pub struct Hints {
     connection: Option<ConnectionId>,
-    text: String,
+    /// The version of the text.
+    text: u64,
     revision: u64,
     pub list: Vec<Hint>,
 }
@@ -26,7 +24,7 @@ impl Hints {
     /// more, loaded or not.
     pub fn refresh(
         &mut self,
-        text: &str,
+        (version, text): (u64, &str),
         connection: ConnectionId,
         explorer: &Explorer,
         family: Family,
@@ -34,7 +32,7 @@ impl Hints {
         let revision = explorer.hint_rev;
         if !explorer.link(connection).is_online()
             || (self.connection == Some(connection)
-                && self.text == text
+                && self.text == version
                 && self.revision == revision)
         {
             return Vec::new();
@@ -47,7 +45,7 @@ impl Hints {
         let analysis = hints::analyze(text, &facts);
         *self = Self {
             connection: Some(connection),
-            text: text.to_owned(),
+            text: version,
             revision,
             list: analysis.hints,
         };
@@ -61,10 +59,13 @@ impl Hints {
             .collect()
     }
 
-    /// The hints on `text`; none when they were made from another.
-    #[cfg(feature = "gpui")]
-    pub fn on(&self, text: &str) -> &[Hint] {
-        if self.text == text { &self.list } else { &[] }
+    /// The hints on version `text`; none when they were made from another.
+    pub fn on(&self, text: u64) -> &[Hint] {
+        if self.connection.is_some() && self.text == text {
+            &self.list
+        } else {
+            &[]
+        }
     }
 }
 
@@ -106,43 +107,4 @@ pub fn store_indexes(explorer: &mut Explorer, table: RelationKey, result: &Resul
         Err(error) => Loadable::Failed(error.message.clone()),
     };
     explorer.hint_rev += 1;
-}
-
-/// Makes `tab`'s hints again when its text or the catalog changed, and asks
-/// for the indexes they lack.
-pub fn refresh(
-    tab: &mut QueryTab,
-    explorer: &Explorer,
-    language: Language,
-    family: Family,
-    actions: &mut Vec<Action>,
-) {
-    let Some(connection) = tab.connection.filter(|_| language == Language::Sql) else {
-        tab.hints.list.clear();
-        return;
-    };
-    for key in tab.hints.refresh(&tab.sql, connection, explorer, family) {
-        let (_, schema, name) = key.clone();
-        if !explorer.indexes.contains_key(&key) {
-            actions.push(Action::LoadIndexes(
-                connection,
-                schema.clone(),
-                name.clone(),
-            ));
-        }
-        if !explorer.columns.contains_key(&key) {
-            actions.push(Action::LoadColumns(connection, schema, name));
-        }
-    }
-}
-
-impl VioletApp {
-    /// Reads a table's indexes, unless they are read or on their way.
-    pub(super) fn load_indexes(&mut self, connection: ConnectionId, schema: String, table: String) {
-        let key = (connection, schema, table);
-        let family = self.family(connection);
-        if let Some(request) = request_indexes(&self.backend, &mut self.explorer, family, &key) {
-            self.index_requests.insert(request, key);
-        }
-    }
 }

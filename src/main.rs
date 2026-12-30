@@ -6,9 +6,6 @@
 //! a WebAssembly provider installed on demand (`violet-providers`).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-// While the interface moves to higanbana-gpui, the egui screens not yet
-// ported stay compiled but unused under `gpui`.
-#![cfg_attr(feature = "gpui", allow(dead_code, unused_imports))]
 
 mod agent;
 mod ai;
@@ -20,7 +17,6 @@ mod editing;
 mod export;
 mod format;
 mod geometry;
-#[cfg(feature = "gpui")]
 mod gpui;
 mod health;
 mod hints;
@@ -36,8 +32,6 @@ mod timing;
 mod ui;
 mod update;
 
-#[cfg(not(feature = "gpui"))]
-use std::cell::RefCell;
 use std::sync::Arc;
 
 use violet_app::{Backend, ProfileService};
@@ -52,10 +46,8 @@ use violet_storage::{
 
 use settings::Settings;
 use ui::Services;
-#[cfg(not(feature = "gpui"))]
-use ui::VioletApp;
 
-/// What every interface starts from: the services, the settings, and the
+/// What the interface starts from: the services, the settings, and the
 /// errors met on the way, as `(title, detail)`.
 pub struct Startup {
     pub services: Services,
@@ -93,10 +85,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|| AppDirs::at(".violet"));
     init_logging(&dirs);
 
-    #[cfg(feature = "gpui")]
     let result = gpui::run(dirs, launch);
-    #[cfg(not(feature = "gpui"))]
-    let result = run_egui(dirs, launch).map_err(Into::into);
 
     // The update helper waits for this process to exit before installing,
     // and gives up after a minute: exit now rather than wait on database
@@ -225,85 +214,6 @@ fn start(
         errors,
     })
 }
-
-/// Runs the egui interface.
-#[cfg(not(feature = "gpui"))]
-fn run_egui(dirs: AppDirs, launch: fastframe_update::Launch) -> eframe::Result {
-    let viewport = egui::ViewportBuilder::default()
-        .with_title("Violet")
-        .with_app_id("dev.violet.Violet")
-        .with_inner_size([1360.0, 860.0])
-        .with_min_inner_size([880.0, 560.0])
-        // The title bar, taskbar and Alt+Tab icon on Windows and Linux;
-        // macOS takes the bundle's.
-        .with_icon(
-            eframe::icon_data::from_png_bytes(include_bytes!("../assets/app/violet.png"))
-                .unwrap_or_default(),
-        )
-        // Draw under the title bar on macOS; the header leaves room for the
-        // traffic lights (fastframe-macos).
-        .with_fullsize_content_view(true)
-        .with_titlebar_shown(false)
-        .with_title_shown(false);
-
-    // What the app is built from, taken by the renderer that gets the
-    // window up.
-    let begin = RefCell::new(Some((dirs, launch)));
-    let create =
-        |cc: &eframe::CreationContext<'_>| -> Result<Box<dyn eframe::App>, Box<dyn std::error::Error + Send + Sync>> {
-            let Some((dirs, launch)) = begin.take() else {
-                return Err("Violet has already started".into());
-            };
-            let ctx = cc.egui_ctx.clone();
-            let settings = read_settings(&dirs);
-            ui::theme::install(&ctx, settings.theme.into());
-            egui_extras::install_image_loaders(&ctx);
-            fastframe_icons::install::<ui::icons::Icon>(&ctx);
-
-            let repaint = ctx.clone();
-            let Startup {
-                services,
-                settings,
-                errors,
-            } = start(dirs, launch, settings, Arc::new(move || repaint.request_repaint()))?;
-            let errors = errors
-                .into_iter()
-                .map(|(title, body)| ui::toast_error(title, body))
-                .collect();
-            Ok(Box::new(VioletApp::new(&ctx, services, settings, errors)))
-        };
-
-    let mut result = Ok(());
-    for &renderer in RENDERERS {
-        let options = eframe::NativeOptions {
-            viewport: viewport.clone(),
-            centered: true,
-            renderer,
-            ..Default::default()
-        };
-        result = eframe::run_native("Violet", options, Box::new(&create));
-        // Only a renderer that could not open the window is worth another
-        // try: once the app has started, its error is the app's.
-        match &result {
-            Err(error) if begin.borrow().is_some() => {
-                log::warn!("the {renderer} renderer could not start: {error}");
-            }
-            _ => break,
-        }
-    }
-    result
-}
-
-/// The renderers to open the window with, in order.
-///
-/// On Windows, OpenGL (glow) first: it takes about a third of the memory
-/// wgpu does (~70 MB against ~250 MB), which sets up a Direct3D 12 or
-/// Vulkan device with its shader compilers. wgpu stays for machines with
-/// no usable OpenGL, such as some virtual machines and remote desktops.
-#[cfg(all(windows, not(feature = "gpui")))]
-const RENDERERS: &[eframe::Renderer] = &[eframe::Renderer::Glow, eframe::Renderer::Wgpu];
-#[cfg(all(not(windows), not(feature = "gpui")))]
-const RENDERERS: &[eframe::Renderer] = &[eframe::Renderer::Wgpu];
 
 fn init_logging(dirs: &AppDirs) {
     let state = dirs.state_dir();

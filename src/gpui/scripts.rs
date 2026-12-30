@@ -1,9 +1,8 @@
 //! Saving editors as scripts, opening them again, and the folders they are
-//! kept in. Where a script goes and what moves with it are the egui
-//! interface's (`ui::script_flow`).
+//! kept in. Where a script goes and what moves with it are
+//! `ui::script_flow`'s.
 
 use std::path::PathBuf;
-use std::time::Duration;
 
 use higanbana_gpui::components::{
     Button, Callout, CalloutKind, Component, Dialog, DialogSize, DropdownMenu, Input, MenuItem,
@@ -67,6 +66,15 @@ pub enum CloseAnswer {
     Discard,
 }
 
+/// A menu item that closes tabs `ids`, asking once about unsaved scripts.
+fn close_item(label: &'static str, ids: Vec<u64>) -> MenuItem<Shell> {
+    let none = ids.is_empty();
+    MenuItem::action(label, move |shell: &mut Shell, _| {
+        shell.ask_close_all(&ids);
+    })
+    .disabled(none)
+}
+
 impl Tab {
     /// Whether the script has changes its file does not.
     pub(super) fn unsaved(&self) -> bool {
@@ -115,6 +123,23 @@ impl Shell {
             confirm.tabs.push(id);
         }
         false
+    }
+
+    /// Closes several tabs, or none of them until the user says what
+    /// becomes of their unsaved changes. Returns whether they closed.
+    pub(super) fn ask_close_all(&mut self, ids: &[u64]) -> bool {
+        let unsaved = |id: &u64| self.tab(*id).is_some_and(Tab::unsaved);
+        if ids.iter().any(unsaved) {
+            self.close_confirm = Some(CloseConfirm {
+                tabs: ids.to_vec(),
+                quit: false,
+            });
+            return false;
+        }
+        for id in ids {
+            self.close_tab_id(*id);
+        }
+        true
     }
 
     /// The window was asked to close: with unsaved scripts it stays, and
@@ -574,6 +599,21 @@ impl Shell {
             self.info("There is a folder with this name there");
             return;
         }
+        // The nodes in it are new ones to the tree: those that were open open
+        // again.
+        let within = format!("{}/", from.folder);
+        let open: Vec<String> = self
+            .script_folders
+            .iter()
+            .filter(|at| at.connection == from.connection && at.database == from.database)
+            .map(|at| at.folder.clone())
+            .filter(|folder| *folder == from.folder || folder.starts_with(&within))
+            .filter(|folder| {
+                self.tree
+                    .scripts_node(from.connection, &from.database, folder)
+                    .is_some_and(|node| self.tree_state.is_expanded(node))
+            })
+            .collect();
         match store.move_folder(from.connection, &from.database, &from.folder, &to) {
             Ok((from_dir, to_dir)) => {
                 for file in self.tabs.iter_mut().filter_map(|tab| tab.file.as_mut()) {
@@ -582,6 +622,10 @@ impl Shell {
                     }
                 }
                 self.reload_scripts();
+                for folder in open {
+                    let moved = format!("{to}{}", &folder[from.folder.len()..]);
+                    self.expand(self.tree.scripts_node(from.connection, &from.database, &moved));
+                }
             }
             Err(error) => self.fail("Could not move the folder", error.to_string()),
         }
@@ -642,8 +686,8 @@ impl Shell {
                     MenuItem::separator(),
                     action("Show in folder", |_, path, cx| cx.reveal_path(path))
                         .icon("folder-open"),
-                    action("Copy path", |_, path, cx| {
-                        cx.clipboard_set_text(&path.display().to_string());
+                    action("Copy path", |shell, path, cx| {
+                        shell.copy_text(&path.display().to_string(), cx);
                     })
                     .icon("copy"),
                 ]
@@ -704,14 +748,31 @@ impl Shell {
                 .icon("scroll-text"),
             );
         }
-        DropdownMenu::new(
+        let menu = DropdownMenu::new(
             "script-menu",
             &self.script_menu,
             |shell: &mut Self| &mut shell.script_menu,
             trigger,
         )
         .items(items)
-        .render(cx)
+        .render(cx);
+        let tip = match &tab.file {
+            Some(file) => file.path.display().to_string(),
+            None => "Not saved to a file yet".to_owned(),
+        };
+        self.tip(cx, "script-tip", tip, menu)
+    }
+
+    /// The menu of the empty part of the tab strip.
+    pub(super) fn strip_items(&self) -> Vec<MenuItem<Self>> {
+        let ids = |keep: fn(&Tab) -> bool| {
+            let tabs = self.tabs.iter().filter(|tab| keep(tab));
+            tabs.map(|tab| tab.id).collect()
+        };
+        vec![
+            close_item("Close saved", ids(|tab| !tab.unsaved())),
+            close_item("Close all", ids(|_| true)),
+        ]
     }
 
     /// What a tab's own menu adds to closing: keeping its script.
@@ -719,34 +780,23 @@ impl Shell {
         let Some(tab) = self.tab(id) else {
             return Vec::new();
         };
-        let strip: Vec<u64> = self.tabs.iter().map(|tab| tab.id).collect();
-        let at = strip.iter().position(|tab| *tab == id).unwrap_or(0);
-        let close = |label: &'static str, ids: Vec<u64>| {
-            let none = ids.is_empty();
-            MenuItem::action(label, move |shell: &mut Self, _| {
-                for id in &ids {
-                    shell.ask_close(*id);
-                }
-            })
-            .disabled(none)
-        };
-        let saved = self
+        let left = self
             .tabs
             .iter()
-            .filter(|tab| !tab.unsaved())
             .map(|tab| tab.id)
+            .take_while(|tab| *tab != id)
             .collect();
-        let closing = [
-            close("Close to the left", strip[..at].to_vec()),
-            close("Close saved", saved),
-            close("Close all", strip.clone()),
-        ];
+        let mut closing = vec![close_item("Close to the left", left)];
+        closing.extend(self.strip_items());
         let mut items = Vec::new();
         if tab.reading.ran.is_some() {
-            items.push(
+            let refresh =
                 MenuItem::action("Refresh", move |shell: &mut Self, _| shell.refresh_rows(id))
-                    .icon("refresh-cw"),
-            );
+                    .icon("refresh-cw");
+            items.push(match keys::keystroke(Command::Refresh) {
+                Some(stroke) => refresh.keystroke(&stroke),
+                None => refresh,
+            });
         }
         if tab.reading.view.is_some() {
             items.extend(closing);
@@ -765,8 +815,8 @@ impl Shell {
         if let Some(file) = &tab.file {
             let (path, shown) = (file.path.display().to_string(), file.path.clone());
             items.push(
-                MenuItem::action("Copy path", move |_: &mut Self, cx| {
-                    cx.clipboard_set_text(&path);
+                MenuItem::action("Copy path", move |shell: &mut Self, cx| {
+                    shell.copy_text(&path, cx);
                 })
                 .icon("copy"),
             );
@@ -915,7 +965,8 @@ impl Shell {
         let names: Vec<String> = confirm
             .tabs
             .iter()
-            .filter_map(|id| Some(self.tab(*id)?.title.clone()))
+            .filter_map(|id| self.tab(*id).filter(|tab| tab.unsaved()))
+            .map(|tab| tab.title.clone())
             .collect();
         let (title, question) = script_flow::close_question(&names, confirm.quit);
         let answer = |id: &'static str, label: &'static str, answer: CloseAnswer| {

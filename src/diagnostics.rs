@@ -7,6 +7,8 @@
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
+use violet_core::ConnectionId;
+
 use crate::completion::{self, Catalog, Options};
 use crate::dialect::Family;
 use crate::sql::{Token, TokenKind};
@@ -28,34 +30,31 @@ pub struct Diagnostic {
     pub severity: Severity,
 }
 
+/// The text an editor shows: its version and the connection it runs on.
+pub type Shown = (u64, Option<ConnectionId>);
+
 /// Problems found for the text an editor shows, found again once the text
-/// has stood still and now and then after, as the catalog fills in.
+/// has stood still, and when what the catalog says of it changes.
 #[derive(Default)]
 pub struct Tracker {
     /// The text last shown, which `found` is about once `fresh`.
-    seen: String,
+    seen: Option<Shown>,
     /// When `seen` last changed.
     since: Option<Instant>,
     found: Vec<Diagnostic>,
     fresh: bool,
-    /// When `found` was made.
-    computed: Option<Instant>,
 }
 
 impl Tracker {
     /// How long the text stands still before it is read: typing a name
     /// leaves it unfinished for a while.
     pub const SETTLE: Duration = Duration::from_millis(400);
-    /// How long what was found is trusted before looking again, the
-    /// catalog having loaded more since.
-    pub const REFRESH: Duration = Duration::from_secs(2);
 
     /// Notes that `text` is shown at `now`; true when its problems are due
     /// to be found, which [`Self::store`] then keeps.
-    pub fn due(&mut self, text: &str, now: Instant) -> bool {
-        if self.since.is_none() || self.seen != text {
-            self.seen.clear();
-            self.seen.push_str(text);
+    pub fn due(&mut self, text: Shown, now: Instant) -> bool {
+        if self.seen != Some(text) {
+            self.seen = Some(text);
             self.since = Some(now);
             self.found.clear();
             self.fresh = false;
@@ -63,27 +62,21 @@ impl Tracker {
         let settled = self
             .since
             .is_some_and(|since| now.duration_since(since) >= Self::SETTLE);
-        let stale = self
-            .computed
-            .is_none_or(|at| now.duration_since(at) >= Self::REFRESH);
-        settled && (!self.fresh || stale)
+        settled && !self.fresh
     }
 
     /// Keeps the problems of the text last shown.
-    pub fn store(&mut self, found: Vec<Diagnostic>, now: Instant) {
+    pub fn store(&mut self, found: Vec<Diagnostic>) {
         self.found = found;
         self.fresh = true;
-        self.computed = Some(now);
     }
 
     /// Has the text read again: what the catalog says of it changed.
-    #[cfg(feature = "gpui")]
     pub fn expire(&mut self) {
-        self.computed = None;
+        self.fresh = false;
     }
 
     /// Whether the text last shown stood still and was read.
-    #[cfg(feature = "gpui")]
     pub fn settled(&self) -> bool {
         self.fresh
     }
@@ -100,17 +93,6 @@ impl Tracker {
     /// The problems of the text last shown; none while it changes.
     pub fn found(&self) -> &[Diagnostic] {
         &self.found
-    }
-
-    /// The problems to mark with the cursor at `cursor`, less the one it
-    /// is in the middle of writing.
-    pub fn marks(&self, cursor: usize) -> Vec<(Range<usize>, Severity)> {
-        self.found
-            .iter()
-            .filter(|found| !(found.range.start <= cursor && cursor <= found.range.end))
-            .take(200)
-            .map(|found| (found.range.clone(), found.severity))
-            .collect()
     }
 }
 
@@ -160,10 +142,16 @@ pub fn syntax(text: &str, family: Family) -> Vec<Diagnostic> {
         }));
     };
     let (tokens, separators) = completion::lex(text, family);
+    // Both are in the text's order. MySQL's separators are no tokens.
+    let mut separators = separators.into_iter().peekable();
     for token in tokens {
         let body = &text[token.range.clone()];
-        if separators.contains(&token.range) {
+        let mut separator = false;
+        while let Some(ended) = separators.next_if(|s| s.start <= token.range.start) {
             flush(&mut open, &mut found);
+            separator |= ended == token.range;
+        }
+        if separator {
             continue;
         }
         match token.kind {
@@ -231,24 +219,35 @@ mod tests {
             severity: Severity::Warning,
         };
         let mut tracker = Tracker::default();
-        assert!(!tracker.due("SELECT ", start));
+        let (first, second) = ((1, None), (2, None));
+        assert!(!tracker.due(first, start));
         assert_eq!(tracker.wait(later(100)), Some(Duration::from_millis(300)));
-        assert!(tracker.due("SELECT ", later(400)));
-        tracker.store(vec![problem.clone()], later(400));
+        assert!(tracker.due(first, later(400)));
+        tracker.store(vec![problem]);
         assert_eq!(tracker.found().len(), 1);
         assert_eq!(tracker.wait(later(450)), None);
-        // Nothing to do again until the problems are old.
-        assert!(!tracker.due("SELECT ", later(1000)));
-        assert!(tracker.due("SELECT ", later(2400)));
+        // Nothing to do again until the catalog says something else.
+        assert!(!tracker.due(first, later(60_000)));
+        tracker.expire();
+        assert_eq!(tracker.found().len(), 1, "they stay until then");
+        assert!(tracker.due(first, later(60_000)));
         // Typing drops them at once and starts the wait over.
-        assert!(!tracker.due("SELECT a", later(2500)));
+        assert!(!tracker.due(second, later(62_500)));
         assert!(tracker.found().is_empty());
-        assert!(!tracker.due("SELECT a", later(2800)));
-        assert!(tracker.due("SELECT a", later(2900)));
-        // The word being written is not marked.
-        tracker.store(vec![problem], later(2900));
-        assert_eq!(tracker.marks(9).len(), 0);
-        assert_eq!(tracker.marks(11).len(), 1);
+        assert!(!tracker.due(second, later(62_800)));
+        assert!(tracker.due(second, later(62_900)));
+        // The same text means something else on another connection.
+        tracker.store(Vec::new());
+        assert!(!tracker.due((2, Some(ConnectionId::new())), later(63_000)));
+    }
+
+    #[test]
+    fn a_parenthesis_left_open_stays_in_its_statement() {
+        for family in [Family::Postgres, Family::MySql] {
+            let found = syntax("SELECT (1; SELECT 2);", family);
+            let at: Vec<usize> = found.iter().map(|d| d.range.start).collect();
+            assert_eq!(at, [7, 19], "{family:?}");
+        }
     }
 
     #[test]
@@ -294,5 +293,72 @@ mod tests {
         assert!(is(marked("SELECT '( abc"), &[("'", "Unclosed string")]));
         // A line comment ends with its line, so it is never open.
         assert!(marked("SELECT 1 -- (").is_empty());
+    }
+
+    /// What an editor asks of a long script, at a size and at twice it: a
+    /// time that grows more than twice is not linear.
+    ///
+    /// `cargo test --release long_script_timing -- --ignored --nocapture`
+    #[test]
+    #[ignore = "timing"]
+    fn long_script_timing() {
+        use crate::completion::History;
+        use crate::ui::assist::Source;
+        use crate::ui::state::Explorer;
+        let reads = |count: usize| -> String {
+            (0..count)
+                .map(|n| format!("SELECT id, t.name FROM table_{n} t WHERE id = {n}; -- note\n"))
+                .collect()
+        };
+        let makes = |count: usize| -> String {
+            (0..count)
+                .map(|n| format!("CREATE TABLE t_{n} (id int, name text);\nSELECT t_{n}.id FROM t_{n};\n"))
+                .collect()
+        };
+        let explorer = Explorer::default();
+        for (script, text) in [
+            ("reads", &reads as &dyn Fn(usize) -> String),
+            ("creates", &makes),
+        ] {
+            for family in [Family::Postgres, Family::MySql] {
+                let source = Source {
+                    explorer: &explorer,
+                    connection: None,
+                    language: violet_core::Language::Sql,
+                    family,
+                    dialect: violet_core::SqlDialect::ANSI,
+                    case: Default::default(),
+                    history: Some(&History::default()),
+                };
+                let run = |name: &str, f: &dyn Fn(&str)| {
+                    let times = [1500, 3000].map(|count| {
+                        let text = text(count);
+                        let start = Instant::now();
+                        f(&text);
+                        start.elapsed()
+                    });
+                    let growth = times[1].as_secs_f64() / times[0].as_secs_f64();
+                    println!("{script:8} {family:?} {name:12} {times:>10.1?}  x{growth:.1}");
+                };
+                run("syntax", &|text| drop(syntax(text, family)));
+                run("names", &|text| {
+                    source.with(|a| drop(completion::unknown_names(text, a.catalog, &a.options)));
+                });
+                run("complete", &|text| {
+                    let text = format!("{text}SELECT * FROM t");
+                    source.with(|a| drop(a.complete(&text, text.len())));
+                });
+                run("opens", &|text| {
+                    completion::opens_by_itself(text, text.len());
+                });
+                run("hover", &|text| {
+                    source.with(|a| drop(completion::hover(text, text.len() / 2, a.catalog, &a.options)));
+                });
+                run("signature", &|text| drop(completion::sql_signature(text, text.len(), family)));
+                run("statement", &|text| drop(crate::sql::statement_at(text, text.len() / 2)));
+                run("plan", &|text| drop(crate::sql::plan(text)));
+                run("format", &|text| drop(crate::format::format(text, Default::default())));
+            }
+        }
     }
 }

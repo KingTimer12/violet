@@ -1,14 +1,12 @@
 //! What the interface remembers about connections and their catalogs.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::dialect::Family;
 
-use violet_core::{
-    ColumnInfo, ConnectionId, DbObject, ForeignKey, Language, ObjectKind, ServerInfo,
-};
+use violet_core::{ColumnInfo, ConnectionId, DbObject, ForeignKey, Language, ServerInfo};
 
 /// Something fetched from a database.
 #[derive(Clone, Debug, Default)]
@@ -21,10 +19,6 @@ pub enum Loadable<T> {
 }
 
 impl<T> Loadable<T> {
-    pub fn is_loading(&self) -> bool {
-        matches!(self, Self::Loading)
-    }
-
     pub fn from_result<U: Into<T>>(result: violet_core::Result<U>) -> Self {
         match result {
             Ok(value) => Self::Ready(value.into()),
@@ -165,26 +159,6 @@ impl Link {
     }
 }
 
-/// A node of the object tree, as expansion and selection remember it.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum NodeKey {
-    Connection(ConnectionId),
-    /// A database of a connection that shows them all.
-    Database(ConnectionId, String),
-    /// A folder of saved connections, by its `/`-separated path.
-    ConnectionFolder(String),
-    /// The scripts saved for a connection.
-    Scripts(ConnectionId),
-    /// A folder of a connection's scripts: its database and path.
-    ScriptFolder(ConnectionId, String, String),
-    Schema(ConnectionId, String),
-    Group(ConnectionId, String, ObjectKind),
-    Object(ConnectionId, String, String),
-    /// A folder of a session's database: its schemas, triggers, roles or
-    /// extensions.
-    Folder(ConnectionId, Folder),
-}
-
 /// The folders a database opens into, as in DBeaver.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Folder {
@@ -263,10 +237,9 @@ impl Keys {
     }
 }
 
-/// Catalogs fetched so far, and the tree's expansion.
+/// Catalogs fetched so far.
 ///
-/// Lists are shared slices: the tree takes a handle each frame while it
-/// mutates expansion, and cloning an `Arc` is a counter bump where cloning
+/// Lists are shared slices: cloning an `Arc` is a counter bump where cloning
 /// a schema's thousand objects would be a thousand allocations.
 #[derive(Default)]
 pub struct Explorer {
@@ -295,8 +268,6 @@ pub struct Explorer {
     pub key_matches: HashMap<PrefixKey, Loadable<Arc<[DbObject]>>>,
     /// Each driver's language, by driver id, as installed.
     pub languages: HashMap<String, Language>,
-    pub expanded: HashSet<NodeKey>,
-    pub selected: Option<NodeKey>,
     /// The schemas shown per `connection/database` (see
     /// [`Explorer::schema_scope`]), as the settings keep them.
     pub schema_filters: BTreeMap<String, BTreeSet<String>>,
@@ -312,11 +283,6 @@ pub struct Explorer {
     pub hint_rev: u64,
     /// What is known of each connection's health.
     pub metrics: HashMap<ConnectionId, crate::metrics::Metrics>,
-    /// A node was clicked since this was last cleared.
-    pub picked: bool,
-    /// The tree was clicked last, so F-key shortcuts act on its selection.
-    pub focused: bool,
-    pub filter: String,
 }
 
 impl Explorer {
@@ -328,26 +294,6 @@ impl Explorer {
     /// `id`'s transaction: auto-commit, none open, until told otherwise.
     pub fn transaction(&self, id: ConnectionId) -> violet_app::Transaction {
         self.transactions.get(&id).copied().unwrap_or_default()
-    }
-
-    pub fn is_expanded(&self, key: &NodeKey) -> bool {
-        self.expanded.contains(key)
-    }
-
-    /// Selects a node the user clicked.
-    pub fn pick(&mut self, key: NodeKey) {
-        self.selected = Some(key);
-        self.picked = true;
-        self.focused = true;
-    }
-
-    pub fn toggle(&mut self, key: NodeKey) -> bool {
-        if self.expanded.remove(&key) {
-            false
-        } else {
-            self.expanded.insert(key);
-            true
-        }
     }
 
     /// Stores a page of a key-value database's keys, matching the glob
@@ -564,28 +510,6 @@ impl Explorer {
     pub fn remove(&mut self, id: ConnectionId) {
         self.forget(id);
         self.links.remove(&id);
-        self.expanded.retain(|key| owner(key) != Some(id));
-        if self
-            .selected
-            .as_ref()
-            .is_some_and(|key| owner(key) == Some(id))
-        {
-            self.selected = None;
-        }
-    }
-}
-
-fn owner(key: &NodeKey) -> Option<ConnectionId> {
-    match key {
-        NodeKey::Connection(id)
-        | NodeKey::Database(id, _)
-        | NodeKey::Scripts(id)
-        | NodeKey::ScriptFolder(id, ..)
-        | NodeKey::Schema(id, _)
-        | NodeKey::Group(id, _, _)
-        | NodeKey::Object(id, _, _)
-        | NodeKey::Folder(id, _) => Some(*id),
-        NodeKey::ConnectionFolder(_) => None,
     }
 }
 
@@ -829,7 +753,7 @@ mod tests {
                 .foreign_keys_loaded(id, "public".into(), failure(), now)
                 .is_some()
         );
-        assert!(explorer.foreign_keys[&key].is_loading());
+        assert!(matches!(explorer.foreign_keys[&key], Loadable::Loading));
         assert!(
             explorer
                 .foreign_keys_loaded(id, "public".into(), failure(), now)
@@ -893,7 +817,7 @@ mod tests {
         for _ in 0..2 {
             let wait = explorer.objects_loaded(id, "public".into(), objects_failure(), now);
             assert!(wait.is_some());
-            assert!(explorer.objects[&objects].is_loading());
+            assert!(matches!(explorer.objects[&objects], Loadable::Loading));
         }
         let wait = explorer.objects_loaded(id, "public".into(), objects_failure(), now);
         assert!(wait.is_none());
@@ -905,7 +829,7 @@ mod tests {
             explorer.columns_loaded(id, "public".into(), "orders".into(), result, now)
         };
         assert!(load(&mut explorer, failed()).is_some());
-        assert!(explorer.columns[&columns].is_loading());
+        assert!(matches!(explorer.columns[&columns], Loadable::Loading));
         assert!(load(&mut explorer, failed()).is_some());
         assert!(load(&mut explorer, failed()).is_none());
         assert!(matches!(explorer.columns[&columns], Loadable::Failed(_)));

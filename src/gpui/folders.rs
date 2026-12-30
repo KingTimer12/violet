@@ -46,8 +46,8 @@ impl Shell {
         if name.is_empty() {
             return Err("Type a name.".into());
         }
-        if name.contains('/') {
-            return Err("A folder name cannot hold /.".into());
+        if name.contains(['/', '\\']) {
+            return Err("A folder name cannot hold / or \\.".into());
         }
         let path = folder_path(parent, name);
         if self.services.profiles.folders().contains(&path) {
@@ -113,15 +113,39 @@ impl Shell {
     /// folder it is or is in, scripts within their connection.
     pub(super) fn drop_nodes(&mut self, dragged: &[NodeId], target: NodeId, at: DropPosition) {
         let folder = match self.tree.key(target) {
-            Some(NodeKey::ConnectionFolder(path)) if at == DropPosition::Inside => path.clone(),
-            // Beside a folder is in the one it is in.
-            Some(NodeKey::ConnectionFolder(path)) => violet_app::parent_folder(path).to_owned(),
+            // Folders are listed by name: anywhere on one is in it, but
+            // what is somewhere in it already leaves it by its edges.
+            Some(NodeKey::ConnectionFolder(path)) => {
+                let within = format!("{path}/");
+                let inside = dragged.iter().any(|node| match self.tree.key(*node) {
+                    Some(NodeKey::Connection(id)) => self
+                        .services
+                        .profiles
+                        .get(*id)
+                        .is_some_and(|profile| {
+                            profile.folder == *path || profile.folder.starts_with(&within)
+                        }),
+                    Some(NodeKey::ConnectionFolder(folder)) => folder.starts_with(&within),
+                    _ => false,
+                });
+                if inside && at != DropPosition::Inside {
+                    violet_app::parent_folder(path).to_owned()
+                } else {
+                    path.clone()
+                }
+            }
             Some(NodeKey::Connection(id)) => match self.services.profiles.get(*id) {
                 Some(profile) => profile.folder.clone(),
                 None => return,
             },
             _ => return self.drop_scripts(dragged, target),
         };
+        self.file_nodes(dragged, &folder);
+    }
+
+    /// Moves the connections and folders of `dragged` to `folder`, or to the
+    /// top level when it is empty.
+    pub(super) fn file_nodes(&mut self, dragged: &[NodeId], folder: &str) {
         let keys: Vec<NodeKey> = dragged
             .iter()
             .filter_map(|node| self.tree.key(*node).cloned())
@@ -135,9 +159,9 @@ impl Shell {
                         .get(id)
                         .is_some_and(|profile| profile.folder != folder) =>
                 {
-                    self.move_connection(id, &folder);
+                    self.move_connection(id, folder);
                 }
-                NodeKey::ConnectionFolder(path) => self.move_connection_folder(&path, &folder),
+                NodeKey::ConnectionFolder(path) => self.move_connection_folder(&path, folder),
                 _ => {}
             }
         }

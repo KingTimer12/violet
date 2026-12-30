@@ -221,6 +221,7 @@ impl Shell {
                         .error(wrong),
                 );
                 dialog
+                    .initial_focus("vault-current")
                     .child(form.render(cx))
                     .footer(div().gap(8.0).child(cancel).child(unlock))
                     .render(cx)
@@ -257,6 +258,8 @@ impl Shell {
                             .control_id("vault-current")
                             .error(wrong),
                     );
+                } else if let Some(wrong) = wrong {
+                    form = form.child(Callout::<Self>::new(CalloutKind::Error, wrong).render(cx));
                 }
                 form = form
                     .field(Field::new("New master password", new).control_id("vault-new"))
@@ -286,6 +289,7 @@ impl Shell {
                     );
                 }
                 dialog
+                    .initial_focus(if has_password { "vault-current" } else { "vault-new" })
                     .child(form.render(cx))
                     .footer(buttons.child(set))
                     .render(cx)

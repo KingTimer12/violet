@@ -453,14 +453,20 @@ impl Shell {
                     .whitespace_nowrap(),
             )
             .child(icon("chevron-down").size(12.0));
-        DropdownMenu::new(
+        let menu = DropdownMenu::new(
             "project-menu",
             &self.projects.menu,
             |shell: &mut Self| &mut shell.projects.menu,
             trigger,
         )
         .items(items)
-        .render(cx)
+        .render(cx);
+        self.tip(
+            cx,
+            "project-tip",
+            "Workspace: its own connections, editors and scripts",
+            menu,
+        )
     }
 
     pub(super) fn project_dialogs(&self, cx: &mut RenderCx<'_, Self>) -> Vec<Element<Self>> {

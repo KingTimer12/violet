@@ -14,18 +14,17 @@ license = "MIT"
 violet-core = { path = "crates/violet-core" }
 violet-app = { path = "crates/violet-app" }
 violet-providers = { path = "crates/violet-providers" }
-violet-sdk = { path = "crates/violet-sdk" }
 violet-storage = { path = "crates/violet-storage" }
 violet-backup = { path = "crates/violet-backup" }
 violet-wasm = { path = "crates/violet-wasm" }
 violet-lang = { path = "crates/violet-lang" }
+violet-window = { path = "crates/violet-window" }
 
 async-trait = "0.1"
 directories = "6"
 # Profiling (hotpath.rs). Without the `hotpath` feature its macros expand
 # to the code they wrap: nothing is measured and nothing is linked.
 hotpath = { version = "0.28.6", default-features = false }
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -59,44 +58,34 @@ violet-wasm.workspace = true
 violet-storage.workspace = true
 violet-backup.workspace = true
 violet-lang.workspace = true
+violet-window.workspace = true
 hotpath.workspace = true
 log.workspace = true
 serde.workspace = true
 uuid.workspace = true
-zeroize.workspace = true
 # Local times in the query history. Already in the tree via fastframe-log.
 jiff = "0.2"
 rfd = "0.17"
-# Debug-only screenshots (src/ui/devtools.rs). Already in the tree via arboard.
+# The window icon.
 image = { version = "0.25", default-features = false, features = ["png"] }
 
-eframe = "0.36.1"
-egui = "0.36.1"
-egui_extras = { version = "0.36.1", features = ["svg"] }
-
-fastframe-text = { git = "https://github.com/crmne/fastframe", tag = "v0.2.3" }
-fastframe-fonts = { git = "https://github.com/crmne/fastframe", tag = "v0.2.3" }
-fastframe-icons = { git = "https://github.com/crmne/fastframe", tag = "v0.2.3" }
 fastframe-log = { git = "https://github.com/crmne/fastframe", tag = "v0.2.3" }
-fastframe-macos = { git = "https://github.com/crmne/fastframe", tag = "v0.2.3" }
 # Self-update from the GitHub releases (src/update.rs).
 fastframe-update = { git = "https://github.com/crmne/fastframe", tag = "v0.6.0" }
 anyhow = "1"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 serde_json.workspace = true
-# The new interface (feature `gpui`), replacing egui/eframe/fastframe.
-higanbana-gpui = { git = "https://github.com/KingTimer12/higanbana-client", rev = "3d95792bc1b2eec52caff1089b60fc9f51bc4de7", optional = true }
+# The interface, on Windows and macOS.
+higanbana-gpui = { git = "https://github.com/KingTimer12/higanbana-client", rev = "ba432c414543fcd0285369ce7f56f2c1f35512b6" }
 # Waits for the async file dialogs off the UI thread.
-pollster = { version = "0.4", optional = true }
+pollster = "0.4"
 
 [build-dependencies]
 # The Windows executable's icon (build.rs).
 winresource = "0.1"
 
 [features]
-# The higanbana-gpui interface (Windows and macOS), under migration from egui.
-gpui = ["dep:higanbana-gpui", "dep:pollster"]
 # `cargo run --features hotpath`: times the hot paths (frames, queries,
 # provider calls, downloads) and prints a report on exit; meanwhile the
 # `hotpath` TUI shows it live. `hotpath-alloc` adds allocations.
@@ -107,7 +96,7 @@ hotpath-alloc = ["hotpath", "hotpath/hotpath-alloc"]
 workspace = true
 
 [profile.release]
-# Whole-program LTO lets LLVM inline across crates (egui, wasmtime,
+# Whole-program LTO lets LLVM inline across crates (higanbana-gpui, wasmtime,
 # the domain crates); one codegen unit gives it the whole picture.
 lto = "fat"
 codegen-units = 1
@@ -120,18 +109,3 @@ strip = true
 # while iterating; Violet's own crates keep fast incremental builds.
 [profile.dev.package."*"]
 opt-level = 2
-
-# fastframe builds against forks of egui and winit with fixes not yet
-# released upstream. Patches only apply at the root, so they live here.
-[patch.crates-io]
-ecolor = { git = "https://github.com/crmne/egui", rev = "ba6790fe7cf46e58e8d27ce1524cbfdee745e938" }
-eframe = { git = "https://github.com/crmne/egui", rev = "ba6790fe7cf46e58e8d27ce1524cbfdee745e938" }
-egui = { git = "https://github.com/crmne/egui", rev = "ba6790fe7cf46e58e8d27ce1524cbfdee745e938" }
-egui-wgpu = { git = "https://github.com/crmne/egui", rev = "ba6790fe7cf46e58e8d27ce1524cbfdee745e938" }
-egui-winit = { git = "https://github.com/crmne/egui", rev = "ba6790fe7cf46e58e8d27ce1524cbfdee745e938" }
-egui_extras = { git = "https://github.com/crmne/egui", rev = "ba6790fe7cf46e58e8d27ce1524cbfdee745e938" }
-egui_glow = { git = "https://github.com/crmne/egui", rev = "ba6790fe7cf46e58e8d27ce1524cbfdee745e938" }
-emath = { git = "https://github.com/crmne/egui", rev = "ba6790fe7cf46e58e8d27ce1524cbfdee745e938" }
-epaint = { git = "https://github.com/crmne/egui", rev = "ba6790fe7cf46e58e8d27ce1524cbfdee745e938" }
-epaint_default_fonts = { git = "https://github.com/crmne/egui", rev = "ba6790fe7cf46e58e8d27ce1524cbfdee745e938" }
-winit = { git = "https://github.com/crmne/winit", rev = "ed7caa9023f10b397f5b6ec8284a840cbd8a6f65" }

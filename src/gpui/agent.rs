@@ -1,5 +1,5 @@
 //! The agent panel beside the editor. The conversation, the protocol and
-//! what the agent may do are the egui panel's (`ui::agent_flow`): it writes
+//! what the agent may do are `ui::agent_flow`'s: it writes
 //! queries, reads the catalog through Violet's tools, and nothing else.
 
 use std::collections::HashSet;
@@ -130,7 +130,7 @@ impl Shell {
         let header = self.agent_header(cx);
         let ui = &self.agent;
         let context = Checkbox::new("agent-context", !ui.panel.no_context)
-            .label("Editor and schema")
+            .label("Send the editor and its schema, never rows")
             .on_change(|shell: &mut Self, on, cx| {
                 shell.agent.panel.no_context = !on;
                 cx.notify();
@@ -143,9 +143,7 @@ impl Shell {
                 cx.notify();
             })
             .on_insert(|shell: &mut Self, code, cx| {
-                if let Some(tab) = shell.tabs.get(shell.active).map(|t| t.id) {
-                    shell.place_in_editor(tab, None, code);
-                }
+                shell.insert_sql(code);
                 cx.notify();
             })
             .insert_when(is_sql)
@@ -230,10 +228,15 @@ impl Shell {
                     .flex_1()
                     .child(text(state).text_color(theme.muted_foreground)),
             )
-            .child(power)
-            .child(fresh)
-            .child(setup)
-            .child(close);
+            .child(self.tip(
+                cx,
+                "agent-power-tip",
+                if running { "Stop the agent" } else { "Start the agent" },
+                power,
+            ))
+            .child(self.tip(cx, "agent-new-tip", "New conversation", fresh))
+            .child(self.tip(cx, "agent-setup-tip", "Agent command", setup))
+            .child(self.tip(cx, "agent-close-tip", "Close the panel", close));
         let header = div().flex_col().flex_shrink_0().child(bar);
         if !ui.setup {
             return header;

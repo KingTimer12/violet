@@ -264,7 +264,7 @@ impl Shell {
         }
     }
 
-    fn submit_copy(&mut self, cx: &mut EventCx) {
+    pub(super) fn submit_copy(&mut self, cx: &mut EventCx) {
         let Some(dialog) = self.copy_dialog.take_if(|dialog| dialog.text.is_ok()) else {
             return;
         };
@@ -338,6 +338,7 @@ impl Shell {
             )
         };
         dialog
+            .initial_focus("copy-format")
             .title("Advanced copy")
             .description(format!(
                 "{} × {}",
@@ -348,9 +349,21 @@ impl Shell {
                 div()
                     .flex_col()
                     .gap(12.0)
+                    .on_key_down(|shell: &mut Self, event, cx| {
+                        if event.key == higanbana_gpui::Key::Enter {
+                            shell.submit_copy(cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    })
                     .child(picker)
                     .child(names)
-                    .child(preview),
+                    .child(preview)
+                    .child(
+                        text("← and → change the format, Enter copies")
+                            .text_size(11.5)
+                            .text_color(super::theme::dim(&theme)),
+                    ),
             )
             .cancel(
                 Button::new("copy-cancel", "Cancel")
@@ -375,7 +388,7 @@ impl Shell {
 
 fn written(pending: &PendingExport, set: &ResultSet, more: bool) -> Toast {
     match save(pending, set, more) {
-        Ok(saved) => Toast::new(saved.message),
+        Ok(message) => Toast::new(message),
         Err(error) => error_toast("Could not export the rows", error),
     }
 }

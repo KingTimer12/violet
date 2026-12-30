@@ -1,6 +1,6 @@
-//! The higanbana-gpui interface (feature `gpui`), replacing the egui one
-//! screen by screen. This first step has the window, the theme, the
-//! connection tree, SQL editors in tabs and a results grid.
+//! The interface, on higanbana-gpui. [`Shell`] owns its state, draws it and
+//! applies what the user does against the application layer; what does not
+//! draw is in `ui`.
 
 mod agent;
 mod ai;
@@ -10,6 +10,8 @@ mod chooser;
 mod chrome;
 mod connection;
 mod data;
+#[cfg(debug_assertions)]
+mod devtools;
 mod edit;
 mod export;
 mod grid;
@@ -39,18 +41,21 @@ mod tests;
 mod tree;
 mod vault;
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use higanbana_gpui::code::CodeEditorState;
 use higanbana_gpui::components::{
     Button, CodeEditor, DocTab, DocTabsState, DocumentTabs, Component, ComponentSize, ContextMenu, DataGridState, DropdownMenu, IconButton, Input, MenuItem,
-    MenuState, NodeId, NodeStatus, Panel, PanelSize, Selection, Splitter, SplitterState, split_fractions, TabPlacement, Toast, Toaster,
-    Toasts, TreeState, TreeView, Variant,
+    GridTarget, MenuState, NodeId, NodeStatus, Panel, PanelSize, Selection, Splitter, SplitterState, split_fractions, TabPlacement, Toast, Toaster,
+    Toasts, TreeDrag, TreeState, TreeView, Variant,
 };
 use higanbana_gpui::prelude::*;
+use higanbana_gpui::gfx::WindowIcon;
 use higanbana_gpui::{Decorations, Responder, size};
 use violet_app::{Event, RequestId};
 use violet_core::{ConnectionId, DbObject, ObjectKind};
@@ -71,29 +76,42 @@ use tasks::{TaskRun, TaskUi};
 use tree::{NodeKey, TreeModel};
 use vault::VaultDialog;
 
-/// Puts egui's Inter on disk, where the library loads fonts from, and
+/// The interface's face (`assets/fonts/Inter-LICENSE.txt`).
+const INTER: &[u8] = include_bytes!("../../assets/fonts/InterVariable.ttf");
+
+/// Puts Inter on disk, where the library loads fonts from, and
 /// returns its folder. Without it the system's face shows.
 fn fonts_dir(dirs: &AppDirs) -> PathBuf {
     let folder = dirs.providers_dir().with_file_name("fonts");
     let file = folder.join("InterVariable.ttf");
     let kept = std::fs::metadata(&file)
-        .is_ok_and(|found| found.len() == fastframe_fonts::INTER.len() as u64);
+        .is_ok_and(|found| found.len() == INTER.len() as u64);
     if !kept
         && let Err(error) = std::fs::create_dir_all(&folder)
-            .and_then(|()| std::fs::write(&file, fastframe_fonts::INTER))
+            .and_then(|()| std::fs::write(&file, INTER))
     {
         log::warn!("font: {error}");
     }
     folder
 }
 
+/// How long the mouse rests on a figure before its card shows.
+const CARD_DELAY: Duration = Duration::from_millis(300);
+
 /// Opens the window and runs until it closes.
 pub fn run(
     dirs: AppDirs,
     launch: fastframe_update::Launch,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // The graphics driver starts on another thread while the rest is set up.
+    higanbana_gpui::gfx::preload_gpu();
     let settings = read_settings(&dirs);
     let theme = theme::for_choice(settings.theme);
+    let starts_dark = match settings.theme {
+        ThemeChoice::System => higanbana_gpui::gfx::system_dark(),
+        ThemeChoice::Dark => true,
+        ThemeChoice::Light => false,
+    };
     shortcuts::apply(&settings.shortcuts);
     let mut app = App::new()
         .theme(theme)
@@ -125,16 +143,57 @@ pub fn run(
     for (title, detail) in errors {
         shell.toasts.push(error_toast(title, detail));
     }
+    let title_bar = Rc::clone(&shell.title_bar);
+    app = app.on_window(move |handle| title_bar.opened(handle, starts_dark));
     let options = WindowOptions {
         title: "Violet".into(),
         size: size(1360.0, 860.0),
         min_size: Some(size(880.0, 560.0)),
         resizable: true,
-        decorations: Decorations::Native,
+        // The bar at the top holds the window's buttons on macOS.
+        decorations: if cfg!(target_os = "macos") {
+            Decorations::CustomWithButtons
+        } else {
+            Decorations::Native
+        },
+        icon: window_icon(),
+        app_id: Some("dev.violet.Violet".into()),
         ..WindowOptions::default()
     };
     app.run(options, shell)?;
     Ok(())
+}
+
+/// The system's title bar, dark or light as the theme is.
+#[derive(Default)]
+struct TitleBar {
+    window: Cell<Option<usize>>,
+    dark: Cell<bool>,
+}
+
+impl TitleBar {
+    /// The window `handle` opened, before its first frame.
+    fn opened(&self, handle: usize, dark: bool) {
+        self.window.set(Some(handle));
+        self.dark.set(dark);
+        violet_window::set_dark_title_bar(handle, dark);
+    }
+
+    fn follow(&self, dark: bool) {
+        if self.dark.replace(dark) != dark
+            && let Some(handle) = self.window.get()
+        {
+            violet_window::set_dark_title_bar(handle, dark);
+        }
+    }
+}
+
+/// The icon of the title bar and the taskbar.
+fn window_icon() -> Option<WindowIcon> {
+    let image = image::load_from_memory(include_bytes!("../../assets/app/violet.png")).ok()?;
+    let image = image.into_rgba8();
+    let (width, height) = image.dimensions();
+    WindowIcon::from_rgba(width, height, image.into_raw()).ok()
 }
 
 fn error_toast(title: impl Into<String>, detail: impl Into<String>) -> Toast {
@@ -146,7 +205,7 @@ fn error_toast(title: impl Into<String>, detail: impl Into<String>) -> Toast {
 
 /// What a tab's last run left.
 enum Outcome {
-    Rows(ResultGrid),
+    Rows(Box<ResultGrid>),
     Done(String),
     Failed(violet_core::DbError),
 }
@@ -161,6 +220,8 @@ struct Tab {
     /// frame on.
     language: violet_core::Language,
     running: Option<RequestId>,
+    /// The run the user asked to stop, until it does.
+    cancelling: Option<RequestId>,
     /// What the last run sent, and the text it came from: its byte offset in
     /// the editor and what it held.
     sent: String,
@@ -209,6 +270,7 @@ impl Tab {
             ),
             language: violet_core::Language::Sql,
             running: None,
+            cancelling: None,
             sent: String::new(),
             origin: (0, String::new()),
             measured: None,
@@ -242,6 +304,9 @@ fn answer_picker(
     });
 }
 
+/// What runs once a connection opens.
+type AfterConnect = Box<dyn FnOnce(&mut Shell)>;
+
 /// The root view.
 pub struct Shell {
     services: Services,
@@ -265,8 +330,10 @@ pub struct Shell {
     /// The saved scripts and the folders they are in.
     scripts: Vec<SavedScript>,
     script_folders: Vec<ScriptFolder>,
-    /// The toolbar's menu for the script's file.
+    /// The toolbar's menu for the script's file, and the one of the empty
+    /// part of the tab strip.
     script_menu: MenuState,
+    strip_menu: MenuState,
     /// Asks a script's name or comment, or a folder's name; always there.
     script_prompt: scripts::ScriptPrompt,
     /// Tabs closing with changes not saved to their files.
@@ -287,7 +354,7 @@ pub struct Shell {
     /// Asks what becomes of open transactions, what waits for each to end,
     /// and whether they were dealt with: the window may close.
     tx_confirm: Option<transactions::TxConfirm>,
-    ending: HashMap<ConnectionId, crate::ui::transaction_flow::Then>,
+    ending: HashMap<ConnectionId, transactions::Then>,
     tx_settled: bool,
     /// The queries run, oldest first, and their dialog.
     history: Vec<violet_core::ports::HistoryEntry>,
@@ -331,6 +398,9 @@ pub struct Shell {
     exports: HashMap<RequestId, crate::ui::export_flow::PendingExport>,
     /// The keys followed from a row of a tab's grid.
     reference: Option<reference::Followed>,
+    /// The menu of its cells, and the cell it is on.
+    reference_menu: MenuState,
+    reference_cell: Option<reference::Cell>,
     /// The dialogs over the grid: a cell's value, the changes to write and
     /// what to copy.
     cell_editor: Option<edit::CellEditor>,
@@ -366,7 +436,18 @@ pub struct Shell {
     menu: MenuState,
     /// The results grid's context menu: the tab and selection it opened on.
     grid_menu: MenuState,
-    grid_menu_for: Option<(u64, Selection)>,
+    grid_menu_for: Option<(u64, GridTarget, Selection)>,
+    title_bar: Rc<TitleBar>,
+    /// The scene a screenshot was asked of, until it is taken.
+    #[cfg(debug_assertions)]
+    snapshot: Option<devtools::Snapshot>,
+    /// Where in the window it was asked for.
+    /// The menu of the empty part of the tree.
+    area_menu: MenuState,
+    /// The page's size being typed.
+    fetch_custom: Option<TextInputState>,
+    /// What waits for a connection to open.
+    after_connect: Vec<(ConnectionId, AfterConnect)>,
     /// Stands in for a grid's state when its tab has none.
     spare_grid: DataGridState,
     spare_editor: CodeEditorState,
@@ -412,6 +493,7 @@ impl Shell {
             scripts: Vec::new(),
             script_folders: Vec::new(),
             script_menu: MenuState::default(),
+            strip_menu: MenuState::default(),
             script_prompt: scripts::ScriptPrompt::default(),
             close_confirm: None,
             revisions: revisions::RevisionsDialog::default(),
@@ -450,6 +532,8 @@ impl Shell {
             applying: HashMap::new(),
             exports: HashMap::new(),
             reference: None,
+            reference_menu: MenuState::default(),
+            reference_cell: None,
             cell_editor: None,
             edit_review: None,
             copy_dialog: None,
@@ -473,6 +557,12 @@ impl Shell {
             menu: MenuState::default(),
             grid_menu: MenuState::default(),
             grid_menu_for: None,
+            title_bar: Rc::default(),
+            #[cfg(debug_assertions)]
+            snapshot: devtools::Snapshot::from_env(),
+            area_menu: MenuState::default(),
+            fetch_custom: None,
+            after_connect: Vec::new(),
             spare_grid: DataGridState::new(),
             spare_editor: CodeEditorState::with_text(""),
             connection: ConnectionDialog::default(),
@@ -487,7 +577,13 @@ impl Shell {
             task_log: None,
         };
         shell.load_history();
-        shell.restore_session();
+        #[cfg(debug_assertions)]
+        let restores = devtools::restores();
+        #[cfg(not(debug_assertions))]
+        let restores = true;
+        if restores {
+            shell.restore_session();
+        }
         shell.reload_scripts();
         if shell
             .services
@@ -569,6 +665,13 @@ impl Shell {
                     self.queued.remove(&tab);
                     self.run_tab(tab, scope, false);
                 }
+                let (now, later) = std::mem::take(&mut self.after_connect)
+                    .into_iter()
+                    .partition(|(waits, _)| *waits == id);
+                self.after_connect = later;
+                for (_, run) in now {
+                    run(self);
+                }
             }
             Event::ConnectFailed { id, error } => {
                 if let Some(metrics) = self.explorer.metrics.get_mut(&id) {
@@ -587,6 +690,7 @@ impl Shell {
                     .map(|tab| tab.id)
                     .collect();
                 self.queued.retain(|tab, _| !waiting.contains(tab));
+                self.after_connect.retain(|(waits, _)| *waits != id);
                 // A password the profile does not keep, or one bound to
                 // another server, is asked for rather than reported.
                 let ask = match self.profile(id) {
@@ -759,6 +863,16 @@ impl Shell {
         self.connect_with(id, None);
     }
 
+    /// Runs `then` on connection `id`, opening it first if need be.
+    fn when_connected(&mut self, id: ConnectionId, then: impl FnOnce(&mut Self) + 'static) {
+        if self.link(id).is_online() {
+            then(self);
+        } else {
+            self.after_connect.push((id, Box::new(then)));
+            self.connect(id);
+        }
+    }
+
     /// Connects `id`, with a password typed for this one time when given.
     fn connect_with(&mut self, id: ConnectionId, password: Option<violet_core::Secret>) {
         let Some(profile) = self.profile(id) else {
@@ -782,7 +896,10 @@ impl Shell {
     /// Disconnects a connection and the sessions on its other databases.
     fn disconnect(&mut self, id: ConnectionId) {
         self.disconnect_opened(id);
+        // It says so now: a slow server takes a while to close.
+        self.explorer.links.insert(id, Link::Offline);
         self.services.backend.disconnect(id);
+        self.rebuild_tree();
     }
 
     /// Closes the sessions on other databases of `parent`.
@@ -882,6 +999,9 @@ impl Shell {
     /// A click on a node, off its chevron. As in DBeaver, a table shows its
     /// data; what `TreeModel::opens_on_click` says was opened by now.
     fn tree_clicked(&mut self, node: NodeId) {
+        if let Some(key) = self.tree.key(node).cloned() {
+            self.follow_tree(&key);
+        }
         match self.tree.key(node) {
             Some(NodeKey::Connection(id)) => {
                 let id = *id;
@@ -926,7 +1046,7 @@ impl Shell {
                     self.open_trigger(id, schema, table, &item.name);
                 }
             }
-            Some(NodeKey::HiddenDatabases(id, _)) => self.choose_databases(id),
+            Some(NodeKey::HiddenDatabases(id)) => self.choose_databases(id),
             Some(NodeKey::MatchKeys(id, schema)) => self.ask_key_match(id, schema),
             Some(NodeKey::MoreKeys(id, schema)) => {
                 self.load_keys(id, &schema, true);
@@ -1019,11 +1139,59 @@ impl Shell {
         self.resync_tabs();
     }
 
-    /// Edits the name of the active tab in the strip.
-    fn rename_active(&mut self) {
-        if let Some(tab) = self.tabs.get(self.active) {
-            self.doc_tabs.start_rename(tab.id, &tab.title);
+    /// F2 outside the tree: edits the cell picked in the grid; else renames
+    /// what a data tab shows, on the server, or the tab in the strip.
+    fn rename_front(&mut self) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let id = tab.id;
+        let picked = tab.grid().and_then(|grid| {
+            let cell = grid.state.selection.focus?;
+            Some(grid.order().cell(cell))
+        });
+        if let Some(cell) = picked {
+            if tab.can_edit(cell) {
+                self.edit_cell(id, cell);
+            }
+            return;
         }
+        let (Some(connection), Some(view)) = (tab.connection, tab.reading.view.clone()) else {
+            self.doc_tabs.start_rename(id, &tab.title);
+            return;
+        };
+        if view.subtype.is_some() {
+            let object = DbObject {
+                schema: view.schema,
+                name: view.relation,
+                kind: ObjectKind::Key,
+                comment: None,
+                estimated_rows: None,
+                subtype: view.subtype,
+                detail: None,
+            };
+            self.ask_key(connection, &object, crate::ui::key_flow::KeyOp::Rename);
+            return;
+        }
+        let kind = match self
+            .explorer
+            .objects
+            .get(&(connection, view.schema.clone()))
+        {
+            Some(Loadable::Ready(objects)) => objects
+                .iter()
+                .find(|object| object.name == view.relation && object.kind.is_relation())
+                .map(|object| object.kind),
+            _ => None,
+        };
+        self.ask_name(
+            connection,
+            server::Target::Relation {
+                schema: view.schema,
+                name: view.relation,
+                kind: kind.unwrap_or(ObjectKind::Table),
+            },
+        );
     }
 
     fn close_tab_id(&mut self, id: u64) {
@@ -1087,11 +1255,26 @@ impl Shell {
         .tooltip(|id| model.tip(id))
         .toggle_on_click_if(|id| model.opens_on_click(id))
         .on_click(|shell: &mut Self, node, _| shell.tree_clicked(node))
-        .empty(
-            text("No saved connections yet.")
-                .text_color(theme.muted_foreground)
-                .italic(),
-        )
+        .empty(if self.tree_state.filter().is_empty() {
+            div()
+                .flex_col()
+                .items_center()
+                .gap(6.0)
+                .child(text("No connections yet").font_weight(600))
+                .child(text("Add one to start exploring.").text_color(theme.muted_foreground))
+                .child(
+                    Button::new("empty-connection", "New connection")
+                        .size(ComponentSize::Sm)
+                        .icon(icon("plus"))
+                        .on_click(|shell: &mut Self, _, cx| {
+                            shell.new_connection();
+                            cx.notify();
+                        })
+                        .render(cx),
+                )
+        } else {
+            text("Nothing matches").text_color(theme.muted_foreground)
+        })
         .on_toggle(|shell: &mut Self, node, open, _| shell.tree_toggled(node, open))
         .on_activate(|shell: &mut Self, node, _| shell.tree_activated(node))
         .on_retry(|shell: &mut Self, node, _| {
@@ -1128,9 +1311,6 @@ impl Shell {
             if let Some(id) = key.and_then(NodeKey::connection) {
                 shell.selected = Some(id);
             }
-            if let Some(key) = key.cloned() {
-                shell.follow_tree(&key);
-            }
         })
         .draggable(|id| {
             matches!(
@@ -1152,6 +1332,19 @@ impl Shell {
             |shell: &mut Self| &mut shell.menu,
             |node| self.menu_items(node),
         )
+        .render(cx);
+
+        let area = ContextMenu::new("tree-area", &self.area_menu, |shell: &mut Self| {
+            &mut shell.area_menu
+        })
+        .items([
+            MenuItem::action("New connection", |shell: &mut Self, _| shell.new_connection())
+                .icon("plus"),
+            MenuItem::action("New folder…", |shell: &mut Self, _| {
+                shell.ask_connection_folder("");
+            })
+            .icon("folder"),
+        ])
         .render(cx);
 
         div()
@@ -1178,31 +1371,28 @@ impl Shell {
                             .gap(2.0)
                             .items_center()
                             .children(self.services.vault.as_ref().map(|_| {
-                                IconButton::new("master-password", "lock")
-                                    .size(ComponentSize::Sm)
-                                    .on_click(|shell: &mut Self, _, cx| {
-                                        shell.open_vault();
-                                        cx.notify();
-                                    })
-                                    .render(cx)
+                                self.act(
+                                    cx,
+                                    ("master-password", "lock", "Master password"),
+                                    false,
+                                    |shell, _| shell.open_vault(),
+                                )
                             }))
                             .child(
-                                IconButton::new("new-folder", "folder")
-                                    .size(ComponentSize::Sm)
-                                    .on_click(|shell: &mut Self, _, cx| {
-                                        shell.ask_connection_folder("");
-                                        cx.notify();
-                                    })
-                                    .render(cx),
+                                self.act(
+                                    cx,
+                                    ("new-folder", "folder", "New folder"),
+                                    false,
+                                    |shell, _| shell.ask_connection_folder(""),
+                                ),
                             )
                             .child(
-                                IconButton::new("new-connection", "plus")
-                                    .size(ComponentSize::Sm)
-                                    .on_click(|shell: &mut Self, _, cx| {
-                                        shell.new_connection();
-                                        cx.notify();
-                                    })
-                                    .render(cx),
+                                self.act(
+                                    cx,
+                                    ("new-connection", "plus", "New connection"),
+                                    false,
+                                    |shell, _| shell.new_connection(),
+                                ),
                             ),
                     ),
             )
@@ -1234,12 +1424,27 @@ impl Shell {
                             cx.notify();
                         }
                     })
-                    .child(tree),
+                    // Below the rows is the top level.
+                    .on_drop::<TreeDrag>(|shell: &mut Self, drag, _, cx| {
+                        shell.file_nodes(&drag.ids, "");
+                        cx.notify();
+                    })
+                    // A row opens its own menu first.
+                    .on_mouse_down(|shell: &mut Self, event, cx| {
+                        if event.button == higanbana_gpui::gfx::MouseButton::Right
+                            && !shell.menu.is_open()
+                        {
+                            shell.area_menu.open_at(event.position);
+                            cx.notify();
+                        }
+                    })
+                    .child(tree)
+                    .child(area),
             )
             .children(self.task_panel(cx))
     }
 
-    /// The context menu of a node: the actions the egui sidebar has that
+    /// The context menu of a node: the actions that
     /// this shell can run.
     fn menu_items(&self, node: NodeId) -> Vec<MenuItem<Self>> {
         let Some(key) = self.tree.key(node).cloned() else {
@@ -1266,10 +1471,10 @@ impl Shell {
             .icon("terminal")
         };
         let copy = |label: &'static str, value: String| {
-            MenuItem::action(label, move |_: &mut Self, cx| cx.clipboard_set_text(&value))
+            MenuItem::action(label, move |shell: &mut Self, cx| shell.copy_text(&value, cx))
                 .icon("copy")
         };
-        let redis = self.services.backend.language(id) == Some(violet_core::Language::Redis);
+        let redis = self.language(id) == violet_core::Language::Redis;
         // Backup and restore, on all of the connection or on `objects`; a
         // Redis restore runs on the server's side, not over a connection.
         let archive = move |backup: &'static str, objects: Vec<violet_core::ObjectRef>| {
@@ -1308,7 +1513,8 @@ impl Shell {
                 MenuItem::action("Delete", move |shell: &mut Self, _| {
                     shell.confirm_delete = Some(id);
                 })
-                .icon("trash-2"),
+                .icon("trash-2")
+                .shortcut("delete"),
             ]
         };
         match key {
@@ -1419,12 +1625,12 @@ impl Shell {
                 let family = self.family(parent);
                 if family == crate::dialect::Family::Postgres {
                     let name = name.clone();
-                    items.push(
+                    items.push(renaming(
                         MenuItem::action("Rename…", move |shell: &mut Self, _| {
                             shell.ask_name(parent, server::Target::Database(name.clone()));
                         })
                         .icon("pencil"),
-                    );
+                    ));
                 }
                 items.push(copy("Copy name", name.clone()));
                 // The connection's own is in use.
@@ -1437,7 +1643,8 @@ impl Shell {
                         MenuItem::action("Delete database…", move |shell: &mut Self, _| {
                             shell.ask_drop_database(parent, &name);
                         })
-                        .icon("trash-2"),
+                        .icon("trash-2")
+                        .shortcut("delete"),
                     );
                 }
                 items
@@ -1517,6 +1724,7 @@ impl Shell {
                     MenuItem::separator(),
                     copy("Copy name", self.name(id)),
                 ];
+                items.extend(archive("Backup…", Vec::new()));
                 items.extend(manage());
                 items
             }
@@ -1525,25 +1733,33 @@ impl Shell {
                     schema: schema.clone(),
                     name: None,
                 };
+                // Postgres finds the names an editor leaves unqualified in
+                // the schema it was opened on.
+                let postgres = self.family(id) == crate::dialect::Family::Postgres;
+                let start = if postgres {
+                    format!("SET search_path TO {};\n\n", self.quoted(id, &schema))
+                } else {
+                    String::new()
+                };
                 let mut items = vec![
-                new_editor(String::new()),
+                new_editor(start),
                 MenuItem::action("Refresh", {
                     let schema = schema.clone();
                     move |shell: &mut Self, _| {
-                        shell.services.backend.load_objects(id, schema.clone());
+                        shell.refresh_schema(id, &schema);
                     }
                 })
                 .icon("refresh-cw"),
                 MenuItem::separator(),
             ];
-                if self.family(id) == crate::dialect::Family::Postgres {
+                if postgres {
                     let schema = schema.clone();
-                    items.push(
+                    items.push(renaming(
                         MenuItem::action("Rename…", move |shell: &mut Self, _| {
                             shell.ask_name(id, server::Target::Schema(schema.clone()));
                         })
                         .icon("pencil"),
-                    );
+                    ));
                 }
                 items.push(copy("Copy name", schema));
                 items.extend(archive("Backup schema…", vec![target]));
@@ -1565,8 +1781,8 @@ impl Shell {
                     );
                     items.push(new_editor(format!(
                         "SELECT *\nFROM {}.{}\nLIMIT 100;\n",
-                        quote_ident(&object.schema),
-                        quote_ident(&object.name)
+                        self.quoted(id, &object.schema),
+                        self.quoted(id, &object.name)
                     )));
                 }
                 if matches!(
@@ -1594,7 +1810,7 @@ impl Shell {
                     );
                 }
                 let target = object.clone();
-                items.push(
+                items.push(renaming(
                     MenuItem::action("Rename…", move |shell: &mut Self, _| {
                         shell.ask_name(
                             id,
@@ -1606,14 +1822,14 @@ impl Shell {
                         );
                     })
                     .icon("pencil"),
-                );
+                ));
                 items.push(copy("Copy name", object.name.clone()));
                 items.push(copy(
                     "Copy qualified name",
                     format!(
                         "{}.{}",
-                        quote_ident(&object.schema),
-                        quote_ident(&object.name)
+                        self.quoted(id, &object.schema),
+                        self.quoted(id, &object.name)
                     ),
                 ));
                 if object.kind.is_relation() {
@@ -1632,6 +1848,10 @@ impl Shell {
 
     fn tab_strip(&self, cx: &mut RenderCx<'_, Self>) -> Element<Self> {
         let theme = cx.theme().clone();
+        let tag = |id: ConnectionId| {
+            let [r, g, b] = self.profile(id)?.color?;
+            Some(higanbana_gpui::rgb(u32::from_be_bytes([0, r, g, b])))
+        };
         let tabs = DocumentTabs::new("doc-tabs", &self.doc_tabs, |shell: &mut Self| {
             &mut shell.doc_tabs
         })
@@ -1644,16 +1864,23 @@ impl Shell {
                 })
                 .loading(tab.running.is_some() || self.queued.contains_key(&tab.id))
                 .unsaved(tab.unsaved())
+                .color(tab.connection.and_then(tag))
         }))
         .menu_items(|id| self.tab_menu_items(id))
         .on_select(|shell: &mut Self, _, _| shell.resync_tabs())
         .on_close(|shell: &mut Self, id, _| {
             shell.ask_close(id)
         })
+        .on_close_many(|shell: &mut Self, ids, _| shell.ask_close_all(ids))
         .on_reorder(|shell: &mut Self, _, _, _| shell.resync_tabs())
         .on_rename(|shell: &mut Self, id, name, _| {
             shell.rename_tab(id, name.trim());
         })
+        .render(cx);
+        let menu = ContextMenu::new("strip-menu", &self.strip_menu, |shell: &mut Self| {
+            &mut shell.strip_menu
+        })
+        .items_for(|_| self.strip_items())
         .render(cx);
         div()
             .h(44.0)
@@ -1663,7 +1890,20 @@ impl Shell {
             .flex_shrink_0()
             .bg(theme.sidebar)
             .text_color(theme.muted_foreground)
-            .child(div().flex_1().min_w(0.0).child(tabs))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(0.0)
+                    // The strip's own menu: a tab takes the clicks on it.
+                    .on_mouse_down(|shell: &mut Self, event, cx| {
+                        if event.button == higanbana_gpui::gfx::MouseButton::Right {
+                            shell.strip_menu.open_at(event.position);
+                            cx.notify();
+                        }
+                    })
+                    .child(tabs)
+                    .child(menu),
+            )
             .child(
                 div()
                     .id("new-tab")
@@ -1677,7 +1917,7 @@ impl Shell {
                         move |s| s.bg(c)
                     })
                     .on_click(|shell: &mut Self, _, cx| {
-                        shell.open_tab(shell.selected, "");
+                        shell.open_tab(shell.front_connection(), "");
                         cx.notify();
                     })
                     .child(icon("plus")),
@@ -1694,6 +1934,13 @@ impl Shell {
                 cx.notify();
             })
             .render(cx);
+        let hint = |label: &str, command| format!("{label} ({})", keys::hint(command));
+        let run = self.tip(
+            cx,
+            "run-tip",
+            hint("Run statement", Command::RunStatement),
+            run,
+        );
         let script = Button::new("run-script", "Run script")
             .variant(Variant::Outline)
             .disabled(running)
@@ -1702,6 +1949,39 @@ impl Shell {
                 cx.notify();
             })
             .render(cx);
+        let script = self.tip(
+            cx,
+            "run-script-tip",
+            hint("Run script", Command::RunScript),
+            script,
+        );
+        let format = self.act(
+            cx,
+            (
+                "format-sql",
+                "braces",
+                hint(
+                    "Format the selection, or the whole script",
+                    Command::Format,
+                ),
+            ),
+            false,
+            |shell, cx| shell.command(Command::Format, cx),
+        );
+        let find = self.act(
+            cx,
+            (
+                "open-find",
+                "search",
+                format!(
+                    "Find ({}), replace ({})",
+                    keys::hint(Command::Find),
+                    keys::hint(Command::Replace)
+                ),
+            ),
+            false,
+            |shell, cx| shell.command(Command::Find, cx),
+        );
         let explain = self.explain_button(cx, tab, running);
         let ask = self.ai_button(cx, tab);
         let file = self.script_button(cx, tab);
@@ -1721,11 +2001,13 @@ impl Shell {
             .render(cx);
         let stop = running.then(|| {
             let id = tab.id;
-            IconButton::new("cancel-run", "stop")
-                .on_click(move |shell: &mut Self, _, cx| {
+            let stop = IconButton::new("cancel-run", "stop").on_click(
+                move |shell: &mut Self, _, cx| {
                     shell.cancel_run(id);
                     cx.notify();
-                })
+                },
+            );
+            self.tipped(stop, "cancel-run", hint("Cancel", Command::Cancel))
                 .render(cx)
         });
         div()
@@ -1738,7 +2020,9 @@ impl Shell {
             .child(script)
             .child(explain)
             .children(self.transaction_controls(cx, tab))
+            .child(format)
             .child(ask)
+            .child(find)
             .child(file)
             .children(stop)
             .child(div().flex_1())
@@ -1800,7 +2084,7 @@ impl Shell {
             let id = tab.id;
             items.push(MenuItem::separator());
             items.push(MenuItem::check(
-                "Buffers",
+                "Buffers: pages each step touched (analyze)",
                 tab.explain.buffers,
                 move |shell: &mut Self, _| {
                     if let Some(tab) = shell.tabs.iter_mut().find(|tab| tab.id == id) {
@@ -1809,7 +2093,7 @@ impl Shell {
                 },
             ));
             items.push(MenuItem::check(
-                "Timing",
+                "Timing: off, analyze costs less but shows no times",
                 tab.explain.timing,
                 move |shell: &mut Self, _| {
                     if let Some(tab) = shell.tabs.iter_mut().find(|tab| tab.id == id) {
@@ -1818,14 +2102,24 @@ impl Shell {
                 },
             ));
         }
-        DropdownMenu::new(
+        let menu = DropdownMenu::new(
             "explain-menu",
             &self.explain_menu,
             |shell: &mut Self| &mut shell.explain_menu,
             trigger,
         )
         .items(items)
-        .render(cx)
+        .render(cx);
+        self.tip(
+            cx,
+            "explain-tip",
+            if redis {
+                "The type, size, encoding and time to live of the key the command uses"
+            } else {
+                "How the server runs the statement under the cursor"
+            },
+            menu,
+        )
     }
 }
 
@@ -1838,10 +2132,14 @@ impl View for Shell {
         self.sync_reading();
         self.watch_pings(cx);
         self.confirm_update();
+        self.follow_history(cx);
+        #[cfg(debug_assertions)]
+        self.start_snapshot(cx);
         if let Some(editor) = self.editor_to_focus() {
             cx.request_focus(editor);
         }
         let theme = cx.theme().clone();
+        self.title_bar.follow(theme.dark);
         let active = self.active.min(self.tabs.len().saturating_sub(1));
         let syntax = theme::syntax(&theme);
 
@@ -1857,6 +2155,7 @@ impl View for Shell {
                 .syntax(syntax)
                 .font_size(13.0)
                 .gutter(true)
+                .wrap(true)
                 .completion_triggers(assist::triggers(self.tab_language(tab)))
                 .completion_mut(move |shell: &mut Self, request| shell.complete(id, request))
                 .hover(move |shell: &Self, text, at| shell.hover(id, text, at))
@@ -1926,10 +2225,17 @@ impl View for Shell {
         )
         .panel(Panel::new(main).flex().min(360.0))
         .on_resize_end(|shell: &mut Self, sizes, _| {
-            if let Some(&width) = sizes.first().filter(|width| **width >= 160.0) {
+            let Some(&width) = sizes.first() else {
+                return;
+            };
+            if width >= 160.0 {
                 shell.settings.sidebar_width = width;
-                shell.save_settings();
+            } else {
+                // Dragged shut: the toggle brings it back as it was.
+                shell.settings.sidebar = false;
+                shell.split_main = SplitterState::default();
             }
+            shell.save_settings();
         })
         .render(cx)
         } else {
@@ -2031,7 +2337,31 @@ fn message(label: &str, color: Color) -> Element<Shell> {
         .child(text(label.to_owned()))
 }
 
-/// Quotes an SQL identifier: wraps it in double quotes and doubles any embedded `"`.
-fn quote_ident(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
+/// `item` with the keys that rename.
+fn renaming(item: MenuItem<Shell>) -> MenuItem<Shell> {
+    match keys::keystroke(Command::Rename) {
+        Some(stroke) => item.keystroke(&stroke),
+        None => item,
+    }
+}
+
+/// Whether SQL reads `name` as it is written, with no quotes.
+fn plain_ident(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+impl Shell {
+    /// `name` as the SQL of connection `id` takes it: quoted its own way
+    /// when it has to be.
+    fn quoted(&self, id: ConnectionId, name: &str) -> String {
+        if plain_ident(name) {
+            name.to_owned()
+        } else {
+            violet_core::Dialect::quote_ident(&self.dialect(id), name)
+        }
+    }
 }

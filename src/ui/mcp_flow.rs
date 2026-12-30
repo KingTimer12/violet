@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use violet_core::{ConnectionId, ConnectionProfile, Language};
 
-use super::VioletApp;
 use super::state::{ConnectionCatalog, Explorer, Link};
 use crate::completion::{Catalog, Need};
 use crate::mcp::Call;
@@ -76,46 +75,6 @@ pub fn answer_tools(
         let _ = pending.call.reply.send(answer);
     }
     (waiting, loads)
-}
-
-impl Workbench for VioletApp {
-    fn explorer(&self) -> &Explorer {
-        &self.explorer
-    }
-
-    fn profiles(&self) -> &[ConnectionProfile] {
-        self.profiles.all()
-    }
-
-    fn profile_name(&self, id: ConnectionId) -> String {
-        self.profile_name(id)
-    }
-
-    fn driver_name(&self, id: ConnectionId) -> String {
-        self.driver_name(id)
-    }
-
-    fn language(&self, id: ConnectionId) -> Language {
-        self.language(id)
-    }
-
-    fn search_path(&self, id: ConnectionId) -> Vec<String> {
-        self.search_path(id)
-    }
-
-    fn editor(&self) -> Option<EditorText<'_>> {
-        let tab = self.workspace.active().filter(|tab| tab.data().is_none())?;
-        Some(EditorText {
-            title: &tab.title,
-            name: tab
-                .file
-                .as_ref()
-                .map_or_else(|| tab.title.clone(), |file| file.path.display().to_string()),
-            connection: tab.connection,
-            sql: &tab.sql,
-            selection: tab.selection.clone(),
-        })
-    }
 }
 
 /// What an interface knows of its connections and editors, and what the

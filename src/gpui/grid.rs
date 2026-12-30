@@ -21,6 +21,12 @@ const MAX_WIDTH: f32 = 360.0;
 const CHAR_WIDTH: f32 = 7.2;
 /// Rows sampled to size a column.
 const SAMPLE: usize = 100;
+/// The room a foreign key's mark takes in the header.
+const KEY_WIDTH: f32 = 18.0;
+/// Values longer than this show whole under the mouse, up to `TIP_CHARS`.
+const LONG: usize = 40;
+/// One more than the grid's tip shows, so that it says there is more.
+const TIP_CHARS: usize = 2_001;
 
 pub struct ResultGrid {
     set: ResultSet,
@@ -48,7 +54,8 @@ impl ResultGrid {
                     .max()
                     .unwrap_or(4);
                 // The header carries the sort arrow, so it needs room too.
-                let chars = sampled.max(meta.name.chars().count() + 2);
+                let kind = meta.type_name.as_deref().map_or(0, |kind| kind.chars().count() + 3);
+                let chars = sampled.max(meta.name.chars().count() + kind + 2);
                 (chars as f32 * CHAR_WIDTH + 20.0).clamp(MIN_WIDTH, MAX_WIDTH)
             })
             .collect();
@@ -133,11 +140,21 @@ impl Tab {
         !self.reading.deleted.contains(&row) && columns.get(column).copied().unwrap_or(false)
     }
 
-    /// Whether a cell is typed over in the grid. A check box flips, and a
-    /// value of several lines has a dialog.
-    fn edits_in_place(&self, cell: CellPos) -> bool {
-        let value = self.shown(cell.0, cell.1);
-        self.can_edit(cell) && !long(value) && self.checked(cell).is_none()
+    /// Whether a cell is typed over in the grid: a value of several lines
+    /// has a dialog.
+    pub(super) fn edits_in_place(&self, cell: CellPos) -> bool {
+        self.can_edit(cell) && !long(self.shown(cell.0, cell.1))
+    }
+
+    /// The whole of a value the grid cuts, for the tip under the mouse.
+    pub(super) fn whole_value(&self, (row, column): CellPos) -> Option<String> {
+        let value = self.shown(row, column)?;
+        let value = match self.grid()?.look(column) {
+            Look::Geometry => cells::geometry_text(value),
+            Look::Text | Look::Boolean => value.into(),
+        };
+        let hidden = long(Some(&value)) || value.chars().nth(LONG).is_some();
+        hidden.then(|| value.chars().take(TIP_CHARS).collect())
     }
 
     /// What the check box of a boolean cell says.
@@ -176,7 +193,11 @@ impl Tab {
                 .justify_center()
                 .cursor_pointer()
                 .border(1.0, if on { theme.primary } else { theme.muted_foreground })
-                .on_click(move |shell: &mut Shell, _, cx| {
+                .on_click(move |shell: &mut Shell, event, cx| {
+                    // With Ctrl or Shift the click only picks the cell.
+                    if event.mods != higanbana_gpui::Modifiers::default() {
+                        return;
+                    }
                     shell.flip_cell(id, (row, column));
                     cx.notify();
                 });
@@ -205,7 +226,10 @@ impl Tab {
                     .min_w(0.0)
                     .cursor_pointer()
                     .text_color(theme.primary)
-                    .on_click(move |shell: &mut Shell, _, cx| {
+                    .on_click(move |shell: &mut Shell, event, cx| {
+                        if event.mods != higanbana_gpui::Modifiers::default() {
+                            return;
+                        }
                         shell.follow_key(id, row, column);
                         cx.notify();
                     }),
@@ -245,10 +269,21 @@ impl Tab {
             .columns
             .iter()
             .zip(&grid.widths)
-            .map(|(meta, width)| {
-                let column = GridColumn::new(meta.name.clone())
+            .enumerate()
+            .map(|(index, (meta, width))| {
+                let mut column = GridColumn::new(meta.name.clone())
                     .width(*width)
                     .sortable(sortable);
+                if let Some(kind) = &meta.type_name {
+                    column = column.detail(kind.clone());
+                }
+                // A foreign key: its values open the row they point at.
+                if reading.links.get(index).copied().unwrap_or(false) {
+                    column = column
+                        .width(*width + KEY_WIDTH)
+                        .icon("key")
+                        .icon_color(theme.primary);
+                }
                 if meta.numeric {
                     column.numeric()
                 } else {
@@ -294,8 +329,13 @@ impl Tab {
         .on_copy(move |shell: &mut Shell, selection, cx| {
             shell.copy_results(tab, selection, false, cx)
         })
-        .on_context_menu(move |shell: &mut Shell, selection, point, _| {
-            shell.open_grid_menu(tab, selection, point);
+        .on_copy_advanced(move |shell: &mut Shell, _, cx| {
+            shell.open_copy_dialog(tab);
+            cx.notify();
+        })
+        .cell_tooltip(|row, column| self.whole_value((row, column)).map(Into::into))
+        .on_menu(move |shell: &mut Shell, target, selection, point, _| {
+            shell.open_grid_menu(tab, target, selection, point);
         });
         // Scrolling to the end reads the next page.
         if reading.paging.as_ref().is_some_and(|paging| paging.has_more)

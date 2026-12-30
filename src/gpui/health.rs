@@ -86,6 +86,10 @@ impl Health {
 
 impl Shell {
     pub(super) fn open_health(&mut self, connection: ConnectionId) {
+        if !self.link(connection).is_online() {
+            self.when_connected(connection, move |shell| shell.open_health(connection));
+            return;
+        }
         let server = Server::of(self.language(connection), self.family(connection));
         if server == Server::Unknown {
             self.info("Violet does not know this database's catalog, so it has no health panel");
@@ -278,7 +282,7 @@ impl Shell {
         };
         let theme = cx.theme().clone();
         let auto = Checkbox::new("health-auto", view.auto)
-            .label("Every 5 s")
+            .label("Read again every 5 s")
             .on_change(|shell: &mut Self, on, cx| {
                 if let Some(view) = &mut shell.health {
                     view.auto = on;
@@ -298,7 +302,9 @@ impl Shell {
             .on_click(|shell: &mut Self, _, cx| {
                 shell.refresh_health();
                 cx.notify();
-            })
+            });
+        let refresh = self
+            .tipped(refresh, "health-refresh", "Read again")
             .render(cx);
         let sections = SegmentedControl::new("health-sections", view.current)
             .items(view.sections.iter().map(|section| section.title))

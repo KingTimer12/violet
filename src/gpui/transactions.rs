@@ -1,6 +1,6 @@
 //! Commits, rollbacks and the auto-commit switch. Leaving manual commit,
 //! disconnecting or quitting with a transaction open asks first what
-//! becomes of it, as the egui interface does.
+//! becomes of it.
 
 use higanbana_gpui::components::{
     Button, Component, ComponentSize, Dialog, DialogSize, IconButton, SegmentedControl, Variant,
@@ -10,7 +10,17 @@ use violet_app::TxCommand;
 use violet_core::{ConnectionId, Language, Result};
 
 use super::{Shell, Tab, error_toast};
-use crate::ui::transaction_flow::Then;
+
+/// What waits for open transactions to end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Then {
+    /// Switching the connection to auto-commit.
+    AutoCommit,
+    /// Disconnecting this connection, with the databases opened under it.
+    Disconnect(ConnectionId),
+    /// Closing the window.
+    Quit,
+}
 
 /// Asks what becomes of open transactions.
 pub struct TxConfirm {
@@ -162,15 +172,19 @@ impl Shell {
             return Vec::new();
         };
         let state = self.explorer.transaction(id);
-        let mut parts = vec![
-            SegmentedControl::new("tx-mode", usize::from(state.manual))
-                .items(["Auto", "Manual"])
-                .on_change(move |shell: &mut Self, index, cx| {
-                    shell.transact(id, TxCommand::AutoCommit(index == 0));
-                    cx.notify();
-                })
-                .render(cx),
-        ];
+        let mode = SegmentedControl::new("tx-mode", usize::from(state.manual))
+            .items(["Auto", "Manual"])
+            .on_change(move |shell: &mut Self, index, cx| {
+                shell.transact(id, TxCommand::AutoCommit(index == 0));
+                cx.notify();
+            })
+            .render(cx);
+        let tip = if state.manual {
+            "Changes wait in a transaction until you commit or roll them back"
+        } else {
+            "Each statement is committed as it runs"
+        };
+        let mut parts = vec![self.tip(cx, "tx-mode-tip", tip, mode)];
         if !state.manual && !state.open {
             return parts;
         }
@@ -180,17 +194,21 @@ impl Shell {
             0 => "Commit".to_owned(),
             n => format!("Commit ({n})"),
         };
-        parts.push(
-            Button::new("tx-commit", label)
-                .variant(Variant::Secondary)
-                .icon(icon("check"))
-                .disabled(!ready)
-                .on_click(move |shell: &mut Self, _, cx| {
-                    shell.transact(id, TxCommand::Commit);
-                    cx.notify();
-                })
-                .render(cx),
-        );
+        let commit = Button::new("tx-commit", label)
+            .variant(Variant::Secondary)
+            .icon(icon("check"))
+            .disabled(!ready)
+            .on_click(move |shell: &mut Self, _, cx| {
+                shell.transact(id, TxCommand::Commit);
+                cx.notify();
+            })
+            .render(cx);
+        let tip = if state.open {
+            "Make the transaction's changes permanent"
+        } else {
+            "No transaction is open: the next change opens one"
+        };
+        parts.push(self.tip(cx, "tx-commit-tip", tip, commit));
         let rollback = IconButton::new("tx-rollback", "undo-2")
             .size(ComponentSize::Sm)
             .disabled(!ready)

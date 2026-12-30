@@ -1,17 +1,17 @@
 //! Keyboard shortcuts: the commands this shell runs, bound to the window's
 //! keymap, and the dialog that changes them. The shortcuts themselves are
-//! the egui ones (`ui::shortcuts`), kept in the settings in the same form.
+//! in `ui::shortcuts`.
 
 use higanbana_gpui::components::{CodeEditor, 
     Button, Callout, CalloutKind, Component, ComponentSize, Dialog, IconButton, ShortcutRecorder,
     ShortcutRecorderState, Variant,
 };
 use higanbana_gpui::prelude::*;
-use higanbana_gpui::{ElementId, Keystroke, scroll};
+use higanbana_gpui::{Keystroke, scroll};
 
 use super::Shell;
 use crate::ui::action::RunScope;
-use crate::ui::shortcuts::{self, Command};
+use crate::ui::shortcuts::{self, Command, Key, Modifiers, Shortcut};
 
 /// The commands this shell has; the others wait for their screens, and
 /// their keys do nothing until then.
@@ -59,46 +59,8 @@ impl Default for KeysDialog {
     }
 }
 
-/// How higanbana-gpui spells an egui key; `None` for keys it has no name for.
-fn key_token(key: egui::Key) -> Option<String> {
-    use egui::Key;
-    let token = match key {
-        Key::Enter => "enter",
-        Key::Escape => "escape",
-        Key::Tab => "tab",
-        Key::Space => "space",
-        Key::Backspace => "backspace",
-        Key::Delete => "delete",
-        Key::Insert => "insert",
-        Key::ArrowUp => "up",
-        Key::ArrowDown => "down",
-        Key::ArrowLeft => "left",
-        Key::ArrowRight => "right",
-        Key::Home => "home",
-        Key::End => "end",
-        Key::PageUp => "pageup",
-        Key::PageDown => "pagedown",
-        Key::Period => ".",
-        Key::Slash => "/",
-        Key::Comma => ",",
-        Key::Semicolon => ";",
-        Key::Minus => "-",
-        Key::Equals => "=",
-        Key::Backtick => "`",
-        Key::OpenBracket => "[",
-        Key::CloseBracket => "]",
-        Key::Backslash => "\\",
-        Key::Quote => "'",
-        _ => {
-            let name = key.name().to_ascii_lowercase();
-            return Keystroke::parse(&name).is_ok().then_some(name);
-        }
-    };
-    Some(token.to_owned())
-}
-
 /// `shortcut` as the keymap reads it: `cmd-shift-f`.
-fn stroke_text(shortcut: egui::KeyboardShortcut) -> Option<String> {
+fn stroke_text(shortcut: Shortcut) -> Option<String> {
     let mut text = String::new();
     for (held, name) in [
         (shortcut.modifiers.command, "cmd-"),
@@ -109,13 +71,13 @@ fn stroke_text(shortcut: egui::KeyboardShortcut) -> Option<String> {
             text.push_str(name);
         }
     }
-    text.push_str(&key_token(shortcut.logical_key)?);
+    text.push_str(&shortcut.key.token());
     Keystroke::parse(&text).is_ok().then_some(text)
 }
 
 /// The keys pressed, as the settings keep them; `None` for combinations the
 /// settings cannot say, such as the physical Control on macOS.
-fn from_keystroke(stroke: &Keystroke) -> Option<egui::KeyboardShortcut> {
+fn from_keystroke(stroke: &Keystroke) -> Option<Shortcut> {
     let (command, other) = if cfg!(target_os = "macos") {
         (stroke.meta, stroke.ctrl)
     } else {
@@ -124,18 +86,15 @@ fn from_keystroke(stroke: &Keystroke) -> Option<egui::KeyboardShortcut> {
     if other {
         return None;
     }
-    let key = egui::Key::ALL.iter().copied().find(|key| {
-        key_token(*key)
-            .and_then(|token| Keystroke::parse(&token).ok())
-            .is_some_and(|parsed| parsed.key == stroke.key)
+    let key = Key::all().find(|key| {
+        Keystroke::parse(&key.token()).is_ok_and(|parsed| parsed.key == stroke.key)
     })?;
-    let modifiers = egui::Modifiers {
+    let modifiers = Modifiers {
+        command,
         alt: stroke.alt,
         shift: stroke.shift,
-        command,
-        ..egui::Modifiers::NONE
     };
-    Some(egui::KeyboardShortcut::new(modifiers, key))
+    Some(Shortcut::new(modifiers, key))
 }
 
 /// `command`'s shortcut in force.
@@ -199,10 +158,40 @@ impl Shell {
             cx.notify();
             return;
         }
+        // The cell's text area takes the keys while it can be typed in.
+        if self.cell_editor.is_some() && command == Command::RunStatement {
+            self.submit_cell();
+            cx.notify();
+            return;
+        }
+        if self.copy_dialog.is_some() && command == Command::RunStatement {
+            self.submit_copy(cx);
+            cx.notify();
+            return;
+        }
         if self.dialog_open() {
             return;
         }
         let active = self.tabs.get(self.active).map(|tab| tab.id);
+        // A data tab has no script: its query is Violet's.
+        let data = self
+            .tabs
+            .get(self.active)
+            .is_some_and(|tab| tab.reading.view.is_some());
+        if data
+            && matches!(
+                command,
+                Command::Save
+                    | Command::SaveAs
+                    | Command::Find
+                    | Command::Replace
+                    | Command::Format
+                    | Command::Comment
+                    | Command::AskAi
+            )
+        {
+            return;
+        }
         match command {
             Command::RunStatement => self.run_active(RunScope::Statement),
             Command::RunScript => self.run_active(RunScope::Script),
@@ -214,7 +203,7 @@ impl Shell {
                 }
             }
             Command::NewEditor => {
-                self.open_tab(self.selected, "");
+                self.open_tab(self.front_connection(), "");
             }
             Command::CloseTab => {
                 if let Some(tab) = active
@@ -247,20 +236,19 @@ impl Shell {
             Command::Refresh => {
                 // Scripts may have changed outside Violet.
                 self.reload_scripts();
-                // Off the tree, it is the tab's rows that are read again.
-                let ran = self.tabs.get(self.active).is_some_and(|tab| {
-                    tab.reading.view.is_some() || tab.reading.ran.is_some()
-                });
-                if let Some(tab) = active.filter(|_| ran && !self.tree_focused) {
-                    self.refresh_rows(tab);
-                } else if let Some(id) = self.selected
-                    && self.services.backend.is_connected(id)
-                {
-                    self.refresh_connection(id);
+                if self.tree_focused {
+                    self.refresh_node();
+                } else {
+                    self.refresh_here();
                 }
             }
             Command::EditConnection => {
-                if let Some(id) = self.selected {
+                let id = if self.tree_focused {
+                    self.selected
+                } else {
+                    self.front_connection()
+                };
+                if let Some(id) = id {
                     self.edit_connection(id);
                 }
             }
@@ -276,8 +264,9 @@ impl Shell {
             }
             Command::Open => self.open_script_file(),
             Command::Rename => {
-                if !(self.tree_focused && self.rename_node()) {
-                    self.rename_active();
+                let tree = self.tree_focused || self.tabs.is_empty();
+                if !(tree && self.rename_node()) {
+                    self.rename_front();
                 }
             }
             Command::History => self.open_history(),
@@ -298,13 +287,13 @@ impl Shell {
 
     /// Keeps the keys recorded for `COMMANDS[index]`, or its default when
     /// they were cleared; refuses the ones something else needs.
-    fn record_shortcut(&mut self, index: usize, stroke: Option<Keystroke>) {
+    fn record_shortcut(&mut self, index: usize, stroke: Option<Keystroke>, cx: &mut EventCx) {
         let command = COMMANDS[index];
         let wanted = match stroke {
             None => Ok(None),
             Some(stroke) => match from_keystroke(&stroke) {
                 None => Err("Violet cannot use that combination.".to_owned()),
-                Some(shortcut) if crate::ui::keys_flow::reserved(shortcut) => {
+                Some(shortcut) if shortcuts::reserved(shortcut) => {
                     Err("Copying, pasting and undoing keep that one.".to_owned())
                 }
                 Some(shortcut) => match shortcuts::taken_by(shortcut) {
@@ -317,7 +306,7 @@ impl Shell {
         };
         match wanted {
             Ok(shortcut) => {
-                self.set_shortcut(command, shortcut);
+                self.set_shortcut(command, shortcut, cx);
                 self.keys.error = None;
             }
             Err(error) => self.keys.error = Some(error),
@@ -326,7 +315,13 @@ impl Shell {
     }
 
     /// Keeps `command`'s shortcut, or its default with `None`.
-    fn set_shortcut(&mut self, command: Command, shortcut: Option<egui::KeyboardShortcut>) {
+    pub(super) fn set_shortcut(
+        &mut self,
+        command: Command,
+        shortcut: Option<Shortcut>,
+        cx: &mut EventCx,
+    ) {
+        let before: Vec<String> = bindings().map(|(_, stroke)| stroke).collect();
         match shortcut.filter(|shortcut| *shortcut != command.default_shortcut()) {
             Some(shortcut) => self
                 .settings
@@ -336,6 +331,20 @@ impl Shell {
         };
         shortcuts::apply(&self.settings.shortcuts);
         self.save_settings();
+        // The window reads the new keys from now on.
+        for stroke in before {
+            cx.unbind(&stroke);
+        }
+        for (command, stroke) in bindings() {
+            cx.bind(&stroke, move |shell: &mut Self, cx| {
+                shell.command(command, cx);
+            });
+        }
+        // An empty editor says which keys run it.
+        for tab in &mut self.tabs {
+            let editor = std::mem::take(&mut tab.editor);
+            tab.editor = super::lexers::apply(editor, tab.language);
+        }
     }
 
     pub(super) fn keys_dialog(&self, cx: &mut RenderCx<'_, Self>) -> Element<Self> {
@@ -360,16 +369,23 @@ impl Shell {
             .placeholder("None")
             .prompt("Press the keys…")
             .width(170.0)
-            .on_change(move |shell: &mut Self, stroke, _| shell.record_shortcut(index, stroke))
+            .on_change(move |shell: &mut Self, stroke, cx| {
+                shell.record_shortcut(index, stroke, cx);
+            })
             .render(cx);
             let changed = shortcuts::get(command) != command.default_shortcut();
             let reset = IconButton::new(("shortcut-reset", index), "refresh-cw")
                 .size(ComponentSize::Sm)
                 .disabled(!changed)
                 .on_click(move |shell: &mut Self, _, cx| {
-                    shell.record_shortcut(index, None);
+                    shell.record_shortcut(index, None, cx);
                     cx.notify();
-                })
+                });
+            let default = stroke_text(command.default_shortcut())
+                .and_then(|stroke| Keystroke::parse(&stroke).ok())
+                .map_or_else(String::new, |stroke| stroke.display());
+            let reset = self
+                .tipped_at(reset, ("shortcut-reset", index), format!("Back to {default}"))
                 .render(cx);
             rows = rows.child(
                 div()
@@ -380,11 +396,15 @@ impl Shell {
                     .child(reset),
             );
         }
+        let changed = COMMANDS
+            .iter()
+            .any(|command| shortcuts::get(*command) != command.default_shortcut());
         let reset_all = Button::new("keys-reset", "Reset all")
             .variant(Variant::Ghost)
+            .disabled(!changed)
             .on_click(|shell: &mut Self, _, cx| {
                 for index in 0..COMMANDS.len() {
-                    shell.record_shortcut(index, None);
+                    shell.record_shortcut(index, None, cx);
                 }
                 cx.notify();
             })
@@ -402,7 +422,10 @@ impl Shell {
             .map(|error| Callout::<Self>::new(CalloutKind::Error, error).render(cx));
         dialog
             .title("Keyboard shortcuts")
-            .description("Click a shortcut, then press the keys to use instead.")
+            .description(
+                "Click a shortcut, then press the keys to use instead; Esc cancels. Hold Ctrl, ⌘ \
+                 or Alt with a key that types.",
+            )
             .child(
                 div()
                     .flex_col()
@@ -431,7 +454,7 @@ mod tests {
 
     #[test]
     fn a_minus_key_is_not_read_as_a_separator() {
-        let shortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Minus);
+        let shortcut = shortcuts::parse("Command+Minus").expect("a shortcut");
         let stroke = Keystroke::parse(&stroke_text(shortcut).expect("text")).expect("it parses");
         assert_eq!(from_keystroke(&stroke), Some(shortcut));
     }

@@ -30,6 +30,20 @@ impl Shell {
         self.toasts.push(Toast::new(message.into()));
     }
 
+    /// Puts `text` on the clipboard, and says so.
+    pub(super) fn copy_text(&mut self, text: &str, cx: &mut EventCx) {
+        cx.clipboard_set_text(text);
+        self.toasts.push_success("Copied to clipboard");
+    }
+
+    /// The connection of the tab in front, else the one last picked.
+    pub(super) fn front_connection(&self) -> Option<ConnectionId> {
+        self.tabs
+            .get(self.active)
+            .and_then(|tab| tab.connection)
+            .or(self.selected)
+    }
+
     pub(super) fn language(&self, id: ConnectionId) -> Language {
         self.services.backend.language(id).unwrap_or_else(|| {
             // Not connected: what its driver is known to speak.
@@ -40,9 +54,10 @@ impl Shell {
     }
 
     pub(super) fn family(&self, id: ConnectionId) -> Family {
-        self.profile(id).map_or_else(Family::default, |profile| {
-            Family::of(profile.driver.as_str())
-        })
+        // A session on another database has its connection's driver.
+        let saved = self.explorer.opened.get(&id).map_or(id, |(parent, _)| *parent);
+        (self.services.profiles.get(saved))
+            .map_or_else(Family::default, |profile| Family::of(profile.driver.as_str()))
     }
 
     pub(super) fn run_active(&mut self, scope: RunScope) {
@@ -66,9 +81,20 @@ impl Shell {
             }
             return;
         }
-        if tab.running.is_some() || tab.editor.text().trim().is_empty() {
+        if tab.running.is_some() {
             return;
         }
+        if tab.editor.text().trim().is_empty() {
+            self.info("Nothing to run");
+            return;
+        }
+        // Its rows would go, and the changes made to them.
+        if self.keeps_edits(tab_id) {
+            return;
+        }
+        let Some(tab) = self.tabs.iter().find(|tab| tab.id == tab_id) else {
+            return;
+        };
         let Some(connection) = tab.connection.or(self.selected) else {
             self.toasts.push(error_toast(
                 "No connection",
@@ -278,6 +304,9 @@ impl Shell {
             .and_then(|tab| tab.running)
         {
             self.services.backend.cancel(request);
+            if let Some(tab) = self.tab_mut(tab_id) {
+                tab.cancelling = Some(request);
+            }
         }
     }
 
@@ -344,7 +373,7 @@ impl Shell {
         };
         ConfirmDialog::new("run-review", true)
             .title(title)
-            .text(format!("{why} {}", review.writes.join("; ")))
+            .text(format!("{why}\n\n{}", review.writes.join("\n")))
             .labels("Run anyway", "Cancel")
             .destructive(true)
             .on_confirm(|shell: &mut Self, _, cx| {

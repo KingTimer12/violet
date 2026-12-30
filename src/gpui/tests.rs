@@ -7,10 +7,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use higanbana_gpui::anim::Animator;
+use higanbana_gpui::components::{DataGrid, GridTarget};
 use higanbana_gpui::layout::TextMeasurer;
 use higanbana_gpui::prelude::*;
 use higanbana_gpui::testing::Headless;
-use higanbana_gpui::{Size, Stats, TextStyle, Tree, size};
+use higanbana_gpui::{Modifiers, MouseButton, Size, Stats, TextStyle, Tree, size};
 use violet_app::Event;
 use violet_core::ports::SecretStore;
 use violet_core::{
@@ -929,7 +930,7 @@ fn the_list_follows_the_typing_and_the_catalog() {
     typist.write(" WHERE o.");
     assert!(typist.shell.tabs[active].editor.completion_loading());
     let key = (id, "public".to_owned(), "orders".to_owned());
-    assert!(typist.shell.explorer.columns[&key].is_loading());
+    assert!(matches!(typist.shell.explorer.columns[&key], Loadable::Loading));
     columns_arrive(typist.shell, id);
     typist.draw();
     assert!(
@@ -1101,8 +1102,8 @@ fn slow_filters_are_hinted_once_the_indexes_arrive() {
     // Asked for once, however many frames are drawn.
     let key = (id, "public".to_owned(), "orders".to_owned());
     assert_eq!(shell.index_requests.len(), 1);
-    assert!(shell.explorer.indexes[&key].is_loading());
-    assert!(shell.explorer.columns[&key].is_loading());
+    assert!(matches!(shell.explorer.indexes[&key], Loadable::Loading));
+    assert!(matches!(shell.explorer.columns[&key], Loadable::Loading));
     assert!(shell.marks(&shell.tabs[active]).is_empty());
 
     let indexes = |column: &str| {
@@ -1325,6 +1326,13 @@ fn connections_are_filed_in_folders() {
     shell.submit_script_prompt();
     assert_eq!(folder(shell), "Live/Clients");
     assert!(shell.tree_state.is_expanded(node(shell, "Live")));
+
+    // Below the rows is the top level too.
+    let shop = shell.tree.connection_node(id).expect("the connection");
+    shell.file_nodes(&[shop], "");
+    assert_eq!(folder(shell), "");
+    shell.drop_nodes(&[shop], node(shell, "Live"), DropPosition::Inside);
+    assert_eq!(folder(shell), "Live");
 
     // Beside a folder at the top is the top level.
     let shop = shell.tree.connection_node(id).expect("the connection");
@@ -1640,7 +1648,9 @@ fn the_filter_is_after_names_and_not_groups() {
             .collect()
     };
     assert_eq!(shown(shell, "ORD"), ["Shop", "Schemas", "public", "Tables", "orders"]);
-    assert!(shown(shell, "tables").is_empty());
+    // An online connection stays: what it has not listed may match.
+    let folders = ["Shop", "Schemas", "Triggers", "Roles", "Extensions"];
+    assert_eq!(shown(shell, "tables"), folders);
 }
 
 /// Connected to a server that speaks `language`, on `database`.
@@ -2209,7 +2219,7 @@ fn runs_go_to_the_history_and_come_back() {
     shell.history_dialog.selected = Some(0);
     type_in(shell, "");
     shell.use_history(true);
-    assert_eq!(shell.tabs[shell.active].editor.text(), "SELECT 1");
+    assert_eq!(shell.tabs[shell.active].editor.text(), "SELECT 1;\n");
     assert!(!shell.history_dialog.open);
 
     // A data tab's reads are Violet's, not the user's.
@@ -2232,7 +2242,7 @@ fn open_transaction(shell: &mut Shell, id: ConnectionId) {
 
 #[test]
 fn an_open_transaction_is_never_dropped_silently() {
-    use crate::ui::transaction_flow::Then;
+    use super::transactions::Then;
     use violet_app::TxCommand;
     let mut fixture = fixture();
     let id = fixture.id;
@@ -2402,4 +2412,293 @@ fn the_theme_goes_around_and_is_kept() {
         })
         .collect();
     assert_eq!(seen, [ThemeChoice::Light, ThemeChoice::Dark, ThemeChoice::System]);
+}
+
+#[test]
+fn a_run_never_drops_grid_changes_not_saved() {
+    use crate::ui::action::RunScope;
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    connect(shell, id);
+    let tab = shell.open_tab(Some(id), "SELECT id, note FROM orders;");
+    shell.run_active(RunScope::Statement);
+    answer(shell, tab, orders(1, 2, false));
+    shell.tab_mut(tab).expect("there").reading.deleted.insert(0);
+    for scope in [RunScope::Statement, RunScope::Script, RunScope::Explain] {
+        shell.run_active(scope);
+        let tab = shell.tab(tab).expect("there");
+        assert!(tab.running.is_none() && tab.reading.has_changes());
+    }
+    shell.discard_edits(tab);
+    shell.run_active(RunScope::Statement);
+    assert!(shell.tab(tab).expect("there").running.is_some());
+}
+
+#[test]
+fn a_data_tab_takes_no_editor_command() {
+    use crate::ui::shortcuts::Command;
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    let tab = browsing(shell, id);
+    let sql = shell.tab(tab).expect("there").editor.text().to_owned();
+    let mut cx = EventCx::default();
+    for command in [Command::Save, Command::AskAi, Command::Format, Command::Comment] {
+        shell.command(command, &mut cx);
+        assert!(!shell.dialog_open(), "{command:?}");
+    }
+    shell.insert_sql("SELECT 1");
+    assert_eq!(shell.tab(tab).expect("there").editor.text(), sql);
+    assert!(crate::ui::mcp_flow::Workbench::editor(shell).is_none());
+}
+
+#[test]
+fn f2_on_a_data_tab_renames_its_table() {
+    use crate::ui::shortcuts::Command;
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    let tab = browsing(shell, id);
+    shell.command(Command::Rename, &mut EventCx::default());
+    assert!(shell.name_prompt.is_open());
+    shell.name_prompt.name.set_text("sales");
+    shell.submit_name();
+    let request = *shell.changes.keys().next().expect("it is sent");
+    shell.handle(Event::QueryFinished {
+        request,
+        result: Ok(violet_core::QueryOutput::default()),
+    });
+    // The tab reads the table by its new name from now on.
+    let tab = shell.tab(tab).expect("there");
+    let view = tab.reading.view.as_ref().expect("a view");
+    assert_eq!((view.relation.as_str(), tab.title.as_str()), ("sales", "sales"));
+}
+
+#[test]
+fn new_editors_and_f4_follow_the_tab_in_front() {
+    use crate::ui::shortcuts::Command;
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    let mut other = ConnectionProfile::new(violet_core::DriverId::new("postgres"), 5432);
+    other.name = "Logs".into();
+    let logs = other.id;
+    shell.services.profiles.upsert(other, None).expect("it saves");
+    shell.selected = Some(logs);
+    let mut cx = EventCx::default();
+    shell.command(Command::NewEditor, &mut cx);
+    assert_eq!(shell.tabs[shell.active].connection, Some(id));
+    shell.command(Command::EditConnection, &mut cx);
+    assert!(shell.connection.open);
+}
+
+#[test]
+fn closing_several_tabs_waits_for_one_answer() {
+    use super::scripts::CloseAnswer;
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    connect(shell, id);
+    type_in(shell, "SELECT 1;");
+    save_as(shell, "q", "");
+    type_in(shell, "SELECT 2;");
+    shell.open_tab(Some(id), "");
+    let all: Vec<u64> = shell.tabs.iter().map(|tab| tab.id).collect();
+    assert!(!shell.ask_close_all(&all));
+    assert_eq!(shell.tabs.len(), all.len(), "none closes before the answer");
+    draw(shell);
+    shell.answer_close(CloseAnswer::Discard, &mut EventCx::default());
+    assert!(shell.tabs.iter().all(|tab| !all.contains(&tab.id)));
+}
+
+#[test]
+fn a_changed_shortcut_works_at_once() {
+    use crate::ui::shortcuts::Command;
+    let mut fixture = fixture();
+    let shell = &mut fixture.shell;
+    let mut app = Headless::new(1360.0, 860.0);
+    app.settle(shell);
+    let keys = crate::ui::shortcuts::parse("Command+F9").expect("a shortcut");
+    app.update(shell, |shell, cx| shell.set_shortcut(Command::ToggleSidebar, Some(keys), cx));
+    let before = shell.settings.sidebar;
+    app.press(shell, "cmd-f9");
+    assert_ne!(shell.settings.sidebar, before);
+    app.update(shell, |shell, cx| shell.set_shortcut(Command::ToggleSidebar, None, cx));
+    let before = shell.settings.sidebar;
+    app.press(shell, "cmd-f9");
+    assert_eq!(shell.settings.sidebar, before, "the old keys are free again");
+}
+
+#[test]
+fn a_failed_run_says_all_the_server_does() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    connect(shell, id);
+    let mut error = DbError::new(ErrorKind::Query, "column \"x\" does not exist");
+    error.detail = Some("a detail".into());
+    error.hint = Some("a hint".into());
+    run_and_answer(shell, "SELECT x", Err(error));
+    let tree = draw(shell);
+    for id in ["error-message", "error-detail", "error-hint", "fix-with-ai"] {
+        assert!(tree.find(id).is_some(), "{id}");
+    }
+    // What the server never read has nothing to fix.
+    run_and_answer(shell, "SELECT x", Err(DbError::new(ErrorKind::Cancelled, "stopped")));
+    assert!(draw(shell).find("fix-with-ai").is_none());
+}
+
+#[test]
+fn a_run_shows_its_time_and_that_it_is_stopping() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    connect(shell, id);
+    let tab = shell.open_tab(Some(id), "SELECT 1");
+    shell.run_active(crate::ui::action::RunScope::Statement);
+    assert!(draw(shell).find("running-cancel").is_some());
+    shell.cancel_run(tab);
+    let shown = shell.tab(tab).expect("there");
+    assert!(shown.cancelling.is_some() && shown.cancelling == shown.running);
+    draw(shell);
+}
+
+#[test]
+fn the_grids_menu_acts_on_the_cell_under_the_mouse() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    let tab = browsing(shell, id);
+    let mut app = Headless::new(1360.0, 860.0);
+    app.settle(shell);
+    let body = DataGrid::<Shell>::body_id(("results", tab as usize));
+    let at = app.tree.rect(app.tree.find(body).expect("the rows")).origin;
+    let press = |app: &mut Headless<Shell>, shell: &mut Shell, x: f32, y: f32| {
+        let point = higanbana_gpui::point(at.x + x, at.y + y);
+        app.dispatch(shell, |tree, shell, cx| {
+            tree.mouse_down(point, MouseButton::Right, Modifiers::default(), shell, cx)
+        });
+        let (_, target, _) = shell.grid_menu_for.clone().expect("a menu");
+        shell.grid_menu.close();
+        (target, shell.grid_menu_items().len())
+    };
+    let (cell, all) = press(&mut app, shell, 5.0, 40.0);
+    assert_eq!(cell, GridTarget::Cell((1, 0)));
+    // A header sorts and gives its name: nothing about the cells.
+    let (header, few) = press(&mut app, shell, 5.0, -10.0);
+    assert_eq!(header, GridTarget::Header(0));
+    assert!(few < all, "{few} of {all}");
+}
+
+#[test]
+fn a_tab_has_the_colour_of_its_connection() {
+    use higanbana_gpui::components::DocumentTabs;
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    let tab = shell.tabs[shell.active].id;
+    let strip = DocumentTabs::<Shell>::color_id("doc-tabs", tab);
+    assert!(draw(shell).find(strip).is_none());
+    let mut profile = shell.profile(id).expect("it");
+    profile.color = Some([239, 68, 68]);
+    shell.services.profiles.upsert(profile, None).expect("it saves");
+    assert!(draw(shell).find(strip).is_some());
+}
+
+#[test]
+fn cut_values_show_whole_and_short_ones_do_not() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    let tab = browsing(shell, id);
+    for (value, whole) in [
+        ("a\nb".to_owned(), true),
+        ("x".repeat(41), true),
+        ("é".repeat(40), false),
+    ] {
+        shell.set_cell(tab, (0, 2), Some(value.clone()));
+        let tip = shell.tab(tab).and_then(|tab| tab.whole_value((0, 2)));
+        assert_eq!(tip, whole.then_some(value));
+    }
+    shell.set_cell(tab, (0, 2), Some("x".repeat(1_000_000)));
+    let tip = shell.tab(tab).and_then(|tab| tab.whole_value((0, 2)));
+    assert!(tip.is_some_and(|tip| tip.len() < 3_000));
+}
+
+/// A window where nothing moves: dialogs are open as soon as they are asked
+/// for. It fails when a frame always asks for another one.
+fn still(shell: &mut Shell) -> Headless<Shell> {
+    let mut app = Headless::new(1360.0, 860.0);
+    app.update(shell, |_, cx| cx.set_reduce_motion(true));
+    app.settle(shell);
+    app
+}
+
+#[test]
+fn advanced_copy_has_its_keys_in_the_grid() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    let tab = browsing(shell, id);
+    let mut app = still(shell);
+    shell.grid_state(tab).selection.click((0, 0), higanbana_gpui::components::data::Mode::Replace);
+    app.update(shell, |_, cx| cx.focus(("results", tab as usize)));
+    app.press(shell, "cmd-shift-c");
+    assert!(shell.dialog_open());
+}
+
+#[test]
+fn a_click_elsewhere_forgets_clearing_the_history() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    connect(shell, id);
+    run_and_answer(shell, "SELECT 'one'", Ok(one_cell("1")));
+    let mut app = still(shell);
+    app.update(shell, |shell, cx| {
+        shell.open_history();
+        cx.notify();
+    });
+    app.settle(shell);
+    assert_eq!(shell.history_dialog.preview.text(), "SELECT 'one'");
+    app.click(shell, "history-clear");
+    app.click(shell, "history-search");
+    app.click(shell, "history-clear");
+    assert_eq!(shell.history.len(), 1, "one click never clears");
+    app.click(shell, "history-clear");
+    assert!(shell.history.is_empty());
+}
+
+#[test]
+fn generated_sql_quotes_only_what_needs_it() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    connect(shell, id);
+    assert_eq!(shell.quoted(id, "orders"), "orders");
+    assert_eq!(shell.quoted(id, "Order items"), "\"Order items\"");
+    assert_eq!(shell.quoted(id, "2024"), "\"2024\"");
+}
+
+#[test]
+fn what_needs_a_connection_opens_it_first() {
+    let mut fixture = fixture();
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    shell.open_health(id);
+    assert!(shell.health.is_none() && matches!(shell.link(id), Link::Connecting));
+    connect(shell, id);
+    assert!(shell.health.is_some() && shell.after_connect.is_empty());
+}
+
+#[test]
+fn the_tab_strip_takes_the_width_it_has() {
+    use higanbana_gpui::components::DocumentTabs;
+    let mut fixture = fixture();
+    let shell = &mut fixture.shell;
+    let tree = draw(shell);
+    let strip = DocumentTabs::<Shell>::scroll_id("doc-tabs");
+    let strip = tree.rect(tree.find(strip).expect("the strip"));
+    assert!(strip.size.width > 600.0, "{strip:?}");
 }

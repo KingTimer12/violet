@@ -10,8 +10,10 @@ use violet_core::{ConnectionId, DbError, ErrorKind, QueryOutput, Result};
 use super::run::REREAD;
 use super::{Link, Shell, Tab, error_toast, theme};
 use crate::timing::{Breakdown, Part};
-use crate::ui::metrics_flow::STALE;
 use crate::ui::workspace::format_duration;
+
+/// A ping older than this is measured again.
+const STALE: Duration = Duration::from_secs(30);
 
 /// How often the idle connections are looked at.
 const TICK: Duration = Duration::from_secs(5);
@@ -136,8 +138,8 @@ impl Shell {
         }
     }
 
-    /// How long the active tab's last run took; a click shows where the
-    /// time went.
+    /// How long the active tab's last run took; the mouse resting on it
+    /// shows where the time went.
     pub(super) fn run_time(
         &self,
         cx: &mut RenderCx<'_, Self>,
@@ -161,6 +163,7 @@ impl Shell {
             trigger,
         )
         .anchor(PopoverAnchor::TopRight)
+        .hover(super::CARD_DELAY)
         .w(330.0)
         .content(move |_| timing_card(&breakdown, &theme))
         .render(cx)

@@ -52,6 +52,14 @@ impl Shell {
             .collect()
     }
 
+    /// How the catalogue offers driver `id`.
+    pub(super) fn offered(&self, id: &DriverId) -> Option<crate::ui::providers::DriverChoice> {
+        self.providers
+            .choices(self.services.backend.registry().infos())
+            .into_iter()
+            .find(|choice| choice.info.id == *id)
+    }
+
     fn change_provider(&mut self, id: DriverId, install: bool) {
         self.providers.errors.remove(&id);
         self.providers.busy.insert(id.clone());
@@ -78,6 +86,10 @@ impl Shell {
                             ));
                         }
                     }
+                }
+                // A form already open offers what is new too.
+                if self.connection.open {
+                    self.connection.set_drivers(self.drivers());
                 }
                 if waiting && !self.drivers().is_empty() {
                     self.new_connection();
@@ -258,13 +270,17 @@ impl Shell {
             row = row.child(text("Installed").text_color(theme.success));
         }
         row.child(
-            IconButton::new(("provider-remove", index), "trash-2")
-                .size(ComponentSize::Sm)
-                .on_click(move |shell: &mut Self, _, cx| {
-                    shell.change_provider(id.clone(), false);
-                    cx.notify();
-                })
-                .render(cx),
+            self.tipped_at(
+                IconButton::new(("provider-remove", index), "trash-2")
+                    .size(ComponentSize::Sm)
+                    .on_click(move |shell: &mut Self, _, cx| {
+                        shell.change_provider(id.clone(), false);
+                        cx.notify();
+                    }),
+                ("provider-remove", index),
+                "Remove",
+            )
+            .render(cx),
         )
     }
 }

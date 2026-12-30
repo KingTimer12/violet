@@ -4,30 +4,16 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use egui::RichText;
-use violet_app::{CachePolicy, ExecOptions};
-use violet_core::{ConnectionId, Language, QueryOutput, Result, ResultSet, TaskKind};
+use violet_core::{Language, QueryOutput, Result, ResultSet};
 
-use super::VioletApp;
-use super::action::Action;
 use super::definition_flow::Family;
-use super::icons::Icon;
-use super::state::{Explorer, Folder, FolderItem, Loadable, TreeFilter};
-use super::theme::{self, Palette};
-use super::toasts::Toast;
-use super::widgets::{self, Tone};
+use super::state::{Folder, FolderItem, Loadable, TreeFilter};
 
 /// Whether a run of `sql` leaves the loaded catalog behind, so it is loaded
 /// again: SQL that may have changed the schema, even if the script failed
 /// after some of its statements ran.
 pub fn run_reloads_catalog(language: Language, sql: &str, succeeded: bool) -> bool {
     language == Language::Sql && crate::sql::may_have_changed_schema(sql, succeeded)
-}
-
-/// Whether a task changes the database's catalog however it ends: a restore
-/// cancelled or failed partway has still created some of it.
-pub fn task_reloads_catalog(kind: TaskKind) -> bool {
-    kind == TaskKind::Restore
 }
 
 /// The folders a database of `family` shows, in order.
@@ -138,99 +124,6 @@ fn folder_items(folder: Folder, set: &ResultSet) -> Vec<FolderItem> {
         .collect()
 }
 
-impl VioletApp {
-    /// Lists a folder of `connection`'s database.
-    pub(super) fn load_folder(&mut self, connection: ConnectionId, folder: Folder) {
-        let Some(sql) = folder_sql(self.family(connection), folder) else {
-            return;
-        };
-        if self.wait_for_connection(connection, || Action::LoadFolder(connection, folder)) {
-            return;
-        }
-        self.explorer
-            .folders
-            .insert((connection, folder), Loadable::Loading);
-        let options = ExecOptions {
-            cache: CachePolicy::Refresh,
-            page: None,
-        };
-        let request = self.backend.execute(connection, sql.to_owned(), options);
-        self.folder_requests.insert(request, (connection, folder));
-    }
-
-    pub(super) fn folder_read(
-        &mut self,
-        (connection, folder): (ConnectionId, Folder),
-        result: Result<QueryOutput>,
-    ) {
-        self.explorer
-            .folders
-            .insert((connection, folder), folder_loaded(folder, result));
-    }
-
-    /// Opens the dialog that picks which schemas the tree shows for a
-    /// session's database.
-    pub(super) fn choose_schemas(&mut self, ctx: &egui::Context, session: ConnectionId) {
-        let Some(Loadable::Ready(all)) = self.explorer.schemas.get(&session) else {
-            self.toasts
-                .push(ctx, Toast::info("The schemas are still loading."));
-            return;
-        };
-        let Some(scope) = self.explorer.schema_scope(session) else {
-            return;
-        };
-        let all = all.to_vec();
-        let picked = self.settings.schema_filters.get(&scope).cloned();
-        self.chooser = Some(Chooser::new(TreeFilter::Schemas, scope, all, picked));
-    }
-
-    /// Opens the dialog that picks which databases the tree shows for a
-    /// saved connection that lists them all: a server's, or a key-value
-    /// store's numbered ones.
-    pub(super) fn choose_databases(&mut self, ctx: &egui::Context, parent: ConnectionId) {
-        let list = if self.language(parent) == violet_core::Language::Redis {
-            self.explorer.schemas.get(&parent)
-        } else {
-            self.explorer.databases.get(&parent)
-        };
-        let Some(Loadable::Ready(all)) = list else {
-            self.toasts
-                .push(ctx, Toast::info("The databases are still loading."));
-            return;
-        };
-        let scope = Explorer::database_scope(parent);
-        let all = all.to_vec();
-        let picked = self.settings.database_filters.get(&scope).cloned();
-        self.chooser = Some(Chooser::new(TreeFilter::Databases, scope, all, picked));
-    }
-
-    /// Keeps the schemas or databases picked; all of them means no choice
-    /// at all.
-    pub(super) fn set_tree_filter(
-        &mut self,
-        ctx: &egui::Context,
-        kind: TreeFilter,
-        scope: String,
-        picked: Option<BTreeSet<String>>,
-    ) {
-        let filters = match kind {
-            TreeFilter::Schemas => &mut self.settings.schema_filters,
-            TreeFilter::Databases => &mut self.settings.database_filters,
-        };
-        match picked {
-            Some(picked) => filters.insert(scope, picked),
-            None => filters.remove(&scope),
-        };
-        self.explorer
-            .schema_filters
-            .clone_from(&self.settings.schema_filters);
-        self.explorer
-            .database_filters
-            .clone_from(&self.settings.database_filters);
-        self.save_settings(ctx);
-    }
-}
-
 /// Picking the schemas a database shows, or the databases a connection
 /// shows.
 pub struct Chooser {
@@ -301,85 +194,6 @@ fn is_system_name(name: &str) -> bool {
         )
 }
 
-/// Shows the dialog. Returns whether it is still open.
-pub fn show_chooser(ctx: &egui::Context, chooser: &mut Chooser, actions: &mut Vec<Action>) -> bool {
-    let palette = Palette::current(ctx);
-    let (title, noun, hide) = chooser.wording();
-    let mut open = true;
-    let modal = egui::Modal::new(egui::Id::new("tree-chooser"))
-        .frame(super::edit_flow::frame(&palette))
-        .show(ctx, |ui| {
-            ui.set_width(420.0);
-            ui.spacing_mut().item_spacing.y = 10.0;
-            ui.label(
-                RichText::new(title)
-                    .font(theme::semibold(16.0))
-                    .color(palette.text),
-            );
-            ui.label(
-                RichText::new(format!(
-                    "{} of {} picked. The others only leave the tree: the editor still reaches them.",
-                    chooser.picked.len(),
-                    chooser.all.len()
-                ))
-                .color(palette.dim),
-            );
-            ui.add(widgets::text_input(&mut chooser.filter, &format!("Filter {noun}")));
-            ui.horizontal(|ui| {
-                if widgets::button(ui, Tone::Ghost, None, "All").clicked() {
-                    chooser.picked = chooser.all.iter().cloned().collect();
-                }
-                if widgets::button(ui, Tone::Ghost, None, "None").clicked() {
-                    chooser.picked.clear();
-                }
-                if widgets::button(ui, Tone::Ghost, None, hide).clicked() {
-                    chooser.hide_system();
-                }
-            });
-            let shown: Vec<String> = chooser.shown().cloned().collect();
-            egui::ScrollArea::vertical()
-                .max_height(320.0)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    for name in &shown {
-                        let mut on = chooser.picked.contains(name);
-                        if widgets::checkbox(ui, &mut on, name).changed() {
-                            if on {
-                                chooser.picked.insert(name.clone());
-                            } else {
-                                chooser.picked.remove(name);
-                            }
-                        }
-                    }
-                });
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let some = !chooser.picked.is_empty();
-                    let save = ui
-                        .add_enabled_ui(some, |ui| {
-                            widgets::button(ui, Tone::Primary, Some(Icon::Check), "Save")
-                        })
-                        .inner
-                        .on_disabled_hover_text(format!("Pick at least one of the {noun}"));
-                    if save.clicked() {
-                        let picked = chooser.choice();
-                        actions.push(Action::SetTreeFilter(
-                            chooser.kind,
-                            chooser.scope.clone(),
-                            picked,
-                        ));
-                        open = false;
-                    }
-                    if widgets::button(ui, Tone::Ghost, None, "Cancel").clicked() {
-                        open = false;
-                    }
-                });
-            });
-        });
-    open && !modal.should_close()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -415,12 +229,6 @@ mod tests {
             false
         ));
         assert!(!sql(Language::Sql, "DROP TABLE a", false));
-    }
-
-    #[test]
-    fn a_restore_reloads_the_catalog_however_it_ends() {
-        assert!(task_reloads_catalog(TaskKind::Restore));
-        assert!(!task_reloads_catalog(TaskKind::Backup));
     }
 
     #[test]

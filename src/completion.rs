@@ -1072,7 +1072,7 @@ fn analyze(text: &str, family: Family) -> Rc<Analysis> {
         .filter(|token| !matches!(token.kind, TokenKind::Whitespace | TokenKind::Comment))
         .cloned()
         .collect();
-    let script = Script::read(text, &significant);
+    let script = Script::read(text, &significant, &separators);
     let analysis = Rc::new(Analysis {
         text: text.to_owned(),
         family,
@@ -1738,8 +1738,23 @@ struct Script {
 }
 
 impl Script {
-    fn read(text: &str, tokens: &[Token]) -> Self {
+    /// What the `CREATE`s among `tokens` make. `separators` end the
+    /// statements, and each `CREATE` reads no further than its own.
+    fn read(text: &str, tokens: &[Token], separators: &[Range<usize>]) -> Self {
         let mut script = Self::default();
+        let mut rest = tokens;
+        let ends = separators.iter().map(|separator| separator.start);
+        for end in ends.chain([text.len()]) {
+            // The separator, where it is a token, leads the next statement.
+            let (statement, after) =
+                rest.split_at(rest.partition_point(|token| token.range.end <= end));
+            rest = after;
+            script.read_statement(text, statement);
+        }
+        script
+    }
+
+    fn read_statement(&mut self, text: &str, tokens: &[Token]) {
         for (create, _) in tokens
             .iter()
             .enumerate()
@@ -1767,10 +1782,9 @@ impl Script {
                 });
                 read
             });
-            script.created.extend(read.created.iter().cloned());
-            script.keys.extend(read.keys.iter().cloned());
+            self.created.extend(read.created.iter().cloned());
+            self.keys.extend(read.keys.iter().cloned());
         }
-        script
     }
 
     fn read_create(&mut self, text: &str, tokens: &[Token], mut at: usize) {
@@ -5253,7 +5267,7 @@ mod tests {
             let tokens: Vec<Token> = sql::tokens(script)
                 .filter(|t| !matches!(t.kind, TokenKind::Whitespace | TokenKind::Comment))
                 .collect();
-            Script::read(script, &tokens)
+            Script::read(script, &tokens, &[])
         };
         let kept = || CREATES.with(|memory| memory.borrow().len());
         let one = "CREATE TABLE only_once_here (id int PRIMARY KEY, body text);\n";

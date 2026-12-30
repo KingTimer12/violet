@@ -1,15 +1,11 @@
 //! Ask AI: a query from a description, a statement explained, or one that
-//! failed fixed. What is sent and what stays here is decided by the egui
-//! flow's functions (`ui::ai_flow`); the answer goes into the editor for
+//! failed fixed. What is sent and what stays here is decided in
+//! `ui::ai_flow`; the answer goes into the editor for
 //! review and never runs on its own.
 
 use std::ops::Range;
 
-use higanbana_gpui::components::{
-    Badge, Button, Callout, CalloutKind, Component, ComponentSize, Dialog, DialogSize,
-    DropdownMenu, Field, Form, FormState, IconButton, Input, MenuItem, PasswordInput,
-    PasswordState, SegmentedControl, SelectableText, Spinner, TextArea, Variant,
-};
+use higanbana_gpui::components::{Badge, Button, Callout, CalloutKind, Component, Dialog, DialogSize, DropdownMenu, Field, Form, FormState, Input, MenuItem, PasswordInput, PasswordState, SegmentedControl, SelectableText, Spinner, TextArea, Variant};
 use higanbana_gpui::prelude::*;
 use higanbana_gpui::scroll;
 use violet_core::{ConnectionId, Language, Secret};
@@ -124,7 +120,11 @@ impl Shell {
     /// Opens the dialog for the active editor; on the provider settings
     /// until they are complete. Explaining and fixing send right away.
     pub(super) fn open_ai(&mut self, mode: Mode, cx: &mut EventCx) {
-        let Some(tab) = self.tabs.get(self.active) else {
+        let Some(tab) = self
+            .tabs
+            .get(self.active)
+            .filter(|tab| tab.reading.view.is_none())
+        else {
             return;
         };
         let language = tab
@@ -299,6 +299,26 @@ impl Shell {
         tab.editor.set_selection(selection);
     }
 
+    /// Puts `sql` in the active editor, on lines of its own, and the cursor
+    /// after it.
+    pub(super) fn insert_sql(&mut self, sql: &str) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        if tab.reading.view.is_some() {
+            self.info("Open an editor to insert it into");
+            return;
+        }
+        self.place_in_editor(tab.id, None, sql);
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            let end = tab.editor.selection().end;
+            let text = tab.editor.text();
+            let after = end + text[end..].len() - text[end..].trim_start_matches('\n').len();
+            tab.editor.set_caret(after.min(end + 1), false);
+        }
+        self.focus_editor = true;
+    }
+
     /// Keeps the provider settings, and the key in the keychain.
     fn save_ai_settings(&mut self, cx: &mut EventCx) {
         let settings = self.ai.typed_settings();
@@ -353,7 +373,7 @@ impl Shell {
             write = write.keystroke(&stroke);
         }
         let mut items = vec![write, item("Explain the statement", Mode::Explain)];
-        if matches!(tab.outcome, Some(Outcome::Failed(_))) {
+        if super::results::fixable(tab) {
             items.push(item("Fix the statement", Mode::Fix));
         }
         DropdownMenu::new(
@@ -370,6 +390,7 @@ impl Shell {
         let d = &self.ai;
         let dialog = Dialog::new("ask-ai", d.open)
             .size(DialogSize::Lg)
+            .initial_focus(if d.setup { "ai-setup" } else { "ai-prompt" })
             .on_open_change(|shell: &mut Self, open, cx| {
                 if !open {
                     shell.close_ai();
@@ -416,17 +437,26 @@ impl Shell {
                 settings.model()
             ))))
             .child(
-                IconButton::new("ai-setup", "settings-2")
-                    .size(ComponentSize::Sm)
-                    .on_click(|shell: &mut Self, _, cx| {
+                self.act(
+                    cx,
+                    (
+                        "ai-setup",
+                        "settings-2",
+                        if d.setup {
+                            "Hide provider settings"
+                        } else {
+                            "Provider settings"
+                        },
+                    ),
+                    false,
+                    |shell, _| {
                         if shell.ai.setup {
                             shell.ai.setup = false;
                         } else {
                             shell.ai.show_setup(&shell.settings.ai);
                         }
-                        cx.notify();
-                    })
-                    .render(cx),
+                    },
+                ),
             );
         let mut body = div().flex_col().gap(12.0).child(provider);
         if d.setup {
@@ -507,8 +537,7 @@ impl Shell {
                 .render(cx),
         );
         let settled = matches!(d.state, State::Done(_) | State::Failed(_));
-        buttons = buttons.child(
-            Button::new("ai-generate", if settled { "Try again" } else { verb })
+        let send = Button::new("ai-generate", if settled { "Try again" } else { verb })
                 .variant(if settled {
                     Variant::Secondary
                 } else {
@@ -520,8 +549,13 @@ impl Shell {
                     shell.ai_generate(cx);
                     cx.notify();
                 })
-                .render(cx),
-        );
+                .render(cx);
+        buttons = buttons.child(self.tip(
+            cx,
+            "ai-generate-tip",
+            format!("Send the request ({})", keys::hint(Command::RunStatement)),
+            send,
+        ));
         if let State::Done(answer) = &d.state
             && !answer.sql.is_empty()
         {
@@ -531,7 +565,10 @@ impl Shell {
                     Button::new("ai-copy", "Copy")
                         .variant(Variant::Secondary)
                         .icon(icon("copy"))
-                        .on_click(move |_: &mut Self, _, cx| cx.clipboard_set_text(&sql))
+                        .on_click(move |shell: &mut Self, _, cx| {
+                            shell.copy_text(&sql, cx);
+                            cx.notify();
+                        })
                         .render(cx),
                 )
                 .child(

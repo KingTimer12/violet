@@ -3,8 +3,9 @@
 
 use std::time::{Duration, SystemTime};
 
+use higanbana_gpui::code::CodeEditorState;
 use higanbana_gpui::components::{
-    Button, Component, ComponentSize, Dialog, DialogSize, Input, SegmentedControl, Variant,
+    Button, CodeEditor, Component, ComponentSize, Dialog, DialogSize, Input, SegmentedControl, Variant,
     VirtualList,
 };
 use higanbana_gpui::element::CODE_FONT;
@@ -13,7 +14,6 @@ use higanbana_gpui::scroll;
 use violet_core::ports::HistoryEntry;
 use violet_core::{ConnectionId, DbError, Language, QueryOutput};
 
-use super::ai::code_block;
 use super::{Shell, error_toast, theme};
 use crate::compare::RunStats;
 use crate::ui::HISTORY_SIZE;
@@ -32,6 +32,9 @@ pub struct HistoryDialog {
     /// The picked entry, by its index in the history.
     pub selected: Option<usize>,
     confirm_clear: bool,
+    /// The picked entry's text on show, and its index.
+    pub(super) preview: CodeEditorState,
+    previewed: Option<usize>,
 }
 
 /// A run that ended, to keep.
@@ -151,16 +154,7 @@ impl Shell {
         let (sql, connection) = (entry.sql.clone(), entry.connection);
         self.history_dialog = HistoryDialog::default();
         if insert && self.has_editor() {
-            if let Some(tab) = self.tabs.get_mut(self.active) {
-                let range = if tab.editor.has_selection() {
-                    tab.editor.selection()
-                } else {
-                    let caret = tab.editor.caret();
-                    caret..caret
-                };
-                tab.editor.replace_range(range, &sql);
-            }
-            self.focus_editor = true;
+            self.insert_sql(&sql);
             return;
         }
         // One of a connection deleted since opens on the active one.
@@ -169,6 +163,23 @@ impl Shell {
             .or_else(|| self.history_connection())
             .or(self.selected);
         self.open_tab(connection, &sql);
+    }
+
+    /// Puts the picked entry's text in the preview, and takes back the first
+    /// click on "Clear history" once the keyboard or the mouse goes elsewhere.
+    pub(super) fn follow_history(&mut self, cx: &RenderCx<'_, Self>) {
+        self.history_dialog.confirm_clear &= cx.is_focused("history-clear");
+        let picked = self.history_dialog.selected;
+        if !self.history_dialog.open || picked == self.history_dialog.previewed {
+            return;
+        }
+        self.history_dialog.previewed = picked;
+        let Some(entry) = picked.and_then(|index| self.history.get(index)) else {
+            return;
+        };
+        let language = (entry.connection).map_or(Language::Sql, |id| self.language(id));
+        let text = CodeEditorState::with_text(entry.sql.as_str()).read_only(true);
+        self.history_dialog.preview = super::lexers::apply(text, language);
     }
 
     fn clear_history(&mut self) {
@@ -238,6 +249,11 @@ impl Shell {
         let mut head = div()
             .gap(10.0)
             .items_center()
+            .child(div().flex_1().child(search));
+        // The arrows pick a query from anywhere in the dialog.
+        let whole = div()
+            .flex_col()
+            .gap(12.0)
             .on_key_down(|shell: &mut Self, event, cx| {
                 let by = match event.key {
                     higanbana_gpui::Key::Down => 1,
@@ -247,8 +263,7 @@ impl Shell {
                 shell.step_history(by, cx);
                 cx.stop_propagation();
                 cx.notify();
-            })
-            .child(div().flex_1().child(search));
+            });
         if self.history_connection().is_some() {
             head = head.child(
                 SegmentedControl::new("history-scope", usize::from(state.this_connection))
@@ -261,7 +276,7 @@ impl Shell {
                     .render(cx),
             );
         }
-        let mut body = div().flex_col().gap(12.0).child(head);
+        let mut body = whole.child(head);
         let picked = state.selected.and_then(|index| self.history.get(index));
         if shown.is_empty() {
             body = body.child(
@@ -283,7 +298,7 @@ impl Shell {
             body = body.child(div().h(ROW_HEIGHT * 5.0).flex_col().child(list));
         }
         if let Some(entry) = picked {
-            body = body.child(code_block(cx, "history-sql", &entry.sql, 140.0));
+            body = body.child(preview(cx, state, &entry.sql));
             let stats = RunStats::of(&self.history, entry);
             if stats.times.len() > 1 {
                 body = body.child(runs(&stats, &theme));
@@ -323,7 +338,10 @@ impl Shell {
                     .variant(Variant::Ghost)
                     .icon(icon("copy"))
                     .disabled(!ready)
-                    .on_click(move |_: &mut Self, _, cx| cx.clipboard_set_text(&sql))
+                    .on_click(move |shell: &mut Self, _, cx| {
+                        shell.copy_text(&sql, cx);
+                        cx.notify();
+                    })
                     .render(cx),
             )
             .child(
@@ -351,7 +369,7 @@ impl Shell {
             .initial_focus("history-search")
             .title("Query history")
             .description(format!(
-                "{} queries, kept on this machine only",
+                "{} queries, kept on this machine only. Enter uses the one selected.",
                 thousands(self.history.len())
             ))
             .child(scroll("history-body").max_h(620.0).child(body))
@@ -451,6 +469,27 @@ impl Shell {
             row.hover(move |style| style.bg(hover))
         }
     }
+}
+
+/// The picked query, coloured and wrapped; it scrolls past a few lines.
+fn preview(cx: &mut RenderCx<'_, Shell>, state: &HistoryDialog, sql: &str) -> Element<Shell> {
+    const LINE: f32 = 18.0;
+    // About what fits a line of the dialog.
+    const COLUMNS: usize = 90;
+    let lines: usize = (sql.lines().take(8))
+        .map(|line| line.chars().count().div_ceil(COLUMNS).max(1))
+        .sum();
+    let syntax = super::theme::syntax(cx.theme());
+    CodeEditor::new("history-sql", &state.preview, |shell: &mut Shell| {
+        &mut shell.history_dialog.preview
+    })
+    .syntax(syntax)
+    .font_size(12.0)
+    .gutter(false)
+    .wrap(true)
+    .render(cx)
+    .w_full()
+    .h(lines.clamp(1, 7) as f32 * LINE + 18.0)
 }
 
 /// How the runs of the picked query went: their times, and how the last

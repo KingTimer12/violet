@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use higanbana_gpui::components::{
     Button, Component, ComponentSize, DropdownMenu, IconButton, Input, Kbd, MenuItem, Popover,
-    PopoverAnchor, Variant,
+    PopoverAnchor, Variant, MAC_BUTTONS_WIDTH,
 };
 use higanbana_gpui::element::CODE_FONT;
 use higanbana_gpui::prelude::*;
@@ -59,15 +59,28 @@ impl Shell {
             .gap(8.0)
             .items_center()
             .flex_shrink_0()
-            .bg(theme.title_bar)
+            .bg(theme.title_bar);
+        if cfg!(target_os = "macos") {
+            // The window's own buttons sit at its start, but in full screen.
+            bar = bar.window_drag();
+            if !cx.window_state().fullscreen {
+                bar = bar.pl(MAC_BUTTONS_WIDTH);
+            }
+        }
+        bar = bar
             .child(sidebar)
             .child(logo(&theme, 22.0))
             .child(text("Violet").text_size(14.5).font_weight(700))
             .child(text("/").text_color(dim))
             .child(self.project_menu(cx));
         if let Some(tab) = self.tabs.get(self.active) {
+            // A tab named after its connection already says it.
+            let title = match tab.connection.map(|id| self.name(id)) {
+                Some(name) if !tab.title.starts_with(&name) => format!("{name} · {}", tab.title),
+                _ => tab.title.clone(),
+            };
             bar = bar.child(text("/").text_color(dim)).child(
-                text(tab.title.clone())
+                text(title)
                     .text_color(theme.muted_foreground)
                     .line_clamp(1),
             );
@@ -98,12 +111,20 @@ impl Shell {
                 ("providers-open", "package", "Database providers"),
                 |shell, _| shell.open_providers(),
             ))
-            .child(self.top_button(cx, ("toggle-agent", "bot", "Agent"), Self::toggle_agent))
+            .child(self.top_button(
+                cx,
+                (
+                    "toggle-agent",
+                    "bot",
+                    format!("Agent ({})", keys::hint(Command::ToggleAgent)),
+                ),
+                Self::toggle_agent,
+            ))
             .child(self.top_button(
                 cx,
                 ("title-editor", "terminal", "New SQL editor"),
                 |shell, _| {
-                    shell.open_tab(shell.selected, "");
+                    shell.open_tab(shell.front_connection(), "");
                 },
             ))
             .child(new)
@@ -112,7 +133,7 @@ impl Shell {
     fn top_button(
         &self,
         cx: &mut RenderCx<'_, Self>,
-        (key, name, tip): (&'static str, &'static str, &'static str),
+        (key, name, tip): (&'static str, &'static str, impl Into<String>),
         act: impl Fn(&mut Self, &mut EventCx) + 'static,
     ) -> Element<Self> {
         let button = IconButton::new(key, name)
@@ -182,25 +203,37 @@ impl Shell {
                 note(format!("Downloading Violet {version}… {percent}%"))
             }
             Status::Installing { version } => note(format!("Installing Violet {version}…")),
-            Status::Ready { .. } => button("Restart to update".to_owned(), "download")
-                .on_click(|shell: &mut Self, _, cx| {
-                    shell.restart_to_update();
-                    cx.notify();
-                })
-                .render(cx),
+            Status::Ready { version } => {
+                let restart = button("Restart to update".to_owned(), "download")
+                    .on_click(|shell: &mut Self, _, cx| {
+                        shell.restart_to_update();
+                        cx.notify();
+                    })
+                    .render(cx);
+                let tip = format!("Violet {version} is downloaded and verified");
+                self.tip(cx, "update-tip", tip, restart)
+            }
             Status::Manual {
                 version,
                 url,
                 reason,
-            } => button(format!("Violet {version} available"), "download")
-                .on_click(move |shell: &mut Self, _, cx| {
-                    shell.info(reason.clone());
-                    cx.open_url(&url);
-                    cx.notify();
-                })
-                .render(cx),
-            Status::Failed { version, error, .. } => {
-                button("Update failed: try again".to_owned(), "refresh-cw")
+            } => {
+                let tip = format!("{reason} Click to open the release page.");
+                let open = button(format!("Violet {version} available"), "download")
+                    .on_click(move |shell: &mut Self, _, cx| {
+                        shell.info(reason.clone());
+                        cx.open_url(&url);
+                        cx.notify();
+                    })
+                    .render(cx);
+                self.tip(cx, "update-tip", tip, open)
+            }
+            Status::Failed {
+                version,
+                url,
+                error,
+            } => {
+                let retry = button("Update failed: try again".to_owned(), "refresh-cw")
                     .on_click(move |shell: &mut Self, _, cx| {
                         shell.toasts.push(error_toast(
                             format!("Violet {version} could not be installed"),
@@ -211,7 +244,14 @@ impl Shell {
                         }
                         cx.notify();
                     })
-                    .render(cx)
+                    .render(cx);
+                let page = IconButton::new("update-page", "arrow-up-right")
+                    .size(ComponentSize::Sm)
+                    .on_click(move |_: &mut Self, _, cx| cx.open_url(&url));
+                let page = self
+                    .tipped(page, "update-page", "Open the release page")
+                    .render(cx);
+                div().gap(2.0).items_center().child(retry).child(page)
             }
         })
     }
@@ -382,6 +422,7 @@ impl Shell {
                         .whitespace_nowrap(),
                 )
                 .anchor(PopoverAnchor::BottomLeft)
+                .hover(super::CARD_DELAY)
                 .w(420.0)
                 .content(move |_| {
                     let lines = card.lines().map(|line| text(line.to_owned()));

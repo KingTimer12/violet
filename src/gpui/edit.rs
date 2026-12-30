@@ -17,6 +17,8 @@ use crate::ui::edit_flow::{self, Changes, Editing};
 
 /// A cell whose value has a dialog, by its row in the data.
 pub struct CellEditor {
+    /// Shows the value and changes nothing.
+    read_only: bool,
     pub tab: u64,
     pub cell: (usize, usize),
     name: String,
@@ -102,11 +104,32 @@ impl Shell {
             name: grid.names().get(column).cloned().unwrap_or_default(),
             null: value.is_none() && !unset,
             text: RichTextState::with_text(value.unwrap_or_default()),
+            read_only: false,
         });
     }
 
-    fn submit_cell(&mut self) {
-        if let Some(editor) = self.cell_editor.take() {
+    /// Shows a whole value the grid cuts to its first line.
+    pub(super) fn view_cell(&mut self, tab_id: u64, (row, column): (usize, usize)) {
+        let Some(tab) = self.tab(tab_id) else {
+            return;
+        };
+        let (Some(grid), Some(value)) = (tab.grid(), tab.shown(row, column)) else {
+            return;
+        };
+        self.cell_editor = Some(CellEditor {
+            tab: tab_id,
+            cell: (row, column),
+            name: grid.names().get(column).cloned().unwrap_or_default(),
+            null: false,
+            text: RichTextState::with_text(value),
+            read_only: true,
+        });
+    }
+
+    pub(super) fn submit_cell(&mut self) {
+        if let Some(editor) = self.cell_editor.take()
+            && !editor.read_only
+        {
             let value = (!editor.null).then(|| editor.text.text().to_owned());
             self.set_cell(editor.tab, editor.cell, value);
         }
@@ -204,11 +227,6 @@ impl Shell {
         };
         if grid.state.editing().is_some() {
             return false;
-        }
-        // The grid copies with Shift held too: advanced copy has its own.
-        if event.mods.shift && event.key == Key::Char('c') && event.mods.command() {
-            self.open_copy_dialog(tab_id);
-            return true;
         }
         if event.mods != Modifiers::default() {
             return false;
@@ -403,6 +421,21 @@ impl Shell {
         let Some(editor) = &self.cell_editor else {
             return dialog.render(cx);
         };
+        if editor.read_only {
+            let value = editor.text.text().to_owned();
+            return dialog
+                .title(editor.name.clone())
+                .child(super::ai::code_block(cx, "cell-value", &value, 360.0))
+                .primary(
+                    Button::new("cell-copy", "Copy")
+                        .icon(icon("copy"))
+                        .on_click(move |shell: &mut Self, _, cx| {
+                            shell.copy_text(&value, cx);
+                            cx.notify();
+                        }),
+                )
+                .render(cx);
+        }
         let field = TextArea::new("cell-text", &editor.text, |shell: &mut Self| {
             match &mut shell.cell_editor {
                 Some(editor) => &mut editor.text,
@@ -487,7 +520,7 @@ impl Shell {
             .bg(theme.background)
             .child(
                 scroll("edit-review-sql").max_h(280.0).child(
-                    text(review.sql.clone())
+                    super::ai::selectable(cx, "edit-review-text", &review.sql)
                         .font_family(CODE_FONT)
                         .text_size(12.0),
                 ),

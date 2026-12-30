@@ -1,5 +1,5 @@
 //! The dialog that creates and edits connections, the delete confirmation
-//! and the password prompt, on the same services the egui form uses.
+//! and the password prompt.
 
 use std::path::PathBuf;
 
@@ -22,7 +22,7 @@ use super::{Link, Shell, answer_picker, error_toast};
 /// File extensions SQLite databases go by.
 const DATABASE_FILES: [&str; 5] = ["db", "sqlite", "sqlite3", "db3", "s3db"];
 
-/// Colour tags offered in the form, as the egui one does.
+/// Colour tags offered in the form.
 const TAGS: [[u8; 3]; 7] = [
     [0x8B, 0x5C, 0xF6],
     [0x3B, 0x82, 0xF6],
@@ -122,6 +122,13 @@ impl ConnectionDialog {
         dialog.drivers = drivers;
         dialog.profile = profile;
         dialog
+    }
+
+    /// The drivers on offer changed while the form is open.
+    pub fn set_drivers(&mut self, drivers: Vec<DriverInfo>) {
+        if drivers.iter().any(|driver| driver.id == self.profile.driver) {
+            self.drivers = drivers;
+        }
     }
 
     fn driver(&self) -> Option<&DriverInfo> {
@@ -304,6 +311,8 @@ impl Shell {
     }
 
     pub(super) fn edit_connection(&mut self, id: ConnectionId) {
+        // A session on another database is the saved connection's.
+        let id = self.explorer.opened.get(&id).map_or(id, |(parent, _)| *parent);
         let Some(profile) = self.services.profiles.get(id).cloned() else {
             return;
         };
@@ -580,6 +589,7 @@ impl Shell {
         })
         .render(cx);
         dialog
+            .initial_focus("password-prompt-input")
             .child(input)
             .cancel(
                 Button::new("password-cancel", "Cancel")
@@ -635,6 +645,9 @@ impl Shell {
         let user_login = d.user_login();
         let password_login = d.password_login();
         let chosen = d.driver().cloned();
+        let offered = self
+            .offered(&d.profile.driver)
+            .filter(|choice| !choice.installed);
 
         let mut form = Form::new("connection-form", &d.form, |shell: &mut Self| {
             &mut shell.connection.form
@@ -667,6 +680,18 @@ impl Shell {
                 &mut shell.connection.uri
             })
             .placeholder("Paste one, e.g. rediss://user:pass@host:6380/0")
+            .on_change(|_: &mut Self, _, cx| cx.notify())
+            .on_submit(|shell: &mut Self, _, cx| {
+                shell.fill_from_uri();
+                cx.stop_propagation();
+                cx.notify();
+            });
+            // From the user on, it may hold a password.
+            let uri = if d.uri.text().contains('@') {
+                uri.password()
+            } else {
+                uri
+            }
             .render(cx);
             let fill = Button::new("conn-fill", "Fill")
                 .variant(Variant::Secondary)
@@ -836,7 +861,7 @@ impl Shell {
 
         if chosen.as_ref().is_some_and(|x| x.capabilities.databases) {
             let all = Checkbox::new("conn-all-databases", d.profile.show_all_databases)
-                .label("Show all databases")
+                .label("Show all databases on the server, not only this one")
                 .on_change(|shell: &mut Self, on, cx| {
                     shell.connection.profile.show_all_databases = on;
                     cx.notify();
@@ -908,12 +933,29 @@ impl Shell {
                 .render(cx),
             );
         }
+        if let Some(choice) = offered.as_ref().filter(|choice| !choice.installing) {
+            form = form.child(
+                Callout::<Self>::new(
+                    CalloutKind::Info,
+                    format!(
+                        "The {} provider ({}) is downloaded the first time you connect. It runs \
+                         sandboxed and can only reach the server above.",
+                        choice.info.name,
+                        crate::ui::providers::format_size(choice.size)
+                    ),
+                )
+                .icon("download")
+                .render(cx),
+            );
+        }
         match &d.test {
             TestState::Idle => {}
             TestState::Running(_) => {
-                form = form.child(
-                    Callout::<Self>::new(CalloutKind::Info, "Testing connection…").render(cx),
-                );
+                let doing = match offered.as_ref().filter(|choice| choice.installing) {
+                    Some(choice) => format!("Downloading the {} provider…", choice.info.name),
+                    None => "Testing connection…".to_owned(),
+                };
+                form = form.child(Callout::<Self>::new(CalloutKind::Info, doing).render(cx));
             }
             TestState::Passed(server) => {
                 form = form.child(
@@ -1014,7 +1056,8 @@ mod tests {
         dialog.host.set_text("data.db");
         assert!(dialog.finish().is_none());
         assert!(dialog.spot_error(Spot::Host).is_some());
-        dialog.host.set_text("/tmp/data.db");
+        let path = std::env::temp_dir().join("data.db");
+        dialog.host.set_text(path.display().to_string());
         let profile = dialog.finish().expect("valid");
         assert!(!profile.save_password);
     }

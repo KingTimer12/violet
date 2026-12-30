@@ -598,7 +598,7 @@ impl Shell {
                             {
                                 grid.state.set_widths(widths.clone());
                             }
-                            Outcome::Rows(grid)
+                            Outcome::Rows(Box::new(grid))
                         } else {
                             Outcome::Done(answered(&set))
                         })
@@ -797,4 +797,4 @@ impl Tab {
 }
 
 /// The hints of buttons that only have an icon, by button.
-pub type Tips = HashMap<&'static str, TooltipState>;
+pub type Tips = HashMap<(&'static str, usize), TooltipState>;

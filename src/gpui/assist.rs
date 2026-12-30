@@ -1,6 +1,6 @@
 //! The editor's help: the completion list, tooltips and signatures, and the
-//! problems it marks. What to offer and what is wrong are the egui
-//! interface's (`ui::assist`, `diagnostics`); this feeds them to the
+//! problems it marks. What to offer and what is wrong come from
+//! `ui::assist` and `diagnostics`; this feeds them to the
 //! library's `CodeEditor`.
 
 use std::collections::HashMap;
@@ -354,13 +354,14 @@ impl Shell {
             return;
         }
         let now = Instant::now();
+        let shown = (tab.editor.version(), self.assisted(tab));
         let tab = &mut self.tabs[self.active];
-        if tab.diagnostics.due(tab.editor.text(), now) {
+        if tab.diagnostics.due(shown, now) {
             let tab = &self.tabs[self.active];
             let found = self.with_assist(tab, |assist| {
                 diagnostics::diagnose(tab.editor.text(), assist.catalog, &assist.options)
             });
-            self.tabs[self.active].diagnostics.store(found, now);
+            self.tabs[self.active].diagnostics.store(found);
         }
         if let Some(wait) = self.tabs[self.active].diagnostics.wait(now)
             && !self.assist.waiting
@@ -392,7 +393,12 @@ impl Shell {
         let tab = &mut self.tabs[self.active];
         let lacking = tab
             .hints
-            .refresh(tab.editor.text(), connection, &self.explorer, family);
+            .refresh(
+                (tab.editor.version(), tab.editor.text()),
+                connection,
+                &self.explorer,
+                family,
+            );
         for table in lacking {
             if let Some(request) =
                 request_indexes(&self.services.backend, &mut self.explorer, family, &table)
@@ -407,7 +413,7 @@ impl Shell {
     /// The performance hints on a tab's text as it stands.
     fn hints<'a>(&self, tab: &'a Tab) -> &'a [Hint] {
         if self.tab_language(tab) == Language::Sql && self.online(self.assisted(tab)) {
-            tab.hints.on(tab.editor.text())
+            tab.hints.on(tab.editor.version())
         } else {
             &[]
         }

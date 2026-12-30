@@ -1,6 +1,6 @@
 //! What the shell loads of each connection's catalog: schemas and objects
 //! for the tree, columns and foreign keys for Ask AI and the agent. The
-//! state is the egui one (`ui::state::Explorer`).
+//! state is `ui::state::Explorer`.
 
 use std::collections::hash_map::Entry;
 use std::time::Instant;
@@ -29,7 +29,7 @@ impl Shell {
                 error.to_string(),
             ));
         }
-        // Open `public` the first time, as the egui tree does.
+        // Open `public` the first time.
         let first = !matches!(self.explorer.schemas.get(&id), Some(Loadable::Ready(_)))
             && matches!(&result, Ok(schemas) if schemas.iter().any(|s| s == "public"));
         // MySQL shows the objects of a session's one database straight away.
@@ -228,6 +228,95 @@ impl Shell {
         }
     }
 
+    /// Lists a schema's objects again, and the columns of the tables open in
+    /// the tree, which stay on show meanwhile.
+    pub(super) fn refresh_schema(&mut self, id: ConnectionId, schema: &str) {
+        self.load_objects(id, schema.to_owned());
+        let open: Vec<String> = self
+            .tree_state
+            .expanded()
+            .iter()
+            .filter_map(|node| match self.tree.key(*node) {
+                Some(NodeKey::Object(owner, object))
+                    if *owner == id && object.schema == schema && object.kind.is_relation() =>
+                {
+                    Some(object.name.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        for relation in open {
+            self.services
+                .backend
+                .load_columns(id, schema.to_owned(), relation);
+        }
+        self.rebuild_tree();
+    }
+
+    /// What F5 reads again on the tree: the node picked, and no more.
+    pub(super) fn refresh_node(&mut self) {
+        let Some(key) = self.picked_node() else {
+            return;
+        };
+        if !key.connection().is_some_and(|id| self.link(id).is_online()) {
+            return;
+        }
+        match key {
+            NodeKey::Connection(id)
+            | NodeKey::Database(_, _, Some(id))
+            | NodeKey::HiddenDatabases(id)
+            | NodeKey::Folder(id, Folder::Schemas) => self.refresh_connection(id),
+            NodeKey::Folder(id, folder)
+            | NodeKey::Item(id, folder, _)
+            | NodeKey::Nothing(id, folder) => {
+                self.load_folder(id, folder);
+                self.rebuild_tree();
+            }
+            NodeKey::Schema(id, schema)
+            | NodeKey::Group(id, schema, _)
+            | NodeKey::MatchKeys(id, schema)
+            | NodeKey::NoKeys(id, schema)
+            | NodeKey::MoreKeys(id, schema)
+            | NodeKey::Column(id, schema, ..) => self.refresh_names(id, &schema),
+            NodeKey::Object(id, object) => self.refresh_names(id, &object.schema),
+            NodeKey::Database(..)
+            | NodeKey::ConnectionFolder(_)
+            | NodeKey::Scripts(..)
+            | NodeKey::ScriptFolder(_)
+            | NodeKey::Script(_) => {}
+        }
+    }
+
+    /// Lists again what a schema holds: its objects, or its keys.
+    fn refresh_names(&mut self, id: ConnectionId, schema: &str) {
+        if self.language(id) == Language::Redis {
+            self.load_keys(id, schema, false);
+            self.rebuild_tree();
+        } else {
+            self.refresh_schema(id, schema);
+        }
+    }
+
+    /// What F5 reads again outside the tree: the active tab's rows, and the
+    /// tree under the database it is on.
+    pub(super) fn refresh_here(&mut self) {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        let (id, connection) = (tab.id, tab.connection);
+        let schema = tab.reading.view.as_ref().map(|view| view.schema.clone());
+        if schema.is_some() || tab.reading.ran.is_some() {
+            self.refresh_rows(id);
+        }
+        let Some(connection) = connection.filter(|id| self.link(*id).is_online()) else {
+            return;
+        };
+        match schema {
+            Some(schema) => self.refresh_names(connection, &schema),
+            None => self.refresh_connection(connection),
+        }
+    }
+
     /// Reloads a connection's schemas and the objects of those listed, which
     /// stay on show meanwhile. Columns and foreign keys load again when
     /// something needs them.
@@ -369,7 +458,10 @@ impl Workbench for Shell {
     }
 
     fn editor(&self) -> Option<EditorText<'_>> {
-        let tab = self.tabs.get(self.active)?;
+        let tab = self
+            .tabs
+            .get(self.active)
+            .filter(|tab| tab.reading.view.is_none())?;
         Some(EditorText {
             title: &tab.title,
             name: tab.title.clone(),

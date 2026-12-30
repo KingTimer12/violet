@@ -32,7 +32,7 @@ pub enum NodeKey {
     /// on it once it has one: the connection's own, or one of its own.
     Database(ConnectionId, String, Option<ConnectionId>),
     /// How many databases the user's choice leaves out.
-    HiddenDatabases(ConnectionId, usize),
+    HiddenDatabases(ConnectionId),
     /// A folder of a session's database, and what it lists.
     Folder(ConnectionId, Folder),
     Item(ConnectionId, Folder, FolderItem),
@@ -72,7 +72,7 @@ impl NodeKey {
             Self::ConnectionFolder(_) => return None,
             Self::Database(parent, _, session) => session.unwrap_or(*parent),
             Self::Connection(id)
-            | Self::HiddenDatabases(id, _)
+            | Self::HiddenDatabases(id)
             | Self::Folder(id, _)
             | Self::Item(id, ..)
             | Self::Nothing(id, _)
@@ -251,7 +251,7 @@ impl TreeModel {
                 if hidden > 0 {
                     let noun = if hidden == 1 { "database" } else { "databases" };
                     kids.push(self.add(
-                        NodeKey::HiddenDatabases(id, hidden),
+                        NodeKey::HiddenDatabases(id),
                         format!("{hidden} hidden {noun}"),
                     ));
                 }
@@ -691,7 +691,7 @@ impl TreeModel {
             }
             // Not its session, so that it stays open when it gets one.
             NodeKey::Database(parent, name, _) => (9u8, parent, name).hash(&mut hasher),
-            NodeKey::HiddenDatabases(id, _) => (10u8, id).hash(&mut hasher),
+            NodeKey::HiddenDatabases(id) => (10u8, id).hash(&mut hasher),
             NodeKey::Folder(id, folder) => (11u8, id, folder).hash(&mut hasher),
             NodeKey::Item(id, folder, item) => {
                 (12u8, id, folder, &item.name, &item.schema, &item.table).hash(&mut hasher);
@@ -842,6 +842,20 @@ impl TreeModel {
     /// Whether the filter box is after this node. What only holds others
     /// shows when one of them matches.
     pub fn matches(&self, id: NodeId, filter: &str) -> bool {
+        // What is not listed yet may hold a match, and what stands for more
+        // names stays, to ask for them.
+        let more = match self.keys.get(&id) {
+            Some(NodeKey::Connection(_)) => self.status(id) == Some(NodeStatus::Connected),
+            Some(NodeKey::Schema(..)) => matches!(
+                self.branches.get(&id),
+                Some(Branch::Loading | Branch::Error(_))
+            ),
+            Some(NodeKey::MoreKeys(..) | NodeKey::HiddenDatabases(..)) => true,
+            _ => false,
+        };
+        if more {
+            return true;
+        }
         matches!(
             self.keys.get(&id),
             Some(

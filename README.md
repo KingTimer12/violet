@@ -1,7 +1,8 @@
 # Violet
 
 A modern, fast database client in the spirit of DBeaver, built with
-[egui](https://github.com/emilk/egui) and [fastframe](https://fastframe.dev).
+[higanbana-gpui](https://github.com/KingTimer12/higanbana-client), for
+Windows and macOS.
 Databases come as **providers**: WebAssembly components Violet downloads
 the first time a connection needs one, and runs in a sandbox. PostgreSQL,
 MySQL (with MariaDB) and SQLite come first; anyone can write another with the
@@ -27,7 +28,8 @@ machine.
 ## Architecture
 
 ```
-violet (bin)            composition root + egui interface (src/ui)
+violet (bin)            composition root + interface: src/gpui draws it,
+  │                     src/ui decides what it says and does
   │
   ├── violet-app        application layer: Backend (async runtime, sessions,
   │                     commands → events, providers installed on demand),
@@ -525,7 +527,7 @@ cargo test --workspace
 # The PostgreSQL provider against a real server:
 docker run -d --rm -e POSTGRES_PASSWORD=violet -e POSTGRES_USER=violet -p 55499:5432 postgres:17-alpine
 VIOLET_TEST_PG=localhost:55499:violet:violet:violet cargo test -p violet-wasm
-# Debug builds can capture the window (see src/ui/devtools.rs):
+# Debug builds can capture the window (see src/gpui/devtools.rs):
 VIOLET_HOME=/tmp/v VIOLET_SNAPSHOT=/tmp/shot.png VIOLET_SCENE=welcome cargo run
 ```
 
@@ -550,6 +552,3 @@ hotpath
 builds on Windows have no console); `HOTPATH_OUTPUT_FORMAT=json-pretty`
 for JSON; `HOTPATH_FOCUS=WasmSession` to show some functions only. The
 live data is served on `localhost:6770`.
-
-The egui and winit forks fastframe needs are patched in the root
-`Cargo.toml` (`[patch.crates-io]`).

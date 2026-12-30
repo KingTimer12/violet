@@ -1,6 +1,6 @@
 //! Picking the schemas a database shows in the tree, or the databases a
-//! connection shows. The choice is the egui interface's
-//! (`ui::catalog_flow::Chooser`), kept in the same settings.
+//! connection shows. The choice is a `ui::catalog_flow::Chooser`,
+//! kept in the settings.
 
 use std::collections::BTreeSet;
 
@@ -183,7 +183,11 @@ impl Shell {
                 "{} of {} picked. The others only leave the tree: the editor still reaches them.",
                 choice.picked.len(),
                 choice.all.len()
-            ))
+            ) + if choice.picked.is_empty() {
+                " Pick at least one."
+            } else {
+                ""
+            })
             .child(body)
             .cancel(
                 Button::new("choose-cancel", "Cancel")

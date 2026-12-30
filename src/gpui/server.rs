@@ -1,7 +1,7 @@
 //! What the tree does on the server besides listing: opening the source of
 //! an object, renaming and deleting, creating databases, and a table's
-//! statistics. The statements are the egui interface's
-//! (`ui::definition_flow`, `ui::rename_flow`, `ui::stats_flow`).
+//! statistics. The statements are in `ui::definition_flow`,
+//! `ui::rename_flow` and `ui::stats_flow`.
 
 use higanbana_gpui::components::{
     Button, Callout, CalloutKind, Component, ComponentSize, Dialog, DialogSize, Input, Variant,
@@ -71,9 +71,22 @@ pub struct Dropping {
 
 /// A change sent to the server, kept until it answers.
 pub enum Change {
-    Renamed { from: String, to: String },
+    /// Something of a schema: that of a relation, when it is one.
+    Renamed {
+        from: String,
+        to: String,
+        what: Renamed,
+    },
     Created(String),
     Dropped(String),
+}
+
+/// What got another name.
+pub enum Renamed {
+    /// A relation of this schema.
+    Relation(String),
+    Schema,
+    Database,
 }
 
 /// The statistics of a table, on show.
@@ -131,7 +144,9 @@ impl Shell {
             return;
         };
         if !self.link(connection).is_online() {
-            self.info("Connect first");
+            self.when_connected(connection, move |shell| {
+                shell.read_definition(connection, title, Some((sql, fallback, suffix)));
+            });
             return;
         }
         // An editor already showing it comes forward instead.
@@ -139,7 +154,10 @@ impl Shell {
             .tabs
             .iter()
             .find(|tab| {
-                tab.connection == Some(connection) && tab.title == title && tab.file.is_none()
+                tab.connection == Some(connection)
+                    && tab.title == title
+                    && tab.file.is_none()
+                    && tab.reading.view.is_none()
             })
             .map(|tab| tab.id);
         if let Some(tab) = open {
@@ -261,9 +279,10 @@ impl Shell {
             return;
         }
         let family = self.family(id);
-        let renamed = |from: &String| Change::Renamed {
+        let renamed = |from: &String, what: Renamed| Change::Renamed {
             from: from.clone(),
             to: to.clone(),
+            what,
         };
         let (sql, change) = match &target {
             Target::Relation { name, .. } | Target::Schema(name) | Target::Database(name)
@@ -274,15 +293,15 @@ impl Shell {
             }
             Target::Relation { schema, name, kind } => (
                 rename_flow::relation_rename_sql(family, *kind, schema, name, &to),
-                renamed(name),
+                renamed(name, Renamed::Relation(schema.clone())),
             ),
             Target::Schema(name) => (
                 Some(rename_flow::rename_schema_sql(name, &to)),
-                renamed(name),
+                renamed(name, Renamed::Schema),
             ),
             Target::Database(name) => (
                 Some(rename_flow::rename_database_sql(name, &to)),
-                renamed(name),
+                renamed(name, Renamed::Database),
             ),
             Target::NewDatabase => (
                 Some(rename_flow::create_database_sql(family, &to)),
@@ -372,14 +391,36 @@ impl Shell {
             self.toasts.push(error_toast(title, error.message.clone()));
             return;
         }
+        if let Change::Renamed { from, to, what } = &change {
+            self.renamed(id, from, to, what);
+        }
         self.toasts.push_success(match change {
             Change::Created(name) => format!("Created {name}"),
             Change::Dropped(name) => format!("Deleted {name}"),
-            Change::Renamed { from, to } => format!("Renamed {from} to {to}"),
+            Change::Renamed { from, to, .. } => format!("Renamed {from} to {to}"),
         });
         // Its columns and keys are known by the old name.
         if self.link(id).is_online() {
             self.refresh_connection(id);
+        }
+    }
+
+    /// Data tabs open on what was renamed read it by its new name.
+    fn renamed(&mut self, id: ConnectionId, from: &str, to: &str, what: &Renamed) {
+        for tab in self.tabs.iter_mut().filter(|tab| tab.connection == Some(id)) {
+            let Some(view) = &mut tab.reading.view else {
+                continue;
+            };
+            match what {
+                Renamed::Schema if view.schema == from => to.clone_into(&mut view.schema),
+                Renamed::Relation(schema) if view.schema == *schema && view.relation == from => {
+                    to.clone_into(&mut view.relation);
+                    if tab.title == from {
+                        to.clone_into(&mut tab.title);
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -432,7 +473,7 @@ impl Shell {
         true
     }
 
-    fn picked_node(&self) -> Option<super::tree::NodeKey> {
+    pub(super) fn picked_node(&self) -> Option<super::tree::NodeKey> {
         let mut picked = self.tree_state.selected.iter();
         let node = picked.next()?;
         // Several at once have no one name.
@@ -594,7 +635,10 @@ impl Shell {
                             .variant(Variant::Ghost)
                             .size(ComponentSize::Sm)
                             .icon(icon("copy"))
-                            .on_click(move |_: &mut Self, _, cx| cx.clipboard_set_text(&phrase))
+                            .on_click(move |shell: &mut Self, _, cx| {
+                                shell.copy_text(&phrase, cx);
+                                cx.notify();
+                            })
                             .render(cx),
                     ),
             )

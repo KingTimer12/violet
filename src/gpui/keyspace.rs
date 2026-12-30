@@ -1,6 +1,6 @@
 //! A key-value store's keys in the tree: listing them a page at a time by a
-//! glob, and changing one from its menu. The commands are the egui
-//! interface's (`ui::key_flow`).
+//! glob, and changing one from its menu. The commands are
+//! `ui::key_flow`'s.
 
 use higanbana_gpui::components::{
     Button, Callout, CalloutKind, Component, Dialog, DialogSize, Input, MenuItem, Variant,
@@ -94,7 +94,6 @@ impl Shell {
                 key: object.name.clone(),
                 op,
                 text: String::new(),
-                error: None,
             })),
             text: TextInputState::with_text(text),
             error: None,
@@ -179,6 +178,24 @@ impl Shell {
                 ));
             }
         }
+        // Open data tabs of the database read their key again.
+        let tabs: Vec<u64> = self
+            .tabs
+            .iter()
+            .filter(|tab| {
+                tab.connection == Some(pending.connection)
+                    && !tab.reading.has_changes()
+                    && tab
+                        .reading
+                        .view
+                        .as_ref()
+                        .is_some_and(|view| view.schema == pending.schema)
+            })
+            .map(|tab| tab.id)
+            .collect();
+        for tab in tabs {
+            self.run_data(tab, violet_app::CachePolicy::Refresh);
+        }
         self.load_keys(pending.connection, &pending.schema, false);
     }
 
@@ -206,8 +223,8 @@ impl Shell {
                 shell.rebuild_tree();
             })
             .icon("refresh-cw"),
-            MenuItem::action("Copy name", move |_: &mut Self, cx| {
-                cx.clipboard_set_text(&schema);
+            MenuItem::action("Copy name", move |shell: &mut Self, cx| {
+                shell.copy_text(&schema, cx);
             })
             .icon("copy"),
         ]
@@ -232,8 +249,8 @@ impl Shell {
                 shell.redis_editor(id, &editor.schema, &read);
             })
             .icon("terminal"),
-            MenuItem::action("Copy name", move |_: &mut Self, cx| {
-                cx.clipboard_set_text(&name);
+            MenuItem::action("Copy name", move |shell: &mut Self, cx| {
+                shell.copy_text(&name, cx);
             })
             .icon("copy"),
             MenuItem::separator(),

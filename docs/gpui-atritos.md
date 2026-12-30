@@ -1,6 +1,7 @@
 # Atritos com a API do higanbana-gpui
 
-Pontos em que a API do crate não cobriu o que a UI egui faz, e como o Violet contornou.
+Pontos em que a API do crate não cobriu o que o Violet precisava, e como ele contornou. A interface
+em egui, citada como referência, foi removida: o que falta ao gpui sai daqui.
 O crate é só leitura aqui; cada item é candidato a pedido no higanbana-client.
 
 ## Splitter
@@ -255,3 +256,45 @@ colunas, filtro e botão de nova pasta. Fora dela, barra de título, barra de st
   a barra do Violet fica abaixo da nativa.
 - `Popover` abre só com clique: o egui mostra o tempo da consulta e a saúde da
   conexão ao passar o mouse.
+
+## Depois da rev a570bcd
+
+Usado no Violet: `preload_gpu` no começo de `gpui::run`. A correção do `Mailbox` (mensagem enviada
+antes de a janela abrir) vale para os eventos do backend que chegam durante a partida. O `cx.memo`
+não é usado: a view lê estado demais para listar as dependências com segurança.
+
+Uma revisão tela a tela contra o egui fechou o que faltava. A lista de atritos que ela deixou foi
+resolvida na rev seguinte.
+
+## Depois da rev ba432c4
+
+Todos os atritos anotados antes foram resolvidos na lib, e os contornos do app saíram:
+
+- `on_menu` diz a célula, a linha ou o cabeçalho do clique direito: saiu `ResultGrid::cell_at`, e o
+  cabeçalho ganhou menu (ordenar, copiar o nome).
+- `on_copy_advanced` recebe o Ctrl+Shift+C da grade: saiu o atalho da janela.
+- `GridColumn::detail` e `icon`: o tipo saiu do nome, e a chave estrangeira tem marca, como no egui.
+- `cell_tooltip`: o valor inteiro, também em célula `Custom` e de várias linhas.
+- `Select::selected`: saíram as cópias do estado.
+- `DocTab::color`: a cor da conexão na aba.
+- `Popover::hover`: o tempo da consulta e a latência abrem com o mouse parado.
+- `CodeEditor::wrap`: ligado no editor e na prévia do histórico, como no egui.
+- Lista de autocompletar: fecha sem foco, reabre ao apagar, e Tab dentro de um snippet vai para a
+  próxima parada. Saíram `leave_list` e o `on_key`.
+- `highlight.rs` aceita símbolo de mais de um byte: saiu o `Highlighter` que trocava por espaços.
+- `cx.capture_frame`: `VIOLET_SNAPSHOT` também na interface gpui (`src/gpui/devtools.rs`).
+- `Decorations::CustomWithButtons`: a barra do topo recebe os botões do macOS. **Não testado**: falta
+  rodar num Mac.
+
+Anotado, sem precisar mudar nada: no `Headless`, um diálogo com `SegmentedControl` nunca assenta. O
+controle pede um quadro até ter a caixa medida, e com o relógio parado a entrada do diálogo não sai
+do zero. Os testes ligam `set_reduce_motion(true)` antes (`tests.rs`, `still`).
+
+## Barra de título e fonte no Windows
+
+- **A barra nativa não segue o tema**: com `Decorations::Native` ela fica clara mesmo com o app
+  escuro. O Violet pega o HWND com `App::on_window` e pede `DWMWA_USE_IMMERSIVE_DARK_MODE`
+  (`crates/violet-window`). Cabe à lib: ela já sabe qual é o tema e quando ele muda.
+- **Família de fonte ausente cai em Segoe UI sem aviso.** O DirectWrite chama a
+  `InterVariable.ttf` de "Inter Variable Text" (por causa do eixo óptico), não "Inter Variable".
+  Um aviso no stderr quando a reserva entra teria mostrado isso no primeiro dia.

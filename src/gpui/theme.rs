@@ -95,15 +95,21 @@ pub fn light() -> Theme {
     t
 }
 
-/// The faintest text: egui's `dim`, which the library has no token for.
+/// The faintest text, which the library has no token for.
 pub fn dim(t: &Theme) -> Color {
     rgb(if t.dark { 0x6F6982 } else { 0x938DA5 })
 }
 
-/// Inter's family name, once [`super::fonts_dir`] has it on disk.
-pub const FONT: &str = "Inter Variable";
+/// Inter's family name, once [`super::fonts_dir`] has it on disk. DirectWrite
+/// names the family after its optical size too; asked for by another name,
+/// the system's face shows instead.
+pub const FONT: &str = if cfg!(windows) {
+    "Inter Variable Text"
+} else {
+    "Inter Variable"
+};
 
-/// The type and the corners of the egui interface.
+/// The type and the corners.
 fn shape(t: &mut Theme) {
     t.typography.family = FONT;
     t.typography.xs = 11.5;
@@ -113,7 +119,7 @@ fn shape(t: &mut Theme) {
     t.radius_lg = 10.0;
 }
 
-/// The editor's colours, as the egui editor has them.
+/// The editor's colours.
 pub fn syntax(t: &Theme) -> SyntaxTheme {
     let pick =
         |dark: u32, light: u32| Some(TokenStyle::new(rgb(if t.dark { dark } else { light })));

@@ -10,53 +10,28 @@ use crate::ui::shortcuts::Command;
 
 /// Has `editor` read `language`, its placeholder included.
 pub fn apply(editor: CodeEditorState, language: Language) -> CodeEditorState {
+    let run = keys::hint(Command::RunStatement);
     let (editor, start) = match language {
-        Language::Sql => (editor.language(Sql(Lexer::sql())), "-- Write SQL"),
-        Language::Redis => (editor.language(Redis), "# Write a command"),
-        Language::Mongodb => (editor.language(mongo()), "// Write a query"),
+        Language::Sql => (
+            editor.language(Lexer::sql()),
+            format!("-- Write SQL here. {run} runs the statement under the cursor"),
+        ),
+        Language::Redis => (
+            editor.language(Redis),
+            format!(
+                "# Write Redis commands here, one per line. {run} runs the one under the cursor \
+                 (a MULTI … EXEC block whole)"
+            ),
+        ),
+        Language::Mongodb => (
+            editor.language(mongo()),
+            format!("// Write a query here. {run} runs the one under the cursor"),
+        ),
     };
-    editor.placeholder(format!(
-        "{start}, then {} to run, ⌃Space completes",
-        keys::hint(Command::RunStatement)
-    ))
+    editor.placeholder(format!("{start}, ⌃Space completes."))
 }
 
-/// SQL as the library reads it, but for symbols beyond ASCII (`—`, `“`):
-/// it cuts them in half and panics. It is given spaces in their place, as
-/// many bytes long, so every token stays where it was.
-struct Sql(Lexer);
-
-impl Highlighter for Sql {
-    fn highlight(&self, text: &str, out: &mut Vec<Token>) {
-        let symbol = |c: char| !c.is_ascii() && !self.0.word_char(c);
-        if !text.contains(symbol) {
-            return self.0.highlight(text, out);
-        }
-        let mut plain = String::with_capacity(text.len());
-        for c in text.chars() {
-            if symbol(c) {
-                plain.extend(std::iter::repeat_n(' ', c.len_utf8()));
-            } else {
-                plain.push(c);
-            }
-        }
-        self.0.highlight(&plain, out);
-    }
-
-    fn line_comment(&self) -> Option<&str> {
-        Highlighter::line_comment(&self.0)
-    }
-
-    fn word_char(&self, c: char) -> bool {
-        self.0.word_char(c)
-    }
-
-    fn pairs(&self) -> &[(char, char)] {
-        Highlighter::pairs(&self.0)
-    }
-}
-
-/// Redis commands, read as the egui editor reads them.
+/// Redis commands, read as `violet_lang` does.
 struct Redis;
 
 impl Highlighter for Redis {

@@ -1,5 +1,4 @@
-//! The open editors, kept between launches in the file the egui interface
-//! uses: written a moment after they change and when the window closes.
+//! The open editors, kept between launches: written a moment after they change and when the window closes.
 
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::time::Duration;
@@ -124,6 +123,11 @@ impl Shell {
 
     /// Sets a write going when the editors changed; every frame calls it.
     pub(super) fn watch_session(&mut self, cx: &mut RenderCx<'_, Self>) {
+        // A screenshot's scene leaves the editors saved last time alone.
+        #[cfg(debug_assertions)]
+        if self.snapshot.is_some() {
+            return;
+        }
         if self.session.waiting || self.session_key() == self.session.saved {
             return;
         }

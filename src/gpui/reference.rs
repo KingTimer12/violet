@@ -2,7 +2,7 @@
 //! key of theirs goes one step further, and the breadcrumb back.
 
 use higanbana_gpui::components::{
-    Component, ComponentSize, IconButton, Spinner,
+    Component, ComponentSize, ContextMenu, IconButton, MenuItem, Spinner,
 };
 use higanbana_gpui::element::CODE_FONT;
 use higanbana_gpui::prelude::*;
@@ -11,6 +11,7 @@ use violet_app::{CachePolicy, ExecOptions, RequestId};
 use violet_core::{ConnectionId, Dialect as _, ForeignKey, Page, QueryOutput, Result, ResultSet};
 
 use super::{Shell, theme};
+use crate::ui::cells::Look;
 use crate::ui::reference::{self as shared, ROWS, SHOWN, Source, UNSAFE_VALUE, link_columns};
 use crate::ui::state::Loadable;
 
@@ -265,6 +266,11 @@ impl Shell {
             }
             Lookup::Found(set) => rows(step, set, &theme),
         };
+        let menu = ContextMenu::new("reference-menu", &self.reference_menu, |shell: &mut Self| {
+            &mut shell.reference_menu
+        })
+        .items(self.reference_items())
+        .render(cx);
         Some(
             div()
                 .flex_col()
@@ -275,7 +281,8 @@ impl Shell {
                 .bg(theme.sidebar)
                 .border(1.0, theme.border)
                 .child(self.reference_title(cx, open, step))
-                .child(body),
+                .child(body)
+                .child(menu),
         )
     }
 
@@ -344,7 +351,15 @@ impl Shell {
                     .text_color(theme.muted_foreground),
             )
             .child(
-                text(format!("via {}", key.name))
+                text(format!(
+                    "via {} ({}) → {}.{} ({})",
+                    key.name,
+                    key.columns.join(", "),
+                    key.ref_schema,
+                    key.ref_table,
+                    key.ref_columns.join(", ")
+                ))
+                    .line_clamp(1)
                     .font_family(CODE_FONT)
                     .text_size(10.5)
                     .text_color(theme::dim(&theme)),
@@ -352,6 +367,42 @@ impl Shell {
             .child(div().flex_1())
             .child(self.tipped(whole, "reference-open", label).render(cx))
             .child(self.tipped(close, "reference-close", "Close").render(cx))
+    }
+}
+
+/// A cell of the rows found, for its menu.
+#[derive(Clone)]
+pub struct Cell {
+    column: String,
+    value: Option<String>,
+    geometry: bool,
+}
+
+impl Shell {
+    /// The menu of a cell of the rows a key points at.
+    fn reference_items(&self) -> Vec<MenuItem<Self>> {
+        let Some(Cell {
+            column,
+            value,
+            geometry,
+        }) = self.reference_cell.clone()
+        else {
+            return Vec::new();
+        };
+        let copy = |label: &'static str, value: String| {
+            MenuItem::action(label, move |shell: &mut Self, cx| shell.copy_text(&value, cx))
+                .icon("copy")
+        };
+        let wkt = value
+            .as_deref()
+            .filter(|_| geometry)
+            .and_then(crate::geometry::wkt);
+        value
+            .map(|value| copy("Copy value", value))
+            .into_iter()
+            .chain(wkt.map(|wkt| copy("Copy as WKT", wkt)))
+            .chain([copy("Copy column name", column)])
+            .collect()
     }
 }
 
@@ -383,6 +434,9 @@ fn rows(step: &Step, set: &ResultSet, theme: &higanbana_gpui::Theme) -> Element<
         for row in 0..shown {
             let value = set.rows.get(row, column).flatten();
             let label = match value {
+                Some(value) if Look::of(meta) == Look::Geometry => {
+                    text(super::grid::one_line(&crate::ui::cells::geometry_text(value)))
+                }
                 Some(value) => text(super::grid::one_line(value)),
                 None => text("NULL")
                     .italic()
@@ -390,7 +444,19 @@ fn rows(step: &Step, set: &ResultSet, theme: &higanbana_gpui::Theme) -> Element<
             }
             .text_size(12.5)
             .line_clamp(1);
-            cells = cells.child(cell().child(if link && value.is_some() {
+            let held = Cell {
+                column: meta.name.clone(),
+                value: value.map(str::to_owned),
+                geometry: Look::of(meta) == Look::Geometry,
+            };
+            let cell = cell().on_mouse_down(move |shell: &mut Shell, event, cx| {
+                if event.button == higanbana_gpui::gfx::MouseButton::Right {
+                    shell.reference_cell = Some(held.clone());
+                    shell.reference_menu.open_at(event.position);
+                    cx.notify();
+                }
+            });
+            cells = cells.child(cell.child(if link && value.is_some() {
                 label
                     .id(("reference-link", row * 4096 + column))
                     .text_color(theme.primary)

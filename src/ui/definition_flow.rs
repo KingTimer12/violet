@@ -5,26 +5,7 @@
 //! CREATE`, and anything else is asked through `information_schema`.
 
 use violet_app::{CachePolicy, ExecOptions};
-use violet_core::{
-    ConnectionId, Dialect as _, ObjectKind, QueryOutput, Result, SqlDialect, string_literal,
-};
-
-use super::VioletApp;
-use super::action::Action;
-use super::toasts::Toast;
-use super::workspace::TabKind;
-
-/// A definition being read.
-pub struct PendingDefinition {
-    connection: ConnectionId,
-    /// The editor's title, which also names the object in messages.
-    title: String,
-    /// Tried when the first query fails: MySQL keeps functions and
-    /// procedures apart, and the tree does not say which a routine is.
-    fallback: Option<String>,
-    /// Appended to the text read, such as the `;` PostgreSQL leaves out.
-    suffix: &'static str,
-}
+use violet_core::{Dialect as _, ObjectKind, QueryOutput, SqlDialect, string_literal};
 
 pub(super) use crate::dialect::Family;
 
@@ -183,154 +164,6 @@ pub fn trigger_sql(
     })
 }
 
-impl VioletApp {
-    /// Reads the definition of `schema.name` and opens it in an editor.
-    pub(super) fn open_definition(
-        &mut self,
-        ctx: &egui::Context,
-        connection: ConnectionId,
-        schema: String,
-        name: String,
-        kind: ObjectKind,
-    ) {
-        if self.wait_for_connection(connection, || Action::OpenDefinition {
-            connection,
-            schema: schema.clone(),
-            name: name.clone(),
-            kind,
-        }) {
-            return;
-        }
-        let family = self.family(connection);
-        let dialect = self.dialect(connection);
-        let sql = definition_sql(family, dialect, &schema, &name, kind);
-        let Some((sql, fallback, suffix)) = sql else {
-            self.toasts.push(ctx, unsafe_name());
-            return;
-        };
-        self.read_definition(connection, definition_title(&name), sql, fallback, suffix);
-    }
-
-    /// Reads a trigger's definition and opens it in an editor.
-    pub(super) fn open_trigger(
-        &mut self,
-        ctx: &egui::Context,
-        connection: ConnectionId,
-        schema: String,
-        table: String,
-        name: String,
-    ) {
-        if self.wait_for_connection(connection, || Action::OpenTrigger {
-            connection,
-            schema: schema.clone(),
-            table: table.clone(),
-            name: name.clone(),
-        }) {
-            return;
-        }
-        let family = self.family(connection);
-        let dialect = self.dialect(connection);
-        let Some((sql, suffix)) = trigger_sql(family, dialect, &schema, &table, &name) else {
-            self.toasts.push(ctx, unsafe_name());
-            return;
-        };
-        self.read_definition(connection, name, sql, None, suffix);
-    }
-
-    /// The database family of a connection's driver.
-    pub(super) fn family(&self, connection: ConnectionId) -> Family {
-        Family::of(&self.driver_of(connection).unwrap_or_default())
-    }
-
-    /// When `connection` is not open: connects it and keeps `action` to
-    /// run once it is. Returns whether it had to.
-    pub(super) fn wait_for_connection(
-        &mut self,
-        connection: ConnectionId,
-        action: impl FnOnce() -> Action,
-    ) -> bool {
-        if self.backend.is_connected(connection) {
-            return false;
-        }
-        self.waiting.push((connection, action()));
-        self.connect(connection, None);
-        true
-    }
-
-    /// Runs `sql` and opens what it returns in an editor titled `title`; an
-    /// editor already showing it is brought forward instead.
-    fn read_definition(
-        &mut self,
-        connection: ConnectionId,
-        title: String,
-        sql: String,
-        fallback: Option<String>,
-        suffix: &'static str,
-    ) {
-        let open = self.workspace.tabs.iter().find(|tab| {
-            tab.connection == Some(connection)
-                && matches!(tab.kind, TabKind::Script)
-                && tab.title == title
-                && tab.file.is_none()
-        });
-        if let Some(tab) = open {
-            self.workspace.active = Some(tab.id);
-            return;
-        }
-        let request = self.backend.execute(connection, sql, READ);
-        self.definitions.insert(
-            request,
-            PendingDefinition {
-                connection,
-                title,
-                fallback,
-                suffix,
-            },
-        );
-    }
-
-    /// Opens a definition once it is read.
-    pub(super) fn definition_read(
-        &mut self,
-        ctx: &egui::Context,
-        mut pending: PendingDefinition,
-        result: Result<QueryOutput>,
-    ) {
-        match result {
-            Ok(output) => match definition_text(&output) {
-                Some(text) => {
-                    let mut sql = text.trim_end().to_owned();
-                    sql.push_str(pending.suffix);
-                    let tab = self.workspace.open(
-                        pending.title,
-                        Some(pending.connection),
-                        sql,
-                        TabKind::Script,
-                    );
-                    self.workspace.active = Some(tab);
-                }
-                None => self.toasts.push(
-                    ctx,
-                    Toast::error(
-                        "No definition to show",
-                        no_definition(&pending.title),
-                    ),
-                ),
-            },
-            Err(error) => match pending.fallback.take() {
-                Some(sql) => {
-                    let request = self.backend.execute(pending.connection, sql, READ);
-                    self.definitions.insert(request, pending);
-                }
-                None => self.toasts.push(
-                    ctx,
-                    Toast::error("Could not read the definition", error.message),
-                ),
-            },
-        }
-    }
-}
-
 /// Why a definition cannot be asked for: [`definition_sql`] had no query.
 pub const UNSAFE_NAME: &str = "The name holds characters that cannot be sent safely in a query.";
 
@@ -340,10 +173,6 @@ pub fn no_definition(title: &str) -> String {
         "The server returned no source for {title}. Aggregates, built-in \
          routines and objects you lack privileges on have none."
     )
-}
-
-fn unsafe_name() -> Toast {
-    Toast::error("Could not read the definition", UNSAFE_NAME)
 }
 
 /// Reads a definition: never from the cache, which may hold an older one.

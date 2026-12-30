@@ -22,8 +22,8 @@ use violet_core::{
 use crate::registry::DriverRegistry;
 use crate::tasks::{self, Program, TaskSummary};
 
-/// Wakes the interface when events are waiting. The egui app implements it
-/// with `Context::request_repaint`.
+/// Wakes the interface when events are waiting. A closure will
+/// do.
 pub trait Notify: Send + Sync + 'static {
     fn notify(&self);
 }

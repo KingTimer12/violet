@@ -5,12 +5,15 @@ use std::time::Duration;
 
 use higanbana_gpui::components::{
     Button, Component, ComponentSize, ContextMenu, DropdownMenu, IconButton, Input, MenuItem,
-    SegmentedControl, Select, Selection, Spinner, Variant,
+    GridTarget, SegmentedControl, Select, Selection, SortDir, Spinner, Tooltip, Variant,
 };
+use violet_core::{DbError, ErrorKind};
 use higanbana_gpui::element::CODE_FONT;
 use higanbana_gpui::prelude::*;
+use higanbana_gpui::scroll;
 use violet_app::CachePolicy;
 
+use super::ai::selectable;
 use super::{Outcome, Shell, Tab, message, plan, theme};
 use crate::export::Format;
 use crate::ui::cells::Look;
@@ -19,7 +22,6 @@ use crate::ui::edit_flow::Editing;
 use crate::ui::plan_view::View as PlanView;
 use crate::ui::results::{FETCH_SIZES, format_age};
 use crate::ui::workspace::{Count, DataView, Paging, format_duration, thousands};
-
 
 fn count(value: u64) -> String {
     thousands(usize::try_from(value).unwrap_or(usize::MAX))
@@ -57,7 +59,17 @@ impl Shell {
         key: &'static str,
         label: impl Into<String>,
     ) -> IconButton<Self> {
-        let state = self.tips.get(key).copied().unwrap_or_default();
+        self.tipped_at(button, (key, 0), label)
+    }
+
+    /// `tipped` for one of a row of buttons alike.
+    pub(super) fn tipped_at(
+        &self,
+        button: IconButton<Self>,
+        key: (&'static str, usize),
+        label: impl Into<String>,
+    ) -> IconButton<Self> {
+        let state = self.tips.get(&key).copied().unwrap_or_default();
         button.tooltip(
             &state,
             move |shell: &mut Self| shell.tips.entry(key).or_default(),
@@ -65,11 +77,32 @@ impl Shell {
         )
     }
 
-    /// A small button with only an icon that acts on tab `tab`.
-    fn act(
+    /// `element` with `label` shown when the mouse rests on it; `key` names
+    /// the tip in the window.
+    pub(super) fn tip(
         &self,
         cx: &mut RenderCx<'_, Self>,
-        (key, icon, label): (&'static str, &'static str, &'static str),
+        key: &'static str,
+        label: impl Into<String>,
+        element: Element<Self>,
+    ) -> Element<Self> {
+        let state = self.tips.get(&(key, 0)).copied().unwrap_or_default();
+        Tooltip::new(
+            key,
+            &state,
+            move |shell: &mut Self| shell.tips.entry((key, 0)).or_default(),
+            element,
+            label.into(),
+        )
+        .side(Side::Bottom)
+        .render(cx)
+    }
+
+    /// A small button with only an icon that acts on tab `tab`.
+    pub(super) fn act(
+        &self,
+        cx: &mut RenderCx<'_, Self>,
+        (key, icon, label): (&'static str, &'static str, impl Into<String>),
         disabled: bool,
         act: impl Fn(&mut Self, &mut EventCx) + 'static,
     ) -> Element<Self> {
@@ -87,12 +120,13 @@ impl Shell {
         let theme = cx.theme().clone();
         let id = tab.id;
         let body: Element<Self> = match &tab.outcome {
-            _ if tab.running.is_some() && !tab.reading.append => {
-                message("Running…", theme.muted_foreground)
-            }
+            _ if tab.running.is_some() && !tab.reading.append => self.running(cx, tab),
             None if tab.reading.view.is_some() => message("Not read yet.", theme.muted_foreground),
             None => message(
-                "Run a query to see its rows here.",
+                &format!(
+                    "No results yet. Press {} to run the statement under the cursor.",
+                    super::keys::hint(crate::ui::shortcuts::Command::RunStatement)
+                ),
                 theme.muted_foreground,
             ),
             Some(Outcome::Done(text)) => div()
@@ -100,28 +134,7 @@ impl Shell {
                 .flex_col()
                 .child(self.results_bar(cx, tab))
                 .child(message(text, theme.success)),
-            Some(Outcome::Failed(error)) => {
-                // A data tab's statement is Violet's, not the user's.
-                let fix = tab.reading.view.is_none().then(|| {
-                    Button::new("fix-with-ai", "Fix with AI")
-                        .variant(Variant::Outline)
-                        .size(ComponentSize::Sm)
-                        .icon(icon("sparkles"))
-                        .on_click(|shell: &mut Self, _, cx| {
-                            shell.open_ai(crate::ui::ai_flow::Mode::Fix, cx);
-                            cx.notify();
-                        })
-                        .render(cx)
-                });
-                div()
-                    .flex_1()
-                    .flex_col()
-                    .items_start()
-                    .gap(10.0)
-                    .p(16.0)
-                    .child(text(error.to_string()).text_color(theme.destructive))
-                    .children(fix)
-            }
+            Some(Outcome::Failed(error)) => self.error_card(cx, tab, error),
             Some(Outcome::Rows(grid)) => {
                 let bar = self.results_bar(cx, tab);
                 let explained = tab.plan.as_ref().map(|_| plan::header(cx, tab));
@@ -159,6 +172,122 @@ impl Shell {
             .child(menu)
     }
 
+    /// How long the run has taken, and a way to stop it.
+    fn running(&self, cx: &mut RenderCx<'_, Self>, tab: &Tab) -> Element<Self> {
+        let id = tab.id;
+        let elapsed = tab
+            .reading
+            .started
+            .map_or(Duration::ZERO, |at| at.elapsed());
+        cx.request_redraw_in(Duration::from_millis(100));
+        let cancelling = tab.cancelling.is_some() && tab.cancelling == tab.running;
+        let muted = cx.theme().muted_foreground;
+        div()
+            .size_full()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(10.0)
+            .child(Spinner::new("running").size(26.0).render(cx))
+            .child(text(format!("Running… {}", format_duration(elapsed))).text_color(muted))
+            .child(
+                Button::new(
+                    "running-cancel",
+                    if cancelling { "Cancelling…" } else { "Cancel" },
+                )
+                .variant(Variant::Secondary)
+                .size(ComponentSize::Sm)
+                .icon(icon("stop"))
+                .disabled(cancelling)
+                .on_click(move |shell: &mut Self, _, cx| {
+                    shell.cancel_run(id);
+                    cx.notify();
+                })
+                .render(cx),
+            )
+    }
+
+    /// Why a run failed: what the server says of it, and where.
+    fn error_card(&self, cx: &mut RenderCx<'_, Self>, tab: &Tab, error: &DbError) -> Element<Self> {
+        let theme = cx.theme().clone();
+        let title = match error.kind {
+            ErrorKind::Cancelled => "Query cancelled",
+            ErrorKind::NotConnected => "Not connected",
+            ErrorKind::Connection => "Connection error",
+            _ => "Query failed",
+        };
+        let mut head = div()
+            .gap(8.0)
+            .items_center()
+            .child(icon("circle-alert").size(18.0).text_color(theme.destructive))
+            .child(
+                text(title)
+                    .text_size(14.0)
+                    .font_weight(600)
+                    .text_color(theme.destructive),
+            );
+        if let Some(code) = &error.code {
+            head = head.child(pill(code.clone(), theme.muted_foreground));
+        }
+        head = head.child(div().flex_1());
+        if fixable(tab) {
+            head = head.child(
+                Button::new("fix-with-ai", "Fix with AI")
+                    .variant(Variant::Outline)
+                    .size(ComponentSize::Sm)
+                    .icon(icon("sparkles"))
+                    .on_click(|shell: &mut Self, _, cx| {
+                        shell.open_ai(crate::ui::ai_flow::Mode::Fix, cx);
+                        cx.notify();
+                    })
+                    .render(cx),
+            );
+        }
+        let mut card = div()
+            .w_full()
+            .flex_col()
+            .gap(8.0)
+            .px(16.0)
+            .py(14.0)
+            .rounded(10.0)
+            .border(1.0, theme.destructive.alpha(0.35))
+            .bg(theme.destructive.alpha(0.07))
+            .child(head)
+            .child(
+                selectable(cx, "error-message", &error.message)
+                    .font_family(CODE_FONT)
+                    .text_size(13.0),
+            );
+        if let Some((line, column)) = failed_at(tab, error) {
+            card = card.child(
+                text(format!("at line {line}, column {column}"))
+                    .text_color(theme.muted_foreground),
+            );
+        }
+        for (id, label, value) in [
+            ("error-detail", "Detail", &error.detail),
+            ("error-hint", "Hint", &error.hint),
+        ] {
+            if let Some(value) = value {
+                card = card.child(
+                    div()
+                        .flex_col()
+                        .gap(2.0)
+                        .child(
+                            text(label)
+                                .text_size(12.5)
+                                .font_weight(600)
+                                .text_color(theme.muted_foreground),
+                        )
+                        .child(selectable(cx, id, value)),
+                );
+            }
+        }
+        scroll("error-card")
+            .size_full()
+            .child(div().w_full().p(14.0).child(card))
+    }
+
     /// Which result shows, its changes, and what it read.
     fn results_bar(&self, cx: &mut RenderCx<'_, Self>, tab: &Tab) -> Element<Self> {
         let theme = cx.theme().clone();
@@ -191,7 +320,13 @@ impl Shell {
         if let Some(grid) = grid {
             let rows = thousands(grid.set().rows.len());
             if grid.set().truncated {
-                bar = bar.child(pill(format!("Limited to {rows}"), theme.warning));
+                let limited = pill(format!("Limited to {rows}"), theme.warning);
+                bar = bar.child(self.tip(
+                    cx,
+                    "limited-tip",
+                    "The server had more rows: only the first ones were kept",
+                    limited,
+                ));
             }
             let more = reading.paging.as_ref().is_some_and(|paging| paging.has_more);
             bar = bar.child(pill(
@@ -200,9 +335,12 @@ impl Shell {
             ));
         }
         if let Some(age) = reading.cached {
-            bar = bar.child(pill(
-                format!("Cached · {}", format_age(age)),
-                theme.success,
+            let cached = pill(format!("Cached · {}", format_age(age)), theme.success);
+            bar = bar.child(self.tip(
+                cx,
+                "cached-tip",
+                "Read earlier and kept in memory; refresh to ask the server",
+                cached,
             ));
         }
         if let Some((elapsed, _)) = tab.measured {
@@ -243,6 +381,7 @@ impl Shell {
         )
         .items(formats.collect::<Vec<_>>())
         .render(cx);
+        let export = self.tip(cx, "export-tip", "Export rows…", export);
         bar.child(copy).child(export)
     }
 
@@ -344,15 +483,14 @@ impl Shell {
             ),
             Editing::Off(reason) if !reason.is_empty() => {
                 let why = reason.clone();
-                parts.push(
-                    pill("Read-only", theme.muted_foreground)
-                        .id("read-only")
-                        .cursor_pointer()
-                        .on_click(move |shell: &mut Self, _, cx| {
-                            shell.info(why.clone());
-                            cx.notify();
-                        }),
-                );
+                let label = pill("Read-only", theme.muted_foreground)
+                    .id("read-only")
+                    .cursor_pointer()
+                    .on_click(move |shell: &mut Self, _, cx| {
+                        shell.info(why.clone());
+                        cx.notify();
+                    });
+                parts.push(self.tip(cx, "read-only-tip", reason.clone(), label));
             }
             Editing::Off(_) | Editing::Loading => {}
         }
@@ -402,25 +540,47 @@ impl Shell {
         let busy = tab.running.is_some() || !paging.has_more;
         let size = self.settings.fetch_size;
         let mut sizes = FETCH_SIZES.to_vec();
-        // One set in the settings file, or in the egui interface.
+        // One set in the settings file, or typed.
         if !sizes.contains(&size) {
             sizes.push(size);
             sizes.sort_unstable();
         }
-        let select = Select::new("fetch-size", &self.fetch_select, |shell: &mut Self| {
-            &mut shell.fetch_select
-        })
-        .items(sizes.iter().map(|size| count(*size)))
-        .placeholder(count(size))
-        .width(90.0)
-        .on_change(move |shell: &mut Self, index, cx| {
-            if let Some(size) = sizes.get(index) {
-                shell.settings.fetch_size = *size;
-                shell.save_settings();
-            }
-            cx.notify();
-        })
-        .render(cx);
+        let picked = sizes.iter().position(|at| *at == size);
+        let select = match &self.fetch_custom {
+            Some(typed) => Input::new("fetch-custom", typed, |shell: &mut Self| {
+                shell.fetch_custom.get_or_insert_default()
+            })
+            .placeholder("1 to 100,000")
+            .height(28.0)
+            .on_submit(|shell: &mut Self, _, cx| {
+                shell.set_custom_size();
+                cx.notify();
+            })
+            .render(cx)
+            .w(110.0),
+            None => Select::new("fetch-size", &self.fetch_select, |shell: &mut Self| {
+                &mut shell.fetch_select
+            })
+            .selected(picked)
+            .items(sizes.iter().map(|size| count(*size)))
+            .item("Custom…")
+            .width(110.0)
+            .on_change(move |shell: &mut Self, index, cx| {
+                match sizes.get(index) {
+                    Some(size) => {
+                        shell.settings.fetch_size = *size;
+                        shell.save_settings();
+                    }
+                    None => {
+                        shell.fetch_custom = Some(TextInputState::default());
+                        cx.focus("fetch-custom");
+                    }
+                }
+                cx.notify();
+            })
+            .render(cx),
+        };
+        let select = self.tip(cx, "fetch-size-tip", "Rows read at a time", select);
         let next = Button::new("fetch-next", format!("Next {}", count(size)))
             .variant(Variant::Secondary)
             .size(ComponentSize::Sm)
@@ -488,15 +648,17 @@ impl Shell {
             })
             .render(cx);
         let every = tab.reading.auto_refresh.map(|(every, _)| every.as_secs());
-        let current = every
-            .and_then(|secs| AUTO_REFRESH.iter().find(|(at, _)| *at == secs))
-            .map_or("Auto-refresh off", |(_, label)| *label);
+        // One picker serves every tab: it says what this one does.
+        let picked = every
+            .and_then(|secs| AUTO_REFRESH.iter().position(|(at, _)| *at == secs))
+            .map(|index| index + 1);
         let auto = Select::new("auto-refresh", &self.refresh_select, |shell: &mut Self| {
             &mut shell.refresh_select
         })
+        .selected(picked)
         .item("Off")
         .items(AUTO_REFRESH.iter().map(|(_, label)| *label))
-        .placeholder(current)
+        .placeholder("Auto-refresh off")
         .width(150.0)
         .on_change(move |shell: &mut Self, index, cx| {
             let every = index
@@ -507,9 +669,28 @@ impl Shell {
             cx.notify();
         })
         .render(cx);
+        let auto = self.tip(
+            cx,
+            "auto-refresh-tip",
+            "Read the rows again on their own, as long as no cell is changed",
+            auto,
+        );
+        let refresh = self.tip(
+            cx,
+            "data-refresh-tip",
+            "Read the rows again from the server, past the cache",
+            refresh,
+        );
         let stop = self.act(
             cx,
-            ("data-stop", "stop", "Cancel"),
+            (
+                "data-stop",
+                "stop",
+                format!(
+                    "Cancel ({})",
+                    super::keys::hint(crate::ui::shortcuts::Command::Cancel)
+                ),
+            ),
             !running,
             move |shell, _| shell.cancel_run(id),
         );
@@ -648,19 +829,41 @@ impl Shell {
     pub(super) fn open_grid_menu(
         &mut self,
         tab: u64,
+        target: GridTarget,
         selection: &Selection,
         point: higanbana_gpui::Point,
     ) {
-        self.grid_menu_for = Some((tab, selection.clone()));
+        self.grid_menu_for = Some((tab, target, selection.clone()));
         self.grid_menu.open_at(point);
     }
 
+    fn set_custom_size(&mut self) {
+        let Some(typed) = self.fetch_custom.take() else {
+            return;
+        };
+        let digits: String = typed.text().chars().filter(char::is_ascii_digit).collect();
+        match digits.parse() {
+            Ok(size @ 1..=100_000) => {
+                self.settings.fetch_size = size;
+                self.save_settings();
+            }
+            _ => self.info("Type a number of rows from 1 to 100,000"),
+        }
+    }
+
     pub(super) fn grid_menu_items(&self) -> Vec<MenuItem<Self>> {
-        let Some((id, selection)) = self.grid_menu_for.clone() else {
+        let Some((id, target, selection)) = self.grid_menu_for.clone() else {
             return Vec::new();
         };
         let Some((tab, grid)) = self.tab(id).and_then(|tab| Some((tab, tab.grid()?))) else {
             return Vec::new();
+        };
+        // The cell under the mouse, which may not be the one with the
+        // keyboard.
+        let under = match target {
+            GridTarget::Header(column) => return column_items(tab, column),
+            GridTarget::Cell(cell) => Some(grid.order().cell(cell)),
+            GridTarget::Row(_) => None,
         };
         let reading = &tab.reading;
         let rows: Vec<usize> = selection
@@ -669,7 +872,7 @@ impl Shell {
             .map(|row| grid.order().source(row))
             .collect();
         let mut items = Vec::new();
-        let cell = selection.focus.map(|cell| grid.order().cell(cell));
+        let cell = under.or_else(|| selection.focus.map(|cell| grid.order().cell(cell)));
         if let Some(cell) = cell.filter(|cell| tab.can_edit(*cell)) {
             items.push(
                 MenuItem::action("Edit value…", move |shell: &mut Self, _| {
@@ -697,6 +900,19 @@ impl Shell {
                     .icon("undo-2"),
                 );
             }
+            items.push(MenuItem::separator());
+        }
+        if let Some(cell) = cell.filter(|cell| !tab.can_edit(*cell))
+            && tab
+                .shown(cell.0, cell.1)
+                .is_some_and(|value| value.contains('\n') || value.chars().count() > 40)
+        {
+            items.push(
+                MenuItem::action("View value…", move |shell: &mut Self, _| {
+                    shell.view_cell(id, cell);
+                })
+                .icon("type"),
+            );
             items.push(MenuItem::separator());
         }
         if reading.target().is_some_and(|target| target.rows_change()) {
@@ -754,8 +970,8 @@ impl Shell {
                 && let Some(wkt) = tab.shown(row, column).and_then(crate::geometry::wkt)
             {
                 items.push(
-                    MenuItem::action("Copy as WKT", move |_: &mut Self, cx| {
-                        cx.clipboard_set_text(&wkt);
+                    MenuItem::action("Copy as WKT", move |shell: &mut Self, cx| {
+                        shell.copy_text(&wkt, cx);
                     })
                     .icon("copy"),
                 );
@@ -796,15 +1012,69 @@ impl Shell {
             )
             .icon("rows"),
         );
-        if let Some(name) = cell.and_then(|(_, column)| grid.names().into_iter().nth(column)) {
+        if let Some((_, column)) = cell {
             items.push(MenuItem::separator());
-            items.push(
-                MenuItem::action("Copy column name", move |_: &mut Self, cx| {
-                    cx.clipboard_set_text(&name);
-                })
-                .icon("columns"),
-            );
+            items.extend(column_items(tab, column));
         }
         items
     }
+}
+
+/// What a column's header offers, and the end of its cells' menu.
+fn column_items(tab: &Tab, column: usize) -> Vec<MenuItem<Shell>> {
+    let id = tab.id;
+    let Some(grid) = tab.grid() else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    // Redis returns a key's elements in its own order.
+    let sortable = (tab.reading.view.as_ref()).is_none_or(|view| view.subtype.is_none());
+    if sortable {
+        let sorted = grid.state.sort;
+        let sort = |label: &'static str, on: bool, sort: Option<(usize, SortDir)>| {
+            MenuItem::check(label, on, move |shell: &mut Shell, _| {
+                shell.grid_state(id).sort = sort;
+                shell.sort_results(id, sort);
+            })
+        };
+        let (up, down) = ((column, SortDir::Asc), (column, SortDir::Desc));
+        items.push(sort("Sort ascending", sorted == Some(up), Some(up)));
+        items.push(sort("Sort descending", sorted == Some(down), Some(down)));
+        if sorted.is_some() {
+            items.push(sort("Clear sort", false, None));
+        }
+        items.push(MenuItem::separator());
+    }
+    if let Some(name) = grid.names().into_iter().nth(column) {
+        items.push(
+            MenuItem::action("Copy column name", move |shell: &mut Shell, cx| {
+                shell.copy_text(&name, cx);
+            })
+            .icon("columns"),
+        );
+    }
+    items
+}
+
+/// Whether an editor's last run failed in a way the AI may fix: the
+/// statement was refused, not cancelled or cut off.
+pub(super) fn fixable(tab: &Tab) -> bool {
+    // A data tab's statement is Violet's, not the user's.
+    tab.reading.view.is_none()
+        && matches!(
+            &tab.outcome,
+            Some(Outcome::Failed(error)) if !matches!(
+                error.kind,
+                ErrorKind::Cancelled | ErrorKind::NotConnected | ErrorKind::Connection
+            )
+        )
+}
+
+/// The line and column of the editor a failed run points at.
+fn failed_at(tab: &Tab, error: &DbError) -> Option<(usize, usize)> {
+    let failure = super::ai::failure(tab)?;
+    let position = (error.position? as usize).saturating_sub(failure.shift);
+    let text = tab.editor.text();
+    let before = text.get(..failure.offset)?.chars().count();
+    Some(crate::sql::line_column(text, before + position))
 }

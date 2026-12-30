@@ -11,7 +11,6 @@ use crate::settings::KeywordCase;
 
 /// What completion knows about the editor's connection.
 pub struct Assist<'a> {
-    pub connection: Option<ConnectionId>,
     pub language: Language,
     pub catalog: &'a dyn Catalog,
     pub options: completion::Options<'a>,
@@ -129,7 +128,6 @@ impl Source<'_> {
         });
         let no_history = completion::History::default();
         f(&Assist {
-            connection: self.connection,
             language: self.language,
             catalog: &ConnectionCatalog {
                 explorer,
