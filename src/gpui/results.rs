@@ -225,10 +225,9 @@ impl Shell {
                             div()
                                 .flex_1()
                                 .min_h(0.0)
-                                .child(tab.render_grid(grid, cx))
+                                .child(tab.render_grid(grid, self.reference_panel(cx, id), cx))
                                 .appear(("rows-in", tab.runs)),
                         )
-                        .children(self.reference_panel(cx, id))
                         .children(
                             tab.reading
                                 .paging
@@ -249,6 +248,7 @@ impl Shell {
             .bg(theme.background)
             .child(body)
             .child(menu)
+            .child(self.reference_menu(cx))
     }
 
     /// How long the run has taken, and a way to stop it.

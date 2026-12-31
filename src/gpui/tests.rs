@@ -2210,11 +2210,43 @@ fn a_foreign_key_opens_the_row_it_points_at() {
         request,
         result: Ok(orders(7, 1, false)),
     });
-    draw(shell);
+    let grid = ("results", tab as usize);
+    let extra = higanbana_gpui::components::DataGrid::<Shell>::detail_id(grid);
+    let tree = draw(shell);
     assert!(shell.reference.is_some());
+    // It opens inside the grid, right under the row clicked, and holds its
+    // title and the row found.
+    let body = higanbana_gpui::components::DataGrid::<Shell>::body_id(grid);
+    let body = tree.rect(tree.find(body).expect("the grid's rows"));
+    let shown = tree.rect(tree.find(extra).expect("the extra row"));
+    let row = higanbana_gpui::components::ROW_H;
+    assert!((shown.origin.y - body.origin.y - row).abs() < 0.5);
+    assert!(shown.origin.x < body.origin.x, "the row numbers' width too");
+    let rows = tree.find(("reference-rows", 0)).expect("the rows found");
+    let rows = tree.rect(rows);
+    assert!(rows.origin.y > shown.origin.y);
+    assert!(rows.origin.y + rows.size.height <= shown.origin.y + shown.size.height);
+    // Delete marks the picked rows from the grid, not from the extra row.
+    let mut tree = tree;
+    let mut cx = EventCx::default();
+    let state = &mut shell.grid_state(tab).selection;
+    state.click((0, 0), higanbana_gpui::components::Mode::Replace);
+    let delete = higanbana_gpui::KeyEvent {
+        key: higanbana_gpui::Key::Delete,
+        mods: higanbana_gpui::Modifiers::default(),
+        repeat: false,
+    };
+    let deleted = |shell: &Shell| shell.tab(tab).expect("there").reading.deleted.len();
+    tree.focus("reference-close");
+    tree.key_down(&delete, shell, &mut cx);
+    assert_eq!(deleted(shell), 0);
+    tree.focus(grid);
+    tree.key_down(&delete, shell, &mut cx);
+    assert_eq!(deleted(shell), 1);
     // Following it again closes it.
     shell.follow_key(tab, 0, 1);
     assert!(shell.reference.is_none());
+    assert!(draw(shell).find(extra).is_none());
 }
 
 #[test]

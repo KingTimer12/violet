@@ -1,5 +1,6 @@
-//! The rows foreign keys point at, in a panel under the grid: following a
-//! key of theirs goes one step further, and the breadcrumb back.
+//! The rows foreign keys point at, in an extra row of the grid, under the one
+//! clicked: following a key of theirs goes one step further, and the
+//! breadcrumb back.
 
 use higanbana_gpui::components::{
     Component, ComponentSize, ContextMenu, IconButton, MenuItem, Spinner,
@@ -15,12 +16,21 @@ use crate::ui::cells::Look;
 use crate::ui::reference::{self as shared, ROWS, SHOWN, Source, UNSAFE_VALUE, link_columns};
 use crate::ui::state::Loadable;
 
+const ROW_HEIGHT: f32 = 24.0;
+/// The line with the breadcrumb and the buttons.
+const TITLE_HEIGHT: f32 = 28.0;
+/// Room above and under what the extra row shows.
+const MARGIN: f32 = 8.0;
+const GAP: f32 = 6.0;
+/// Room for the scroll bar of the rows found.
+const BAR: f32 = 10.0;
+
 /// The keys followed from a row of a tab's grid.
 pub struct Followed {
     pub tab: u64,
     connection: ConnectionId,
     /// The row of the data it started from, and its values then: when they
-    /// change, the panel closes.
+    /// change, the extra row closes.
     row: usize,
     cells: Vec<Option<String>>,
     /// Each key followed, in order; the last one shows.
@@ -42,6 +52,31 @@ pub enum Lookup {
     Loading(RequestId),
     Found(ResultSet),
     Failed(String),
+}
+
+impl Step {
+    /// How tall the extra row showing this step is.
+    fn height(&self) -> f32 {
+        let body = match &self.lookup {
+            Lookup::Found(set) if !set.rows.is_empty() => {
+                let note = if set.rows.len() > SHOWN {
+                    ROW_HEIGHT
+                } else {
+                    0.0
+                };
+                rows_height(set) + note
+            }
+            // Room for two lines of it.
+            Lookup::Failed(_) => 2.0 * ROW_HEIGHT,
+            Lookup::Loading(_) | Lookup::Found(_) => ROW_HEIGHT,
+        };
+        2.0 * MARGIN + TITLE_HEIGHT + GAP + body
+    }
+}
+
+/// The height of the rows shown, their header and their scroll bar.
+fn rows_height(set: &ResultSet) -> f32 {
+    ROW_HEIGHT * (set.rows.len().min(SHOWN) + 1) as f32 + BAR
 }
 
 fn values(set: &ResultSet, row: usize) -> Option<Vec<Option<String>>> {
@@ -77,7 +112,7 @@ impl Shell {
         }
     }
 
-    /// Closes the panel when the row it started from changed, and finds
+    /// Closes the extra row when the row it started from changed, and finds
     /// which columns of the rows it shows link on.
     pub(super) fn sync_reference(&mut self, tab_id: u64) {
         let Some(open) = self.reference.as_ref().filter(|open| open.tab == tab_id) else {
@@ -152,7 +187,7 @@ impl Shell {
         }
     }
 
-    /// Follows a key of the rows the panel shows.
+    /// Follows a key of the rows the extra row shows.
     fn follow_on(&mut self, row: usize, column: usize) {
         let Some(open) = &self.reference else {
             return;
@@ -243,12 +278,13 @@ impl Shell {
 
     // ---- view ---------------------------------------------------------
 
-    /// The panel under the grid of tab `tab`, when a key was followed there.
+    /// The extra row of tab `tab`'s grid, when a key was followed there: the
+    /// row of the data it opens under, its height, and what it shows.
     pub(super) fn reference_panel(
         &self,
         cx: &mut RenderCx<'_, Self>,
         tab: u64,
-    ) -> Option<Element<Self>> {
+    ) -> Option<(usize, f32, Element<Self>)> {
         let open = self.reference.as_ref().filter(|open| open.tab == tab)?;
         let step = open.steps.last()?;
         let theme = cx.theme().clone();
@@ -259,32 +295,60 @@ impl Shell {
                 .items_center()
                 .child(Spinner::new("reference-reading").size(14.0).render(cx))
                 .child(text("Reading the referenced row…").text_color(dim)),
-            Lookup::Failed(error) => text(error.clone()).text_color(theme.destructive),
+            Lookup::Failed(error) => text(error.clone())
+                .line_clamp(2)
+                .text_color(theme.destructive),
             Lookup::Found(set) if set.rows.is_empty() => {
                 text(format!("No row of {} has this key.", step.key.ref_table)).text_color(dim)
             }
-            Lookup::Found(set) => rows(step, set, &theme),
+            Lookup::Found(set) => rows(open.steps.len() - 1, step, set, &theme),
         };
-        let menu = ContextMenu::new(
+        let height = step.height();
+        let line = || {
+            div()
+                .absolute()
+                .left(0.0)
+                .right(0.0)
+                .h(1.0)
+                .bg(theme.border)
+        };
+        let shown = div()
+            .relative()
+            .flex_col()
+            .flex_shrink_0()
+            .h(height)
+            .gap(GAP)
+            .px(14.0)
+            .py(MARGIN)
+            .bg(theme.sidebar)
+            // Its keys are not the grid's: Delete would mark rows.
+            .on_key_down(|shell: &mut Self, _, _| shell.reference_key = true)
+            .child(self.reference_title(cx, open, step))
+            .child(body)
+            .child(line().top(0.0))
+            .child(line().bottom(0.0))
+            .child(
+                div()
+                    .absolute()
+                    .left(0.0)
+                    .top(0.0)
+                    .bottom(0.0)
+                    .w(2.0)
+                    .bg(theme.primary),
+            );
+        Some((open.row, height, shown))
+    }
+
+    /// The menu of the rows found. It is drawn outside the grid, whose extra
+    /// row leaves the window's tree when scrolled out of sight.
+    pub(super) fn reference_menu(&self, cx: &mut RenderCx<'_, Self>) -> Element<Self> {
+        ContextMenu::new(
             "reference-menu",
             &self.reference_menu,
             |shell: &mut Self| &mut shell.reference_menu,
         )
         .items(self.reference_items())
-        .render(cx);
-        Some(
-            div()
-                .flex_col()
-                .flex_shrink_0()
-                .gap(6.0)
-                .px(14.0)
-                .py(8.0)
-                .bg(theme.sidebar)
-                .border(1.0, theme.border)
-                .child(self.reference_title(cx, open, step))
-                .child(body)
-                .child(menu),
-        )
+        .render(cx)
     }
 
     /// `customers › countries`, `id = 1`, the key's name, and the buttons.
@@ -297,6 +361,8 @@ impl Shell {
         let theme = cx.theme().clone();
         let last = open.steps.len() - 1;
         let mut title = div()
+            .h(TITLE_HEIGHT)
+            .flex_shrink_0()
             .gap(6.0)
             .items_center()
             .child(icon("key").size(13.0).text_color(theme.link));
@@ -411,21 +477,36 @@ impl Shell {
 
 /// The rows found, as a small table: the key's columns marked, and the
 /// referenced table's own foreign keys as links.
-fn rows(step: &Step, set: &ResultSet, theme: &higanbana_gpui::Theme) -> Element<Shell> {
+fn rows(
+    depth: usize,
+    step: &Step,
+    set: &ResultSet,
+    theme: &higanbana_gpui::Theme,
+) -> Element<Shell> {
     let shown = set.rows.len().min(SHOWN);
     let mut table = div();
     for (column, meta) in set.columns.iter().enumerate() {
         let marked = step.key.ref_columns.contains(&meta.name);
         let link = step.links.get(column).copied().unwrap_or(false);
-        let cell = || div().h(24.0).px(8.0).items_center().max_w(320.0);
+        let cell = || div().h(ROW_HEIGHT).px(8.0).items_center().max_w(320.0);
         let mut cells = div().flex_col().flex_shrink_0().child(
-            cell().child(
-                text(meta.name.clone())
-                    .font_weight(600)
-                    .text_size(12.0)
-                    .whitespace_nowrap()
-                    .text_color(if marked { theme.link } else { theme.foreground }),
-            ),
+            cell()
+                .gap(4.0)
+                .children((marked || link).then(|| icon("key").size(11.0).text_color(theme.link)))
+                .child(
+                    text(meta.name.clone())
+                        .font_weight(600)
+                        .text_size(12.0)
+                        .whitespace_nowrap()
+                        .text_color(if marked { theme.link } else { theme.foreground }),
+                )
+                .children(meta.type_name.clone().map(|kind| {
+                    text(kind)
+                        .font_family(CODE_FONT)
+                        .text_size(10.5)
+                        .whitespace_nowrap()
+                        .text_color(theme::dim(theme))
+                })),
         );
         if marked {
             cells = cells.bg(theme.primary.alpha(0.12));
@@ -481,8 +562,8 @@ fn rows(step: &Step, set: &ResultSet, theme: &higanbana_gpui::Theme) -> Element<
     div()
         .flex_col()
         .child(
-            scroll_xy("reference-rows")
-                .h(24.0 * (shown + 1) as f32 + 10.0)
+            scroll_xy(("reference-rows", depth))
+                .h(rows_height(set))
                 .child(table),
         )
         .children(note)

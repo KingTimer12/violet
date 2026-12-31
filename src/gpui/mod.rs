@@ -435,6 +435,8 @@ pub struct Shell {
     reference: Option<reference::Followed>,
     /// The menu of its cells, and the cell it is on.
     reference_menu: MenuState,
+    /// The key being pressed came from the extra row: it is not the grid's.
+    reference_key: bool,
     reference_cell: Option<reference::Cell>,
     /// The dialogs over the grid: a cell's value, the changes to write and
     /// what to copy.
@@ -575,6 +577,7 @@ impl Shell {
             diagram_export: MenuState::default(),
             reference: None,
             reference_menu: MenuState::default(),
+            reference_key: false,
             reference_cell: None,
             cell_editor: None,
             edit_review: None,
