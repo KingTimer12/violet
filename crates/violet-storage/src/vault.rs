@@ -9,7 +9,9 @@
 //! The vault key itself is kept one of two ways:
 //!
 //! - in the platform keychain, as one entry (one keychain access per run,
-//!   however many connections there are); or
+//!   however many connections there are). Each vault has an entry of its
+//!   own: a second one, under another `VIOLET_HOME`, leaves the first's
+//!   alone; or
 //! - wrapped by a key derived from a master password with Argon2id. The
 //!   vault then starts locked and opens with the password.
 //!
@@ -22,7 +24,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use chacha20poly1305::aead::AeadInOut as _;
 use chacha20poly1305::{Key, KeyInit as _, XChaCha20Poly1305, XNonce};
@@ -41,9 +43,11 @@ const NONCE_LEN: usize = 24;
 const SALT_LEN: usize = 16;
 const TAG_LEN: usize = 16;
 
-/// The keychain entry holding the vault key, in keychain mode.
+/// The keychain entries holding vault keys, in keychain mode.
 const KEY_SERVICE: &str = "dev.violet.vault";
-const KEY_USER: &str = "key";
+/// The one entry every vault shared before each had its own. Vaults from
+/// then still read it; no key is written to it any more.
+const SHARED_ENTRY: &str = "key";
 
 /// Associated data of the wrapped vault key.
 const WRAP_AAD: &[u8] = b"violet-vault-key:v1";
@@ -136,8 +140,25 @@ struct Sealed {
 struct VaultFile {
     v: u32,
     key: KeySource,
+    /// The keychain entry of this vault's key; missing from the vaults made
+    /// when they all shared one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_entry: Option<String>,
     #[serde(default)]
     entries: BTreeMap<ConnectionId, Sealed>,
+}
+
+impl VaultFile {
+    fn key_entry(&self) -> &str {
+        self.key_entry.as_deref().unwrap_or(SHARED_ENTRY)
+    }
+}
+
+/// A name no other vault's keychain entry has.
+fn new_entry() -> Result<String> {
+    let mut id = [0u8; 16];
+    random(&mut id)?;
+    Ok(format!("{SHARED_ENTRY}-{}", hex(&id)))
 }
 
 /// A key with memory pages of its own. The system locks whole pages and does
@@ -191,49 +212,52 @@ impl Drop for VaultKey {
     }
 }
 
-/// Where keychain mode keeps the vault key. Tests use memory.
+/// Keys by the name of their entry, as a keychain has them.
+pub type MemoryKeys = Arc<Mutex<BTreeMap<String, Zeroizing<String>>>>;
+
+/// Where keychain mode keeps vault keys. Tests use memory.
 pub enum KeySlot {
     Keychain,
-    Memory(Mutex<Option<Zeroizing<String>>>),
+    Memory(MemoryKeys),
 }
 
 impl KeySlot {
-    fn keychain() -> Result<keyring::Entry> {
-        keyring::Entry::new(KEY_SERVICE, KEY_USER).map_err(|error| keychain_error(&error))
+    fn keychain(entry: &str) -> Result<keyring::Entry> {
+        keyring::Entry::new(KEY_SERVICE, entry).map_err(|error| keychain_error(&error))
     }
 
-    fn get(&self) -> Result<Option<Zeroizing<String>>> {
+    fn get(&self, entry: &str) -> Result<Option<Zeroizing<String>>> {
         match self {
-            Self::Keychain => match Self::keychain()?.get_password() {
+            Self::Keychain => match Self::keychain(entry)?.get_password() {
                 Ok(text) => Ok(Some(Zeroizing::new(text))),
                 Err(keyring::Error::NoEntry) => Ok(None),
                 Err(error) => Err(keychain_error(&error)),
             },
-            Self::Memory(slot) => Ok(lock(slot).clone()),
+            Self::Memory(keys) => Ok(lock(keys).get(entry).cloned()),
         }
     }
 
-    fn set(&self, key: &VaultKey) -> Result<()> {
+    fn set(&self, entry: &str, key: &VaultKey) -> Result<()> {
         let text = Zeroizing::new(hex(&key.page.0[..]));
         match self {
-            Self::Keychain => Self::keychain()?
+            Self::Keychain => Self::keychain(entry)?
                 .set_password(&text)
                 .map_err(|error| keychain_error(&error)),
-            Self::Memory(slot) => {
-                *lock(slot) = Some(text);
+            Self::Memory(keys) => {
+                lock(keys).insert(entry.to_owned(), text);
                 Ok(())
             }
         }
     }
 
-    fn delete(&self) -> Result<()> {
+    fn delete(&self, entry: &str) -> Result<()> {
         match self {
-            Self::Keychain => match Self::keychain()?.delete_credential() {
+            Self::Keychain => match Self::keychain(entry)?.delete_credential() {
                 Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
                 Err(error) => Err(keychain_error(&error)),
             },
-            Self::Memory(slot) => {
-                *lock(slot) = None;
+            Self::Memory(keys) => {
+                lock(keys).remove(entry);
                 Ok(())
             }
         }
@@ -302,12 +326,14 @@ impl VaultSecretStore {
         let (state, vault) = match file.read()? {
             None => {
                 let key = VaultKey::generate()?;
+                let entry = new_entry()?;
+                slot.set(&entry, &key)?;
                 let vault = VaultFile {
                     v: VERSION,
                     key: KeySource::Keychain,
+                    key_entry: Some(entry),
                     entries: BTreeMap::new(),
                 };
-                slot.set(&key)?;
                 file.write(&vault)?;
                 (State::Open(key), vault)
             }
@@ -318,7 +344,7 @@ impl VaultSecretStore {
             }
             Some(vault) => match &vault.key {
                 KeySource::Keychain => {
-                    let text = slot.get()?.ok_or_else(|| {
+                    let text = slot.get(vault.key_entry())?.ok_or_else(|| {
                         storage_error(
                             "The password vault's key is missing from the keychain, so the \
                              saved passwords cannot be read",
@@ -392,15 +418,18 @@ impl VaultSecretStore {
                 // The file first: should removing the keychain entry fail,
                 // the key is only in one more place than it should be.
                 self.file.write(&next)?;
-                if let Err(error) = self.slot.delete() {
+                if let Err(error) = self.slot.delete(vault.key_entry()) {
                     log::warn!("could not remove the vault key from the keychain: {error}");
                 }
             }
             None => {
                 next.key = KeySource::Keychain;
+                if next.key_entry.is_none() {
+                    next.key_entry = Some(new_entry()?);
+                }
                 // The keychain first: the file never points at a key that
                 // is not there.
-                self.slot.set(key)?;
+                self.slot.set(next.key_entry(), key)?;
                 self.file.write(&next)?;
             }
         }
@@ -697,7 +726,7 @@ mod tests {
 
     struct Fixture {
         dir: tempfile::TempDir,
-        key: Arc<Mutex<Option<Zeroizing<String>>>>,
+        keys: MemoryKeys,
         legacy: Arc<MemorySecretStore>,
     }
 
@@ -705,7 +734,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 dir: tempfile::tempdir().expect("temp dir"),
-                key: Arc::default(),
+                keys: Arc::default(),
                 legacy: Arc::default(),
             }
         }
@@ -716,23 +745,11 @@ mod tests {
 
         /// The vault, as Violet would open it on start.
         fn open(&self) -> Result<VaultSecretStore> {
-            let slot = KeySlot::Memory(Mutex::new(lock(&self.key).clone()));
-            let vault = VaultSecretStore::with(
+            VaultSecretStore::with(
                 self.path(),
-                slot,
+                KeySlot::Memory(Arc::clone(&self.keys)),
                 Box::new(Shared(Arc::clone(&self.legacy))),
-            )?;
-            // Keep what the vault did to its key slot for the next open.
-            if let KeySlot::Memory(slot) = &vault.slot {
-                *lock(&self.key) = lock(slot).clone();
-            }
-            Ok(vault)
-        }
-
-        fn sync(&self, vault: &VaultSecretStore) {
-            if let KeySlot::Memory(slot) = &vault.slot {
-                *lock(&self.key) = lock(slot).clone();
-            }
+            )
         }
 
         fn text(&self) -> String {
@@ -815,8 +832,7 @@ mod tests {
         vault
             .set_master_password(None, Some(&Secret::new("a long master password")))
             .expect("set master");
-        fixture.sync(&vault);
-        assert!(lock(&fixture.key).is_none());
+        assert!(lock(&fixture.keys).is_empty());
         drop(vault);
 
         let vault = fixture.open().expect("reopen");
@@ -842,7 +858,6 @@ mod tests {
         vault
             .set_master_password(Some(&Secret::new("a long master password")), None)
             .expect("remove");
-        fixture.sync(&vault);
         drop(vault);
         let vault = fixture.open().expect("reopen");
         assert!(!vault.is_locked());
@@ -952,10 +967,74 @@ mod tests {
     }
 
     #[test]
+    fn a_second_vault_leaves_the_keys_of_the_first_alone() {
+        let first = Fixture::new();
+        let id = ConnectionId::new();
+        let vault = first.open().expect("open");
+        vault
+            .set(id, &target("prod"), &Secret::new("pw"))
+            .expect("set");
+        drop(vault);
+
+        // Another VIOLET_HOME on the same keychain, through all that writes
+        // to it.
+        let master = Secret::new("a long master password");
+        let second = Fixture {
+            keys: Arc::clone(&first.keys),
+            ..Fixture::new()
+        };
+        let other = second.open().expect("open");
+        other
+            .set_master_password(None, Some(&master))
+            .expect("set master");
+        other
+            .set_master_password(Some(&master), None)
+            .expect("remove");
+        drop(other);
+        assert!(second.open().is_ok());
+
+        let vault = first.open().expect("reopen");
+        assert_eq!(
+            vault.get(id, &target("prod")).expect("get"),
+            SavedSecret::Found(Secret::new("pw"))
+        );
+    }
+
+    #[test]
+    fn a_vault_from_when_all_shared_one_entry_still_opens() {
+        let fixture = Fixture::new();
+        let id = ConnectionId::new();
+        let vault = fixture.open().expect("open");
+        vault
+            .set(id, &target("prod"), &Secret::new("pw"))
+            .expect("set");
+        drop(vault);
+        // As such a version left it.
+        let mut file: VaultFile = serde_json::from_str(&fixture.text()).expect("parse");
+        let entry = file.key_entry.take().expect("its own entry");
+        std::fs::write(fixture.path(), serde_json::to_string(&file).expect("json")).expect("write");
+        let key = lock(&fixture.keys).remove(&entry).expect("its key");
+        lock(&fixture.keys).insert(SHARED_ENTRY.to_owned(), key.clone());
+
+        // A new vault does not write over it.
+        let second = Fixture {
+            keys: Arc::clone(&fixture.keys),
+            ..Fixture::new()
+        };
+        drop(second.open().expect("open"));
+        assert_eq!(lock(&fixture.keys).get(SHARED_ENTRY), Some(&key));
+        let vault = fixture.open().expect("reopen");
+        assert_eq!(
+            vault.get(id, &target("prod")).expect("get"),
+            SavedSecret::Found(Secret::new("pw"))
+        );
+    }
+
+    #[test]
     fn a_vault_whose_key_is_gone_or_whose_settings_are_absurd_is_refused() {
         let fixture = Fixture::new();
         drop(fixture.open().expect("open"));
-        *lock(&fixture.key) = None;
+        lock(&fixture.keys).clear();
         assert!(fixture.open().is_err());
 
         let fixture = Fixture::new();

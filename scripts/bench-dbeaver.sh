@@ -8,6 +8,7 @@
 # Violet runs from target/release (built if missing) with an empty
 # VIOLET_HOME, so your own connections are not touched. DBeaver runs as
 # installed, with your workspace; it is quit, not killed, after each run.
+# Quit DBeaver yourself first.
 set -euo pipefail
 
 RUNS=${RUNS:-3}
@@ -20,6 +21,10 @@ trap 'rm -rf "$WORK"' EXIT
 
 [[ $(uname) == Darwin ]] || { echo "macOS only" >&2; exit 1; }
 [[ -d $DBEAVER_APP ]] || { echo "DBeaver not found at $DBEAVER_APP" >&2; exit 1; }
+if pgrep -f "$DBEAVER_APP/Contents/MacOS/dbeaver" >/dev/null; then
+    echo "DBeaver is open: quit it first" >&2
+    exit 1
+fi
 if [[ ! -x $VIOLET_BIN ]]; then
     (cd "$ROOT" && cargo build --release --locked --bin violet)
 fi
@@ -91,12 +96,29 @@ run() {
 quit_violet() { kill "$1"; wait "$1" 2>/dev/null || true; }
 quit_dbeaver() {
     osascript -e 'tell application id "org.jkiss.dbeaver.core.product" to quit' >/dev/null 2>&1 || kill "$1"
-    while kill -0 "$1" 2>/dev/null; do sleep 0.2; done
+    local waited=0
+    while kill -0 "$1" 2>/dev/null; do
+        if ((waited++ > 300)); then
+            echo "DBeaver did not quit within 60 s: is it asking something?" >&2
+            return 1
+        fi
+        sleep 0.2
+    done
+}
+
+# An empty home for Violet. A new vault would leave a key in your keychain at
+# every run and, up to 0.1.x, write it over the one of your saved passwords. A
+# vault from "a newer version" is refused before the keychain is touched; the
+# notice of it is gone when idle is measured.
+fresh_home() {
+    rm -rf "${WORK:?}/home"
+    mkdir -p "$WORK/home/config"
+    echo '{"v":999,"key":{"mode":"keychain"},"entries":{}}' > "$WORK/home/config/vault.json"
 }
 
 for i in $(seq "$RUNS"); do
     echo "run $i/$RUNS" >&2
-    rm -rf "${WORK:?}/home"
+    fresh_home
     run violet env VIOLET_HOME="$WORK/home" "$VIOLET_BIN"
     sleep 2
     run dbeaver "$DBEAVER_APP/Contents/MacOS/dbeaver"
