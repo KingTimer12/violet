@@ -198,9 +198,30 @@ impl Frame {
     }
 }
 
-/// The icon of the title bar and the taskbar.
+/// The side of the Dock icon a bare binary shows on macOS.
+#[cfg(target_os = "macos")]
+const DOCK_ICON: u32 = 128;
+
+/// Whether this runs from `Violet.app`, whose icon the Dock already has.
+#[cfg(target_os = "macos")]
+fn bundled() -> bool {
+    std::env::current_exe().is_ok_and(|exe| {
+        exe.parent()
+            .is_some_and(|folder| folder.ends_with("Contents/MacOS"))
+    })
+}
+
+/// The icon of the title bar and the taskbar. macOS has only the Dock's, and
+/// keeps a bitmap of twice its side for as long as the app runs: 10 MB for
+/// the full image.
 fn window_icon() -> Option<WindowIcon> {
+    #[cfg(target_os = "macos")]
+    if bundled() {
+        return None;
+    }
     let image = image::load_from_memory(include_bytes!("../../assets/app/violet.png")).ok()?;
+    #[cfg(target_os = "macos")]
+    let image = image.thumbnail(DOCK_ICON, DOCK_ICON);
     let image = image.into_rgba8();
     let (width, height) = image.dimensions();
     WindowIcon::from_rgba(width, height, image.into_raw()).ok()
