@@ -4,10 +4,12 @@
 use std::time::Instant;
 
 use higanbana_gpui::components::{
-    Button, Component, ComponentSize, DropdownMenu, IconButton, Input, Kbd, MAC_BUTTONS_WIDTH,
+    Button, CAPTION_BUTTON_WIDTH, Component, ComponentSize, DropdownMenu, GLYPH_CLOSE,
+    GLYPH_MAXIMIZE, GLYPH_MINIMIZE, GLYPH_RESTORE, IconButton, Input, Kbd, MAC_BUTTONS_WIDTH,
     MenuItem, Popover, PopoverAnchor, Sparkline, SparklineState, Variant,
 };
 use higanbana_gpui::element::CODE_FONT;
+use higanbana_gpui::gfx::{HitKind, WindowCommand};
 use higanbana_gpui::prelude::*;
 use higanbana_gpui::{ElementId, Theme, Transition, scroll};
 use violet_core::ConnectionId;
@@ -68,6 +70,43 @@ pub(super) fn tool(
         .children(label.map(|label| text(label).whitespace_nowrap()))
 }
 
+/// The height of the bar at the top, which is also the window's title bar.
+pub(super) const BAR: f32 = 44.0;
+
+/// The red of the close button on Windows.
+const CLOSE: Color = higanbana_gpui::rgb(0x00C4_2B1C);
+
+/// One of the window's own buttons, as Windows draws them: flat, as tall as
+/// the bar, in the system's icon font. macOS draws its own.
+fn window_button(
+    theme: &Theme,
+    id: &'static str,
+    (glyph, name): (&'static str, &'static str),
+    command: WindowCommand,
+) -> Element<Shell> {
+    let (fill, over) = if command == WindowCommand::Close {
+        (CLOSE, Color::WHITE)
+    } else {
+        (theme.accent, theme.foreground)
+    };
+    let mark = if cfg!(windows) {
+        text(glyph).font_family("Segoe MDL2 Assets").text_size(10.0)
+    } else {
+        icon(name).size(14.0)
+    };
+    div()
+        .id(id)
+        .w(CAPTION_BUTTON_WIDTH)
+        .h(BAR)
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .hover(move |style| style.bg(fill).text_color(over))
+        .softly()
+        .on_click(move |_: &mut Shell, _, cx| cx.window_command(command))
+        .child(mark)
+}
+
 /// Parts one group of a toolbar from the next.
 pub(super) fn rule(theme: &Theme) -> Element<Shell> {
     div().w(1.0).h(18.0).flex_shrink_0().bg(theme.border)
@@ -89,6 +128,51 @@ pub(super) fn lamp(id: impl Into<ElementId>, color: Color, waiting: bool) -> Ele
     }
 }
 
+/// The buttons at the end of the bar, where the system does not put its own.
+fn window_buttons(cx: &RenderCx<'_, Shell>) -> Option<Element<Shell>> {
+    let state = cx.window_state();
+    if cfg!(target_os = "macos") || state.fullscreen {
+        return None;
+    }
+    let theme = cx.theme();
+    let size = if state.maximized {
+        (GLYPH_RESTORE, "window-restore")
+    } else {
+        (GLYPH_MAXIMIZE, "window-maximize")
+    };
+    Some(
+        div()
+            .flex_shrink_0()
+            .text_color(if state.focused {
+                theme.foreground
+            } else {
+                theme::dim(theme)
+            })
+            .child(window_button(
+                theme,
+                "window-minimize",
+                (GLYPH_MINIMIZE, "window-minimize"),
+                WindowCommand::Minimize,
+            ))
+            .child(
+                window_button(
+                    theme,
+                    "window-maximize",
+                    size,
+                    WindowCommand::ToggleMaximize,
+                )
+                // Windows 11 offers its layouts over it.
+                .window_control(HitKind::Maximize),
+            )
+            .child(window_button(
+                theme,
+                "window-close",
+                (GLYPH_CLOSE, "window-close"),
+                WindowCommand::Close,
+            )),
+    )
+}
+
 impl Shell {
     // ---- the bar at the top -------------------------------------------
 
@@ -101,20 +185,22 @@ impl Shell {
             |shell, cx| shell.command(Command::ToggleSidebar, cx),
         );
         let mut bar = div()
-            .h(44.0)
+            .h(BAR)
             .px(12.0)
             .gap(8.0)
             .items_center()
             .flex_shrink_0()
             .relative()
             .bg(theme.title_bar)
+            // It moves the window, and a double click maximizes it.
+            .window_drag()
             .children(self.title_light(cx));
-        if cfg!(target_os = "macos") {
-            // The window's own buttons sit at its start, but in full screen.
-            bar = bar.window_drag();
-            if !cx.window_state().fullscreen {
-                bar = bar.pl(MAC_BUTTONS_WIDTH);
-            }
+        let buttons = window_buttons(cx);
+        if buttons.is_some() {
+            bar = bar.pr(0.0);
+        } else if cfg!(target_os = "macos") && !cx.window_state().fullscreen {
+            // The system's own buttons sit at its start.
+            bar = bar.pl(MAC_BUTTONS_WIDTH);
         }
         bar = bar
             .child(sidebar)
@@ -178,6 +264,7 @@ impl Shell {
                 },
             ))
             .child(new)
+            .children(buttons)
     }
 
     fn top_button(

@@ -2860,3 +2860,45 @@ fn the_tab_strip_takes_the_width_it_has() {
     let strip = tree.rect(tree.find(strip).expect("the strip"));
     assert!(strip.size.width > 600.0, "{strip:?}");
 }
+
+/// Off macOS, which draws its own.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn the_bar_at_the_top_is_the_windows_title_bar() {
+    use higanbana_gpui::gfx::{HitKind, HitRegion};
+    use higanbana_gpui::point;
+
+    let mut fixture = fixture();
+    let tree = draw(&mut fixture.shell);
+    let place = |id: &'static str| tree.rect(tree.find(id).expect(id));
+    let close = place("window-close");
+    assert_eq!(
+        (close.origin.x + close.size.width, close.origin.y),
+        (1360.0, 0.0)
+    );
+    assert!(place("window-minimize").origin.x < place("window-maximize").origin.x);
+    assert!(place("window-maximize").origin.x < close.origin.x);
+
+    let mut regions: Vec<HitRegion> = Vec::new();
+    tree.hit_regions(&mut regions);
+    let kind = |at| {
+        (regions.iter().rev())
+            .find(|region| region.rect.contains(at))
+            .map(|region| region.kind)
+    };
+    // The bar moves the window, all but what is in it to be clicked.
+    assert_eq!(kind(point(700.0, 20.0)), Some(HitKind::Caption));
+    assert_eq!(
+        kind(place("window-maximize").center()),
+        Some(HitKind::Maximize)
+    );
+    for id in [
+        "window-minimize",
+        "window-close",
+        "theme",
+        "title-connection",
+    ] {
+        assert_eq!(kind(place(id).center()), Some(HitKind::Client), "{id}");
+    }
+    assert_eq!(kind(point(700.0, 400.0)), None);
+}

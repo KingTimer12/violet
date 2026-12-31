@@ -292,6 +292,14 @@ do zero. Os testes ligam `set_reduce_motion(true)` antes (`tests.rs`, `still`).
 
 ## Barra de título e fonte no Windows
 
+- **Um diálogo aberto trava a moldura.** O Violet usa `Decorations::CustomWithButtons` também no
+  Windows. Com um overlay modal, `Tree::hit_regions` marca a janela toda como `Client`, então não dá
+  para arrastar, e `dismiss_outside` trata o clique em minimizar, maximizar ou fechar como clique
+  fora: fecha o diálogo e engole o clique. Cabe à lib: deixar valendo, por cima do modal, as regiões
+  `window_drag`/`window_control` e os botões dentro delas que chamam `window_command`.
+- **Os cantos ficam retos com a barra do app** no Windows 11. O Violet pede
+  `DWMWA_WINDOW_CORNER_PREFERENCE` = `DWMWCP_ROUND` (`crates/violet-window`). Cabe à lib, em
+  `hg_window_set_decorations`.
 - **A barra nativa não segue o tema**: com `Decorations::Native` ela fica clara mesmo com o app
   escuro. O Violet pega o HWND com `App::on_window` e pede `DWMWA_USE_IMMERSIVE_DARK_MODE`
   (`crates/violet-window`). Cabe à lib: ela já sabe qual é o tema e quando ele muda.

@@ -154,19 +154,16 @@ pub fn run(
     for (title, detail) in errors {
         shell.toasts.push(error_toast(title, detail));
     }
-    let title_bar = Rc::clone(&shell.title_bar);
-    app = app.on_window(move |handle| title_bar.opened(handle, starts_dark));
+    let frame = Rc::clone(&shell.frame);
+    app = app.on_window(move |handle| frame.opened(handle, starts_dark));
     let options = WindowOptions {
         title: "Violet".into(),
         size: size(1360.0, 860.0),
         min_size: Some(size(880.0, 560.0)),
         resizable: true,
-        // The bar at the top holds the window's buttons on macOS.
-        decorations: if cfg!(target_os = "macos") {
-            Decorations::CustomWithButtons
-        } else {
-            Decorations::Native
-        },
+        // The bar at the top is the title bar. macOS keeps its three buttons
+        // over the start of it; elsewhere the bar draws them at its end.
+        decorations: Decorations::CustomWithButtons,
         icon: window_icon(),
         app_id: Some("dev.violet.Violet".into()),
         ..WindowOptions::default()
@@ -175,19 +172,21 @@ pub fn run(
     Ok(())
 }
 
-/// The system's title bar, dark or light as the theme is.
+/// What the system still draws of the window, its border and its menu, dark
+/// or light as the theme is.
 #[derive(Default)]
-struct TitleBar {
+struct Frame {
     window: Cell<Option<usize>>,
     dark: Cell<bool>,
 }
 
-impl TitleBar {
+impl Frame {
     /// The window `handle` opened, before its first frame.
     fn opened(&self, handle: usize, dark: bool) {
         self.window.set(Some(handle));
         self.dark.set(dark);
         violet_window::set_dark_title_bar(handle, dark);
+        violet_window::round_corners(handle);
     }
 
     fn follow(&self, dark: bool) {
@@ -475,7 +474,7 @@ pub struct Shell {
     /// The results grid's context menu: the tab and selection it opened on.
     grid_menu: MenuState,
     grid_menu_for: Option<(u64, GridTarget, Selection)>,
-    title_bar: Rc<TitleBar>,
+    frame: Rc<Frame>,
     /// The scene a screenshot was asked of, until it is taken.
     #[cfg(debug_assertions)]
     snapshot: Option<devtools::Snapshot>,
@@ -601,7 +600,7 @@ impl Shell {
             menu: MenuState::default(),
             grid_menu: MenuState::default(),
             grid_menu_for: None,
-            title_bar: Rc::default(),
+            frame: Rc::default(),
             #[cfg(debug_assertions)]
             snapshot: devtools::Snapshot::from_env(),
             area_menu: MenuState::default(),
@@ -2238,7 +2237,7 @@ impl View for Shell {
             cx.request_focus(editor);
         }
         let theme = cx.theme().clone();
-        self.title_bar.follow(theme.dark);
+        self.frame.follow(theme.dark);
         let active = self.active.min(self.tabs.len().saturating_sub(1));
         let syntax = theme::syntax(&theme);
 
