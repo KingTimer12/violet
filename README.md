@@ -10,20 +10,33 @@ MySQL (with MariaDB) and SQLite come first; anyone can write another with the
 
 ## Compared with DBeaver
 
-| | Violet 0.1.0 | DBeaver 26.0.3 |
-| --- | --- | --- |
-| Size on disk | 23.7 MB + 0.3 MB PostgreSQL provider | 202 MB |
-| Launch to main window | 166 ms | 3070 ms |
-| Memory when idle (footprint) | 82 MB | 561 MB |
-| CPU when idle | 0.1 % | 2.3 % |
+| | Violet 0.2.0 | Violet 0.1.0 | DBeaver 26.0.3 |
+| --- | --- | --- | --- |
+| Size on disk | 25.8 MB + 0.4 MB PostgreSQL provider | 23.7 MB + 0.3 MB PostgreSQL provider | 202 MB |
+| Launch to main window | 358 ms | 166 ms | 3070 ms (4682 ms) |
+| Memory when idle (footprint) | 76 MB [^memory] | 82 MB | 561 MB (501 MB) |
+| CPU when idle | 0.2 % | 0.1 % | 2.3 % (33.5 %) |
 
-Apple M4, 24 GB, macOS 15.7.3; median of 3 runs, measured on
-2026-10-14 with [`scripts/bench-dbeaver.sh`](scripts/bench-dbeaver.sh).
-Both are measured with no connection open, 15 s after the main window
+Apple M4, 24 GB; median of 3 runs of
+[`scripts/bench-dbeaver.sh`](scripts/bench-dbeaver.sh). The two versions
+were measured under different conditions, so their columns do not compare
+directly:
+
+- 0.1.0: 2026-10-14, macOS 15.7.3. DBeaver's first figures are from here.
+- 0.2.0: 2026-12-31, macOS 27.2.1, on battery with Low Power Mode on, which
+  slows launches and raises CPU use. DBeaver's figures in parentheses are
+  from here.
+
+Both apps are measured with no connection open, 15 s after the main window
 shows; DBeaver with its own bundled Java runtime and an existing
 workspace, Violet with an empty one. Memory is macOS's footprint, what
 Activity Monitor shows as "Memory". Run the script to compare on your
 machine.
+
+[^memory]: Measured with a change to higanbana-gpui that the 0.2.0 release
+    does not include yet (see [the notes](docs/gpui-atritos.md)). Without it
+    Violet uses more: 116 MB in the same test, before the release's own
+    saving of about 10 MB.
 
 ## Architecture
 
