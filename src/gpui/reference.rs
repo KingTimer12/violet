@@ -299,7 +299,7 @@ impl Shell {
         let mut title = div()
             .gap(6.0)
             .items_center()
-            .child(icon("key").size(13.0).text_color(theme.primary));
+            .child(icon("key").size(13.0).text_color(theme.link));
         for (depth, followed) in open.steps.iter().enumerate() {
             if depth > 0 {
                 title = title.child(icon("chevron-right").size(12.0));
@@ -309,7 +309,7 @@ impl Shell {
                 name.font_weight(600)
             } else {
                 name.id(("reference-crumb", depth))
-                    .text_color(theme.primary)
+                    .text_color(theme.link)
                     .cursor_pointer()
                     .on_click(move |shell: &mut Self, _, cx| {
                         if let Some(open) = &mut shell.reference {
@@ -424,11 +424,7 @@ fn rows(step: &Step, set: &ResultSet, theme: &higanbana_gpui::Theme) -> Element<
                     .font_weight(600)
                     .text_size(12.0)
                     .whitespace_nowrap()
-                    .text_color(if marked {
-                        theme.primary
-                    } else {
-                        theme.foreground
-                    }),
+                    .text_color(if marked { theme.link } else { theme.foreground }),
             ),
         );
         if marked {
@@ -462,7 +458,7 @@ fn rows(step: &Step, set: &ResultSet, theme: &higanbana_gpui::Theme) -> Element<
             cells = cells.child(cell.child(if link && value.is_some() {
                 label
                     .id(("reference-link", row * 4096 + column))
-                    .text_color(theme.primary)
+                    .text_color(theme.link)
                     .cursor_pointer()
                     .on_click(move |shell: &mut Shell, _, cx| {
                         shell.follow_on(row, column);

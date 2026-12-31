@@ -25,7 +25,7 @@ use violet_core::{
 };
 
 use super::ai::code_block;
-use super::{Link, Shell, Toast, Variant, error_toast};
+use super::{Link, Shell, Toast, ToastTone, Variant, error_toast};
 use crate::ui::tasks::{
     CONSENT_LIMITS, LOG_LINES, Page, TaskDialog, Tools, bytes, consent_download, consent_programs,
     default_folder, no_command, pages, settings_key, whereabouts,
@@ -428,8 +428,11 @@ impl Shell {
                 label,
                 size,
             } => {
-                self.toasts
-                    .push(Toast::new(format!("Downloading {label}")).description(bytes(size)));
+                self.toasts.push(
+                    Toast::new(format!("Downloading {label}"))
+                        .description(bytes(size))
+                        .tone(ToastTone::Info),
+                );
                 self.task_ui
                     .tools
                     .insert(driver, Tools::Downloading { label, size });
@@ -516,8 +519,9 @@ impl Shell {
                             .push_success(format!("{what} of {name} finished"));
                     }
                     Some((true, _)) => {
-                        self.toasts
-                            .push(Toast::new(format!("{what} of {name} stopped")));
+                        self.toasts.push(
+                            Toast::new(format!("{what} of {name} stopped")).tone(ToastTone::Info),
+                        );
                     }
                     Some((false, message)) => {
                         self.toasts

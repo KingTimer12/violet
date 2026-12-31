@@ -6,7 +6,8 @@
 //
 // param(0)    = colour
 // param(1)    = (how many points, corner radius, thickness, element's width)
-// param(2)    = (many rows point, may point at none, thinnest line in pixels, 0)
+// param(2)    = (many rows point, may point at none, thinnest line in pixels,
+//                light runs along it)
 // param(3..5) = the points, two in each: at most six
 
 fn link_point(i: u32) -> vec2<f32> {
@@ -51,6 +52,25 @@ fn link_path(q: vec2<f32>, count: u32, corner: f32) -> f32 {
     return d;
 }
 
+// How far along the path the nearest point to `q` is.
+fn link_along(q: vec2<f32>, count: u32) -> f32 {
+    var best = 1e9;
+    var at = 0.0;
+    var gone = 0.0;
+    for (var i = 1u; i < count; i += 1u) {
+        let a = link_point(i - 1u);
+        let b = link_point(i);
+        let run = length(b - a);
+        let d = link_segment(q, a, b);
+        if (d < best) {
+            best = d;
+            at = gone + clamp(dot(q - a, link_way(a, b)), 0.0, run);
+        }
+        gone += run;
+    }
+    return at;
+}
+
 fn shade(p: ShadeInput) -> vec4<f32> {
     let color = param(0u);
     let line = param(1u);
@@ -86,5 +106,13 @@ fn shade(p: ShadeInput) -> vec4<f32> {
 
     let half = max(line.z * unit, kind.z * p.scale) * 0.5;
     let on = clamp(half + 0.5 - d * unit, 0.0, 1.0);
+    if (kind.w > 0.5) {
+        // Short lights with a tail, one every so often.
+        let phase = fract(p.time * 0.9 - link_along(q, count) / 130.0);
+        let lit = exp(-phase * 5.0);
+        let halo = exp(-max(d * unit - half, 0.0) / (4.0 * p.scale)) * 0.45 * lit;
+        let a = max(color.a * on, halo);
+        return vec4<f32>(mix(color.rgb, vec3<f32>(1.0), 0.75 * lit * on), a);
+    }
     return vec4<f32>(color.rgb, color.a * on);
 }

@@ -269,6 +269,26 @@ fn tables_and_the_canvas_are_dragged() {
 }
 
 #[test]
+fn a_double_click_opens_the_rows() {
+    let (mut fixture, tab) = opened(None);
+    let shell = &mut fixture.shell;
+    let mut app = window(shell);
+    // The first of them: picked, it is drawn over all the others.
+    let card = place(&app, ("er-place", 0));
+    let on = point(card.origin.x + 20.0, card.origin.y + 8.0);
+    let open = shell.tabs.len();
+    press(&mut app, shell, on, MouseButton::Left);
+    release(&mut app, shell, on);
+    assert_eq!(shell.diagram(tab).expect("a diagram").selected, Some(0));
+    assert_eq!(shell.tabs.len(), open);
+    press(&mut app, shell, on, MouseButton::Left);
+    release(&mut app, shell, on);
+    assert_eq!(shell.tabs.len(), open + 1);
+    let view = shell.tabs[shell.active].reading.view.as_ref();
+    assert_eq!(view.expect("its rows").relation, "customers");
+}
+
+#[test]
 fn the_wheel_zooms_where_the_pointer_is() {
     let (mut fixture, tab) = opened(None);
     let shell = &mut fixture.shell;
@@ -393,7 +413,7 @@ fn a_diagram_is_no_editor() {
         .expect("one");
     assert_eq!(saved.tabs.len(), shell.tabs.len() - 1);
     let picture = shell.diagram_svg(tab, &theme::dark()).expect("a picture");
-    assert!(picture.contains(">customers_id</text>") && picture.contains("#1b1924"));
+    assert!(picture.contains(">customers_id</text>") && picture.contains("#1a1725"));
 }
 
 #[test]

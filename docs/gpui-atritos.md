@@ -305,12 +305,23 @@ Feito no app, sem componente da lib (`src/gpui/diagram.rs`): tabelas em `div`, l
 fundo em `Shader`, zoom e deslocamento com `scale`/`translate` num elemento de tamanho zero, e `cx.memo`
 por tabela. Nada aqui precisa virar padrão da lib; fica anotado o que se achou no caminho.
 
-- **O clique guarda a posição do elemento, não o id.** `Tree::pressed` é um índice: se o `mouse_down`
-  reconstrói a view e muda a ordem dos irmãos (a tabela escolhida vem para a frente), o `mouse_up` não
-  acha o par, e `on_click`/`on_double_click` se perdem. O diagrama conta o próprio duplo clique.
 - **Cada shader e cada recorte é um desenho.** 3.400 ligações custavam ~90 ms por quadro no envio.
   Abaixo de 20% de zoom elas viram `div`s finas, desenhadas antes de todas as tabelas, e os nomes
   depois: três lotes no total, ~7 ms com 3.000 tabelas na tela.
-- **`on_wheel` não diz onde está o mouse**: o app guarda a posição com `on_mouse_move_passive`.
+- Resolvido na `5430074`: o clique segue o elemento quando o `mouse_down` muda a ordem dos irmãos (saiu
+  a contagem de duplo clique do app), e `on_wheel_event` diz onde está o mouse.
 - **Não há como desenhar fora da tela**: o PNG sai de `capture_frame`, então é só o que está à vista. O
   diagrama inteiro sai em SVG, escrito pelo app.
+
+## Visual "espectro"
+
+A luz da barra de título e das boas-vindas é do app (`src/gpui/light.rs`, `motion.rs`). O que faltava
+na lib veio na `5430074`, e os contornos saíram:
+
+- O anel de foco pinta só por fora do campo: saíram o fundo opaco e a lupa desenhada pelo app.
+- `Toaster` mostra o tom do aviso, e o erro deixou de ser um bloco cheio: saiu a pilha de avisos do app.
+- `Button` e `IconButton` trocam de cor com transição.
+- `EventCx::set_theme` tem cross-fade: saiu o `set_system_theme` com o mesmo tema duas vezes.
+- `Splitter::line_color`: as linhas da moldura usam `sidebar_border`.
+
+Ainda falta: o `Toaster` não tem recuo configurável, então os avisos cobrem a barra de status.

@@ -6,6 +6,7 @@
 #[cfg(test)]
 mod tests;
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -18,9 +19,10 @@ use higanbana_gpui::components::{
 };
 use higanbana_gpui::gfx::{FrameImage, MouseButton};
 use higanbana_gpui::prelude::*;
-use higanbana_gpui::{Corners, Modifiers, Point, Rect, point};
+use higanbana_gpui::{Corners, Point, Rect, point};
 use violet_core::{ConnectionId, ObjectKind, QueryOutput};
 
+use super::motion::Moves;
 use super::run::REREAD;
 use super::{Loadable, Shell, Tab, answer_picker, error_toast, message, theme};
 use crate::completion::Need;
@@ -53,8 +55,8 @@ const MARGIN: f32 = 36.0;
 const SCROLL: f32 = 60.0;
 /// Room around a link for the marks at its ends, in the diagram's units.
 const MARKS: f32 = 12.0;
-/// The most between the clicks of a double click.
-const DOUBLE: Duration = Duration::from_millis(500);
+/// How long light runs along the keys of a table just picked.
+const FLOW: Duration = Duration::from_millis(2_600);
 /// The menu's key for the canvas itself, not a table.
 const CANVAS: u64 = u64::MAX;
 /// The height of a table's row in the list.
@@ -135,13 +137,9 @@ pub struct Diagram {
     /// Fit it to the canvas once its size is known.
     fit: bool,
     drag: Option<Drag>,
-    /// The table last clicked, and when, to tell a double click: the
-    /// library's own goes by an element's position among the others, which
-    /// changes as the table picked comes to the front.
-    clicked: Option<(usize, Instant)>,
-    /// The pointer over the canvas, for the wheel; and its box and display
-    /// scale as last drawn.
-    pointer: Point,
+    /// The table last seen picked, and since when.
+    lit: Cell<Option<(usize, Instant)>>,
+    /// The canvas's box and display scale as last drawn.
     area: Option<Rect>,
     scale: f32,
     /// The list of tables shows, and what it is filtered by.
@@ -170,12 +168,11 @@ impl Diagram {
             focus: None,
             shown: Vec::new(),
             selected: None,
+            lit: Cell::new(None),
             level: 0.0,
             pan: Point::default(),
             fit: true,
             drag: None,
-            clicked: None,
-            pointer: Point::default(),
             area: None,
             scale: 1.0,
             list: false,
@@ -480,7 +477,8 @@ impl Diagram {
         }
     }
 
-    fn wheel(&mut self, delta: Point, mods: Modifiers) {
+    fn wheel(&mut self, event: &WheelEvent) {
+        let (delta, mods) = (event.delta, event.mods);
         if mods.shift || delta.x != 0.0 {
             let across = if mods.shift {
                 delta.x + delta.y
@@ -490,7 +488,7 @@ impl Diagram {
             self.pan.x += across * SCROLL;
         }
         if !mods.shift && delta.y != 0.0 {
-            self.zoom_by(delta.y * NOTCH, self.pointer);
+            self.zoom_by(delta.y * NOTCH, event.local);
         }
     }
 
@@ -1272,7 +1270,14 @@ impl Shell {
             );
         }
         if diagram.revision == 0 {
-            return message("Reading the catalog…", theme.muted_foreground);
+            return div()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap(10.0)
+                .child(Spinner::new("er-first").size(16.0).render(cx))
+                .child(text("Reading the catalog…").text_color(theme.muted_foreground))
+                .appear("er-reading-in");
         }
         if diagram.model.tables.is_empty() {
             return message("There are no tables to draw here.", theme.muted_foreground);
@@ -1310,14 +1315,9 @@ impl Shell {
             })
             .on_mouse_move(move |shell: &mut Self, event, cx| shell.canvas_dragged(id, event, cx))
             .on_mouse_up(move |shell: &mut Self, _, cx| shell.canvas_released(id, cx))
-            .on_mouse_move_passive(move |shell: &mut Self, event, _| {
+            .on_wheel_event(move |shell: &mut Self, event, cx| {
                 if let Some(diagram) = shell.diagram_mut(id) {
-                    diagram.pointer = event.local;
-                }
-            })
-            .on_wheel(move |shell: &mut Self, delta, mods, cx| {
-                if let Some(diagram) = shell.diagram_mut(id) {
-                    diagram.wheel(delta, mods);
+                    diagram.wheel(event);
                 }
                 cx.stop_propagation();
                 cx.notify();
@@ -1410,16 +1410,38 @@ impl Shell {
         }
         if let Some(shader) = LINK.with(Clone::clone) {
             let mut over = Vec::new();
+            // Light runs from each key to what it points at, for a moment.
+            let now = cx.now();
+            let since = diagram.selected.map(|table| match diagram.lit.get() {
+                Some((lit, since)) if lit == table => (table, since),
+                _ => (table, now),
+            });
+            diagram.lit.set(since);
+            let left = since.map_or(Duration::ZERO, |(_, since)| {
+                FLOW.saturating_sub(now.saturating_duration_since(since))
+            });
+            let flows = !left.is_zero() && !cx.reduce_motion();
+            if flows {
+                cx.request_redraw_in(left);
+            }
+            let flowing = shader.clone().animated(flows);
             for (relation, route) in diagram.model.relations.iter().zip(&diagram.routes) {
                 if !(diagram.shown[relation.from] && diagram.shown[relation.to]) {
                     continue;
                 }
                 let (color, thickness) = paint(relation);
-                let Some(link) = link(relation, route, &view, &shader, color, thickness) else {
+                let own = color == theme.primary;
+                let (shader, flow) = if own && flows {
+                    (&flowing, 1.0)
+                } else {
+                    (&shader, 0.0)
+                };
+                let look = (color, thickness, flow);
+                let Some(link) = link(relation, route, &view, shader, look) else {
                     continue;
                 };
                 // The links of the table picked go over the others.
-                if color == theme.primary {
+                if own {
                     over.push(link);
                 } else {
                     world = world.child(link);
@@ -1511,20 +1533,10 @@ impl Shell {
         let Some(diagram) = self.diagram_mut(tab) else {
             return;
         };
-        let last = diagram.clicked.take();
         match diagram.drag.take() {
             // A click on nothing picks nothing.
             Some(Drag::Pan { moved: false, .. }) => diagram.selected = None,
             Some(Drag::Table { moved: true, .. }) => diagram.reroute(),
-            Some(Drag::Table { index, .. }) => {
-                let twice =
-                    last.is_some_and(|(table, at)| table == index && at.elapsed() <= DOUBLE);
-                if twice {
-                    self.browse_drawn(tab, index);
-                } else {
-                    diagram.clicked = Some((index, Instant::now()));
-                }
-            }
             _ => {}
         }
         cx.notify();
@@ -1630,6 +1642,10 @@ fn held(part: &'static str, tab: u64, index: usize, frame: &Frame) -> Element<Sh
         })
         .on_mouse_move(move |shell: &mut Shell, event, cx| shell.canvas_dragged(tab, event, cx))
         .on_mouse_up(move |shell: &mut Shell, _, cx| shell.canvas_released(tab, cx))
+        .on_double_click(move |shell: &mut Shell, _, cx| {
+            shell.browse_drawn(tab, index);
+            cx.notify();
+        })
 }
 
 /// The whole diagram from afar: links as plain lines, then the tables, then
@@ -1717,8 +1733,7 @@ fn link(
     route: &Route,
     view: &Frame,
     shader: &Shader,
-    color: Color,
-    thickness: f32,
+    (color, thickness, flow): (Color, f32, f32),
 ) -> Option<Element<Shell>> {
     let mut frame = route.frame();
     frame.x -= MARKS;
@@ -1733,7 +1748,7 @@ fn link(
     let mut params = params![
         color,
         [points.len() as f32, CORNER, thickness, frame.w],
-        [flag(relation.many), flag(relation.optional), 1.0, 0.0]
+        [flag(relation.many), flag(relation.optional), 1.0, flow]
     ];
     for (at, (x, y)) in points.iter().enumerate() {
         let pair = &mut params[3 + at / 2];
@@ -1814,7 +1829,7 @@ fn card(
                 "table"
             })
             .size(13.0)
-            .text_color(theme.primary),
+            .text_color(theme.link),
         )
         .child(
             div()
@@ -1826,7 +1841,7 @@ fn card(
     for (_, column) in table.shown(detail) {
         let mark = match (column.primary, column.foreign) {
             (true, _) => icon("key").size(11.0).text_color(theme.warning),
-            (false, true) => icon("link").size(11.0).text_color(theme.primary),
+            (false, true) => icon("link").size(11.0).text_color(theme.link),
             _ => div().size(11.0),
         };
         body = body.child(

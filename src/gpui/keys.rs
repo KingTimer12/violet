@@ -10,6 +10,7 @@ use higanbana_gpui::prelude::*;
 use higanbana_gpui::{Keystroke, scroll};
 
 use super::Shell;
+use super::motion::Moves;
 use crate::ui::action::RunScope;
 use crate::ui::shortcuts::{self, Command, Key, Modifiers, Shortcut};
 
@@ -359,7 +360,8 @@ impl Shell {
         if !self.keys.open {
             return dialog.render(cx);
         }
-        let mut rows = div().flex_col().gap(6.0);
+        let over = cx.theme().list_hover;
+        let mut rows = div().flex_col().gap(2.0);
         for (index, command) in COMMANDS.into_iter().enumerate() {
             let recorder = ShortcutRecorder::new(
                 ("shortcut", index),
@@ -393,11 +395,18 @@ impl Shell {
                 .render(cx);
             rows = rows.child(
                 div()
+                    .id(("shortcut-row", index))
+                    .py(4.0)
+                    .px(8.0)
                     .gap(8.0)
                     .items_center()
+                    .rounded(7.0)
+                    .hover(move |style| style.bg(over))
+                    .softly()
                     .child(div().flex_1().child(text(command.label())))
                     .child(recorder)
-                    .child(reset),
+                    // Nothing to go back to, nothing to press.
+                    .child(div().opacity(if changed { 1.0 } else { 0.0 }).child(reset)),
             );
         }
         let changed = COMMANDS

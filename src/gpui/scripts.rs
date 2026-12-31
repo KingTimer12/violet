@@ -697,18 +697,20 @@ impl Shell {
     // ---- view ---------------------------------------------------------
 
     /// The toolbar's menu for the script's file.
-    pub(super) fn script_button(&self, cx: &mut RenderCx<'_, Self>, tab: &Tab) -> Element<Self> {
+    pub(super) fn script_button(
+        &self,
+        cx: &mut RenderCx<'_, Self>,
+        tab: &Tab,
+        narrow: bool,
+    ) -> Element<Self> {
         let theme = cx.theme().clone();
         let id = tab.id;
-        let trigger = div()
-            .h(32.0)
-            .px(12.0)
-            .gap(6.0)
-            .items_center()
-            .rounded(theme.radius)
-            .border(1.0, theme.border)
-            .child(icon("save").size(14.0))
-            .child(text("Script"));
+        let trigger = super::chrome::tool(
+            &theme,
+            "script-trigger",
+            "save",
+            (!narrow).then_some("Script"),
+        );
         let bound = |item: MenuItem<Self>, command: Command| match keys::keystroke(command) {
             Some(stroke) => item.keystroke(&stroke),
             None => item,

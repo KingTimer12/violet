@@ -350,7 +350,8 @@ and a ring a key that may be empty. Links go around the other tables.
 - **Fewer tables**: the list button shows or hides them by name; **Show only
   related tables** in a table's menu keeps the ones one, two or three keys
   away. **Keys** and **Names** leave out the other columns.
-- Clicking a table marks its links; double-clicking opens its rows.
+- Clicking a table marks its links, and light runs along them from each key
+  to what it points at; double-clicking opens its rows.
 - **Saving**: the whole diagram as SVG, or what is on screen as PNG.
 
 ### Editing rows
@@ -535,6 +536,23 @@ before signing with it.
 | ⌘/Ctrl + B | Toggle sidebar |
 
 `VIOLET_HOME=<dir>` keeps config and logs under one directory.
+
+### Look and motion
+
+Violet is where the visible spectrum ends: every database keeps its own
+colour, and they meet in one place. The light in the interface always says
+something:
+
+- Along the title bar it is the **colour of the connection** the open tab
+  runs on: give production a red one and it shows before you run anything.
+- **Pulses** cross it while a query runs, and it flashes green or red once
+  when the query ends.
+- The status bar draws the last **round trips** as a line.
+
+Colours are in `src/gpui/theme.rs`, where a test holds every text colour to
+WCAG's 4.5:1 on every surface, light and dark. Durations and easings are in
+`src/gpui/motion.rs`. Nothing moves when the system asks for less motion, and
+nothing asks for frames once it has settled.
 
 ## Development
 

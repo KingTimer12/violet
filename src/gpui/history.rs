@@ -15,6 +15,7 @@ use higanbana_gpui::scroll;
 use violet_core::ports::HistoryEntry;
 use violet_core::{ConnectionId, DbError, Language, QueryOutput};
 
+use super::motion::Moves;
 use super::{Shell, error_toast, theme};
 use crate::compare::RunStats;
 use crate::ui::HISTORY_SIZE;
@@ -368,8 +369,13 @@ impl Shell {
             .initial_focus("history-search")
             .title("Query history")
             .description(format!(
-                "{} queries, kept on this machine only. Enter uses the one selected.",
-                thousands(self.history.len())
+                "{} {}, kept on this machine only. Enter uses the one selected.",
+                thousands(self.history.len()),
+                if self.history.len() == 1 {
+                    "query"
+                } else {
+                    "queries"
+                }
             ))
             .child(scroll("history-body").max_h(620.0).child(body))
             .footer(buttons)
@@ -424,8 +430,9 @@ impl Shell {
             .flex_col()
             .justify_center()
             .gap(3.0)
-            .rounded(7.0)
+            .rounded(theme.radius)
             .cursor_pointer()
+            .softly()
             .on_click(move |shell: &mut Self, _, cx| {
                 shell.history_dialog.selected = Some(index);
                 cx.notify();
@@ -523,12 +530,14 @@ fn runs(stats: &RunStats, theme: &higanbana_gpui::Theme) -> Element<Shell> {
     // One bar per run, the latest twenty, as tall as their time.
     let shown = &stats.times[stats.times.len().saturating_sub(20)..];
     let top = shown.iter().max().copied().unwrap_or(1).max(1) as f32;
-    let bars = shown.iter().map(|ms| {
+    let latest = shown.len().saturating_sub(1);
+    let bars = shown.iter().enumerate().map(|(index, ms)| {
         div()
             .w(6.0)
             .h((24.0 * *ms as f32 / top).max(2.0))
-            .rounded(1.0)
-            .bg(theme.primary)
+            .rounded(2.0)
+            // The run just picked out from the ones before it.
+            .bg(theme.link.alpha(if index == latest { 1.0 } else { 0.4 }))
     });
     div()
         .flex_col()

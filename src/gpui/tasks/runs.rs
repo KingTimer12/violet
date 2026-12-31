@@ -9,6 +9,7 @@ use higanbana_gpui::element::CODE_FONT;
 use higanbana_gpui::prelude::*;
 use violet_core::TaskKind;
 
+use super::super::motion::{self, Moves};
 use super::super::{ComponentSize, Shell, Variant};
 use super::TaskRun;
 use crate::ui::tasks::{Severity, bytes, finished, reveal, severity, stopped};
@@ -254,9 +255,16 @@ impl Shell {
                 .flex_col()
                 .gap(4.0)
                 .p(8.0)
-                .rounded(6.0)
+                .rounded(theme.radius)
+                .border(1.0, theme.border)
                 .bg(theme.card)
                 .cursor_pointer()
+                .enter(higanbana_gpui::Enter::from(0.0, 8.0), motion::REVEAL)
+                .hover({
+                    let over = theme.list_hover;
+                    move |style| style.bg(over)
+                })
+                .softly()
                 .on_click(move |shell: &mut Self, _, cx| {
                     shell.task_log = Some(id);
                     cx.notify();

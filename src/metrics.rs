@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 /// Pings kept per connection.
-const KEPT: usize = 30;
+pub const KEPT: usize = 30;
 
 /// A connection's recent round trips.
 #[derive(Clone, Debug, Default)]
@@ -21,6 +21,11 @@ impl Latency {
         }
         self.samples.push_back(rtt);
         self.at = Some(now);
+    }
+
+    /// The round trips kept, oldest first.
+    pub fn samples(&self) -> impl Iterator<Item = Duration> + '_ {
+        self.samples.iter().copied()
     }
 
     /// The latest round trip.

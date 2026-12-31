@@ -880,7 +880,7 @@ impl TreeModel {
             NodeKey::HiddenDatabases(..) | NodeKey::Nothing(..) | NodeKey::NoKeys(..) => {
                 Some(super::theme::dim(theme))
             }
-            NodeKey::MoreKeys(..) => Some(theme.primary),
+            NodeKey::MoreKeys(..) => Some(theme.link),
             _ => None,
         }
     }

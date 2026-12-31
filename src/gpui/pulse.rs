@@ -130,6 +130,7 @@ impl Shell {
             .and_then(|metrics| metrics.latency.last());
         if let Some(tab) = self.tab_mut(tab_id) {
             tab.rtt = rtt;
+            tab.runs += 1;
             tab.received = Some(Instant::now());
             tab.render = None;
         }
@@ -202,7 +203,7 @@ fn timing_card(breakdown: &Breakdown, theme: &higanbana_gpui::Theme) -> Element<
                                 .w(120.0)
                                 .h(6.0)
                                 .rounded(3.0)
-                                .bg(theme.border)
+                                .bg(theme.secondary)
                                 .child(div().w(120.0 * share).h(6.0).rounded(3.0).bg(color)),
                         )
                         .child(text(format_duration(*took))),

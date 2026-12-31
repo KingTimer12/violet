@@ -23,6 +23,8 @@ mod icons;
 mod keys;
 mod keyspace;
 mod lexers;
+mod light;
+mod motion;
 mod plan;
 mod projects;
 mod providers;
@@ -53,12 +55,12 @@ use higanbana_gpui::code::CodeEditorState;
 use higanbana_gpui::components::{
     Button, CodeEditor, Component, ComponentSize, ContextMenu, DataGridState, DocTab, DocTabsState,
     DocumentTabs, DropdownMenu, GridTarget, IconButton, Input, MenuItem, MenuState, NodeId,
-    NodeStatus, Panel, PanelSize, Selection, Splitter, SplitterState, TabPlacement, Toast, Toaster,
-    Toasts, TreeDrag, TreeState, TreeView, Variant, split_fractions,
+    NodeStatus, Panel, PanelSize, Selection, Splitter, SplitterState, TabPlacement, Toast,
+    ToastTone, Toaster, Toasts, TreeDrag, TreeState, TreeView, Variant, split_fractions,
 };
 use higanbana_gpui::gfx::WindowIcon;
 use higanbana_gpui::prelude::*;
-use higanbana_gpui::{Decorations, Responder, size};
+use higanbana_gpui::{Decorations, Enter, Responder, size};
 use violet_app::{Event, RequestId};
 use violet_core::{ConnectionId, DbObject, ObjectKind};
 use violet_storage::{AppDirs, SavedScript, ScriptFolder};
@@ -74,6 +76,7 @@ use crate::{Startup, Wake, read_settings, start};
 
 use connection::{ConnectionDialog, PasswordPrompt};
 use grid::ResultGrid;
+use motion::Moves;
 use tasks::{TaskRun, TaskUi};
 use tree::{NodeKey, TreeModel};
 use vault::VaultDialog;
@@ -95,6 +98,9 @@ fn fonts_dir(dirs: &AppDirs) -> PathBuf {
     }
     folder
 }
+
+/// Under this width a toolbar shows its menus as icons.
+const NARROW_TOOLBAR: f32 = 900.0;
 
 /// How long the mouse rests on a figure before its card shows.
 const CARD_DELAY: Duration = Duration::from_millis(300);
@@ -119,6 +125,10 @@ pub fn run(
         .fonts_dir(fonts_dir(&dirs))
         .icons(icons::set())
         .labels(higanbana_gpui::Labels::en());
+    #[cfg(debug_assertions)]
+    if devtools::still() {
+        app = app.reduce_motion(true);
+    }
     if settings.theme == ThemeChoice::System {
         app = app.system_theme(theme::light(), theme::dark());
     }
@@ -233,6 +243,8 @@ struct Tab {
     /// The round trip as the run ended, when its rows came, and how long
     /// they took to show.
     rtt: Option<Duration>,
+    /// Runs that ended: what each left comes into view once.
+    runs: usize,
     received: Option<Instant>,
     render: Option<Duration>,
     /// The file the script is saved in, and its text there.
@@ -275,6 +287,7 @@ impl Tab {
             origin: (0, String::new()),
             measured: None,
             rtt: None,
+            runs: 0,
             received: None,
             render: None,
             file: None,
@@ -434,6 +447,8 @@ pub struct Shell {
     /// A tab was opened: the cursor goes to its editor.
     focus_editor: bool,
     toasts: Toasts,
+    /// The light over the window: whose connection, and how runs go.
+    light: light::Light,
     settings: Settings,
     /// Sidebar | main area.
     split_main: SplitterState,
@@ -566,6 +581,7 @@ impl Shell {
             tree_focused: false,
             focus_editor: false,
             toasts: Toasts::new().max_visible(4),
+            light: light::Light::default(),
             settings,
             split_main: SplitterState::default(),
             split_editor: SplitterState::default(),
@@ -1263,7 +1279,7 @@ impl Shell {
         .icon_color(|id| {
             model
                 .tint(id, &theme)
-                .or_else(|| self.tree_state.is_selected(id).then_some(theme.primary))
+                .or_else(|| self.tree_state.is_selected(id).then_some(theme.link))
         })
         .label_weight(|id| model.weight(id))
         .status(|id| model.status(id))
@@ -1378,6 +1394,8 @@ impl Shell {
         .render(cx);
 
         div()
+            .id("sidebar-in")
+            .enter(Enter::from(-14.0, 0.0), motion::REVEAL)
             .size_full()
             .flex_col()
             .bg(theme.sidebar)
@@ -1391,10 +1409,10 @@ impl Shell {
                     .items_center()
                     .justify_between()
                     .child(
-                        text("CONNECTIONS")
-                            .text_size(10.5)
+                        text("Connections")
+                            .text_size(12.5)
                             .font_weight(600)
-                            .text_color(theme::dim(&theme)),
+                            .text_color(theme.foreground),
                     )
                     .child(
                         div()
@@ -1907,10 +1925,7 @@ impl Shell {
 
     fn tab_strip(&self, cx: &mut RenderCx<'_, Self>) -> Element<Self> {
         let theme = cx.theme().clone();
-        let tag = |id: ConnectionId| {
-            let [r, g, b] = self.profile(id)?.color?;
-            Some(higanbana_gpui::rgb(u32::from_be_bytes([0, r, g, b])))
-        };
+        let tag = |id: ConnectionId| self.profile(id)?.color.map(theme::tag);
         let tabs = DocumentTabs::new("doc-tabs", &self.doc_tabs, |shell: &mut Self| {
             &mut shell.doc_tabs
         })
@@ -1966,10 +1981,11 @@ impl Shell {
                 div()
                     .id("new-tab")
                     .size(28.0)
-                    .rounded(6.0)
+                    .rounded(theme.radius)
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
+                    .softly()
                     .hover({
                         let c = theme.list_hover;
                         move |s| s.bg(c)
@@ -1983,6 +1999,7 @@ impl Shell {
     }
 
     fn toolbar(&self, cx: &mut RenderCx<'_, Self>, tab: &Tab) -> Element<Self> {
+        let theme = cx.theme().clone();
         let running = tab.running.is_some() || self.queued.contains_key(&tab.id);
         let run = Button::new("run", if running { "Running…" } else { "Run" })
             .icon(icon("play"))
@@ -2000,7 +2017,7 @@ impl Shell {
             run,
         );
         let script = Button::new("run-script", "Run script")
-            .variant(Variant::Outline)
+            .variant(Variant::Ghost)
             .disabled(running)
             .on_click(|shell: &mut Self, _, cx| {
                 shell.run_active(RunScope::Script);
@@ -2037,9 +2054,14 @@ impl Shell {
             false,
             |shell, cx| shell.command(Command::Find, cx),
         );
-        let explain = self.explain_button(cx, tab, running);
-        let ask = self.ai_button(cx, tab);
-        let file = self.script_button(cx, tab);
+        // Names give way to icons when the agent or a narrow window leaves
+        // little room: the connection has to stay in sight.
+        let narrow = cx
+            .bounds("toolbar")
+            .is_some_and(|bounds| bounds.size.width < NARROW_TOOLBAR);
+        let explain = self.explain_button(cx, tab, running, narrow);
+        let ask = self.ai_button(cx, tab, narrow);
+        let file = self.script_button(cx, tab, narrow);
         let picker = self.connection_picker(cx, tab);
         let history = IconButton::new("open-history", "clock")
             .size(ComponentSize::Sm)
@@ -2061,24 +2083,37 @@ impl Shell {
                     shell.cancel_run(id);
                     cx.notify();
                 });
-            self.tipped(stop, "cancel-run", hint("Cancel", Command::Cancel))
-                .render(cx)
+            let stop = self
+                .tipped(stop, "cancel-run", hint("Cancel", Command::Cancel))
+                .render(cx);
+            div()
+                .rounded(theme.radius)
+                .bg(theme.destructive.alpha(0.14))
+                .text_color(theme.destructive)
+                .child(stop)
+                .appear("cancel-run-in")
         });
+        let transaction = self.transaction_controls(cx, tab);
+        let split = (!transaction.is_empty()).then(|| chrome::rule(&theme));
         div()
-            .h(44.0)
+            .id("toolbar")
+            .track_bounds()
+            .h(46.0)
             .px(12.0)
-            .gap(10.0)
+            .gap(6.0)
             .items_center()
             .flex_shrink_0()
             .child(run)
+            .children(stop)
             .child(script)
             .child(explain)
-            .children(self.transaction_controls(cx, tab))
-            .child(format)
+            .child(chrome::rule(&theme))
             .child(ask)
+            .child(format)
             .child(find)
             .child(file)
-            .children(stop)
+            .children(split)
+            .children(transaction)
             .child(div().flex_1())
             .child(history)
             .child(picker)
@@ -2091,20 +2126,15 @@ impl Shell {
         cx: &mut RenderCx<'_, Self>,
         tab: &Tab,
         running: bool,
+        narrow: bool,
     ) -> Element<Self> {
         let theme = cx.theme().clone();
         let connection = tab.connection.or(self.selected);
         let language = connection.map_or(violet_core::Language::Sql, |id| self.language(id));
         let redis = language == violet_core::Language::Redis;
-        let trigger = div()
-            .h(32.0)
-            .px(12.0)
-            .gap(6.0)
-            .items_center()
-            .rounded(theme.radius)
-            .border(1.0, theme.border)
-            .child(icon("zap").size(14.0))
-            .child(text(if redis { "Analyze" } else { "Explain" }));
+        let label = if redis { "Analyze" } else { "Explain" };
+        let label = (!narrow).then_some(label);
+        let trigger = chrome::tool(&theme, "explain-trigger", "zap", label);
         if running {
             return trigger.opacity(0.5).disabled(true);
         }
@@ -2191,6 +2221,7 @@ impl View for Shell {
         self.watch_pings(cx);
         self.confirm_update();
         self.follow_history(cx);
+        self.follow_light(cx.now());
         #[cfg(debug_assertions)]
         self.start_snapshot(cx);
         if let Some(editor) = self.editor_to_focus() {
@@ -2215,6 +2246,8 @@ impl View for Shell {
                 .font_size(13.0)
                 .gutter(true)
                 .wrap(true)
+                // The caret and its line say where the keyboard is.
+                .bordered(false)
                 .completion_triggers(assist::triggers(self.tab_language(tab)))
                 .completion_mut(move |shell: &mut Self, request| shell.complete(id, request))
                 .hover(move |shell: &Self, text, at| shell.hover(id, text, at))
@@ -2266,13 +2299,15 @@ impl View for Shell {
             .size_full()
             .flex_col()
             .min_w(0.0)
-            .child(self.tab_strip(cx))
+            // With nothing open the page has the window to itself.
+            .children((!self.tabs.is_empty()).then(|| self.tab_strip(cx)))
             .child(editor_area);
         let split = if self.settings.sidebar {
             let sidebar = self.sidebar(cx);
             Splitter::horizontal("split-main", &self.split_main, |shell: &mut Self| {
                 &mut shell.split_main
             })
+            .line_color(theme.sidebar_border)
             .panel(
                 Panel::new(sidebar)
                     .size(PanelSize::Px(
@@ -2305,12 +2340,17 @@ impl View for Shell {
             Splitter::horizontal("split-agent", &self.split_agent, |shell: &mut Self| {
                 &mut shell.split_agent
             })
+            .line_color(theme.sidebar_border)
             .panel(Panel::new(split).flex().min(520.0))
             .panel(
-                Panel::new(agent)
-                    .size(PanelSize::Px(380.0))
-                    .min(280.0)
-                    .max(640.0),
+                Panel::new(
+                    agent
+                        .id("agent-in")
+                        .enter(Enter::from(24.0, 0.0), motion::REVEAL),
+                )
+                .size(PanelSize::Px(380.0))
+                .min(280.0)
+                .max(640.0),
             )
             .render(cx)
         } else {

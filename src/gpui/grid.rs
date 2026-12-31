@@ -233,7 +233,7 @@ impl Tab {
                     .line_clamp(1)
                     .min_w(0.0)
                     .cursor_pointer()
-                    .text_color(theme.primary)
+                    .text_color(theme.link)
                     .on_click(move |shell: &mut Shell, event, cx| {
                         if event.mods != higanbana_gpui::Modifiers::default() {
                             return;
@@ -290,7 +290,7 @@ impl Tab {
                     column = column
                         .width(*width + KEY_WIDTH)
                         .icon("key")
-                        .icon_color(theme.primary);
+                        .icon_color(theme.link);
                 }
                 if meta.numeric {
                     column.numeric()

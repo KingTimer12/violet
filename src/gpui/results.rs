@@ -5,15 +5,16 @@ use std::time::Duration;
 
 use higanbana_gpui::components::{
     Button, Component, ComponentSize, ContextMenu, DropdownMenu, GridTarget, IconButton, Input,
-    MenuItem, SegmentedControl, Select, Selection, SortDir, Spinner, Tooltip, Variant,
+    Kbd, MenuItem, SegmentedControl, Select, Selection, SortDir, Spinner, Tooltip, Variant,
 };
 use higanbana_gpui::element::CODE_FONT;
 use higanbana_gpui::prelude::*;
-use higanbana_gpui::scroll;
+use higanbana_gpui::{Enter, Theme, scroll};
 use violet_app::CachePolicy;
 use violet_core::{DbError, ErrorKind};
 
 use super::ai::selectable;
+use super::motion::{self, Moves};
 use super::{Outcome, Shell, Tab, message, plan, theme};
 use crate::export::Format;
 use crate::ui::cells::Look;
@@ -29,6 +30,82 @@ fn of_rows(verb: &str, count: usize) -> String {
         0 | 1 => format!("{verb} row"),
         count => format!("{verb} {} rows", thousands(count)),
     }
+}
+
+/// What the pane shows before the first run: what it is for, and the keys.
+fn no_results(cx: &mut RenderCx<'_, Shell>) -> Element<Shell> {
+    use crate::ui::shortcuts::Command;
+    let theme = cx.theme().clone();
+    let mut keys = div().flex_col().gap(8.0).pt(6.0);
+    for (label, command) in [
+        ("Run the statement under the cursor", Command::RunStatement),
+        ("Run the whole script", Command::RunScript),
+        ("See how the server would run it", Command::Explain),
+    ] {
+        let Some(stroke) = super::keys::keystroke(command) else {
+            continue;
+        };
+        keys = keys.child(
+            div()
+                .w(340.0)
+                .items_center()
+                .justify_between()
+                .child(text(label).text_color(theme.muted_foreground))
+                .child(Kbd::keystroke(&stroke).render(cx)),
+        );
+    }
+    div()
+        .size_full()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(10.0)
+        .child(
+            div()
+                .size(44.0)
+                .items_center()
+                .justify_center()
+                .rounded(theme.radius_lg)
+                .bg(theme.link.alpha(0.12))
+                .text_color(theme.link)
+                .child(icon("rows").size(20.0)),
+        )
+        .child(text("Results show here").text_size(15.0).font_weight(600))
+        .child(keys)
+        .rise("no-results", 0)
+}
+
+/// Rows yet to come, fainter the further down.
+fn waiting_rows(theme: &Theme) -> Element<Shell> {
+    const WIDTHS: [f32; 5] = [44.0, 150.0, 90.0, 210.0, 120.0];
+    let rows = (0..14).map(|row| {
+        let faint = 1.0 - row as f32 / 14.0;
+        let cells = WIDTHS.iter().enumerate().map(|(column, width)| {
+            // Not one long column of equal bars.
+            let share = 0.55 + 0.45 * ((row * 7 + column * 5) % 10) as f32 / 10.0;
+            div().w(*width).flex_shrink_0().child(
+                div()
+                    .w(width * share)
+                    .h(9.0)
+                    .rounded(4.5)
+                    .bg(theme.skeleton),
+            )
+        });
+        div()
+            .h(28.0)
+            .px(14.0)
+            .gap(28.0)
+            .items_center()
+            .flex_shrink_0()
+            .opacity(faint)
+            .children(cells)
+    });
+    div()
+        .absolute()
+        .inset(0.0)
+        .pt(8.0)
+        .flex_col()
+        .children(rows)
 }
 
 /// A small rounded label.
@@ -118,18 +195,20 @@ impl Shell {
         let body: Element<Self> = match &tab.outcome {
             _ if tab.running.is_some() && !tab.reading.append => self.running(cx, tab),
             None if tab.reading.view.is_some() => message("Not read yet.", theme.muted_foreground),
-            None => message(
-                &format!(
-                    "No results yet. Press {} to run the statement under the cursor.",
-                    super::keys::hint(crate::ui::shortcuts::Command::RunStatement)
-                ),
-                theme.muted_foreground,
-            ),
-            Some(Outcome::Done(text)) => div()
+            None => no_results(cx),
+            Some(Outcome::Done(said)) => div()
                 .size_full()
                 .flex_col()
                 .child(self.results_bar(cx, tab))
-                .child(message(text, theme.success)),
+                .child(
+                    div()
+                        .p(16.0)
+                        .gap(10.0)
+                        .items_center()
+                        .child(icon("circle-check").size(18.0).text_color(theme.success))
+                        .child(text(said.clone()))
+                        .rise(("done", tab.runs), 0),
+                ),
             Some(Outcome::Failed(error)) => self.error_card(cx, tab, error),
             Some(Outcome::Rows(grid)) => {
                 let bar = self.results_bar(cx, tab);
@@ -142,7 +221,13 @@ impl Shell {
                 {
                     Some(shown) => content.child(plan::body(cx, tab, shown)),
                     None => content
-                        .child(div().flex_1().min_h(0.0).child(tab.render_grid(grid, cx)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h(0.0)
+                                .child(tab.render_grid(grid, cx))
+                                .appear(("rows-in", tab.runs)),
+                        )
                         .children(self.reference_panel(cx, id))
                         .children(
                             tab.reading
@@ -161,7 +246,6 @@ impl Shell {
         div()
             .size_full()
             .flex_col()
-            .border(1.0, theme.border)
             .bg(theme.background)
             .child(body)
             .child(menu)
@@ -176,15 +260,35 @@ impl Shell {
             .map_or(Duration::ZERO, |at| at.elapsed());
         cx.request_redraw_in(Duration::from_millis(100));
         let cancelling = tab.cancelling.is_some() && tab.cancelling == tab.running;
-        let muted = cx.theme().muted_foreground;
-        div()
-            .size_full()
+        let theme = cx.theme().clone();
+        let card = div()
             .flex_col()
             .items_center()
-            .justify_center()
-            .gap(10.0)
-            .child(Spinner::new("running").size(26.0).render(cx))
-            .child(text(format!("Running… {}", format_duration(elapsed))).text_color(muted))
+            .gap(12.0)
+            .px(28.0)
+            .py(18.0)
+            .rounded(theme.radius_lg)
+            .border(1.0, theme.border)
+            .bg(theme.popover)
+            .shadow(
+                Color::BLACK.alpha(if theme.dark { 0.40 } else { 0.10 }),
+                20.0,
+            )
+            .child(
+                div()
+                    .gap(10.0)
+                    .items_center()
+                    .child(Spinner::new("running").size(16.0).render(cx))
+                    .child(text("Running").font_weight(600))
+                    .child(
+                        // As wide as it gets: the digits do not push the rest.
+                        text(format_duration(elapsed))
+                            .w(64.0)
+                            .font_family(CODE_FONT)
+                            .text_size(12.5)
+                            .text_color(theme.muted_foreground),
+                    ),
+            )
             .child(
                 Button::new(
                     "running-cancel",
@@ -203,7 +307,23 @@ impl Shell {
                     cx.notify();
                 })
                 .render(cx),
+            );
+        // A quick query is over before any of this shows.
+        div()
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .child(waiting_rows(&theme))
+            .child(
+                div()
+                    .absolute()
+                    .inset(0.0)
+                    .items_center()
+                    .justify_center()
+                    .child(card),
             )
+            .id(("running", tab.id as usize))
+            .enter(Enter::fade(), motion::REVEAL.delay(140))
     }
 
     /// Why a run failed: what the server says of it, and where.
@@ -216,12 +336,21 @@ impl Shell {
             _ => "Query failed",
         };
         let mut head = div()
-            .gap(8.0)
+            .gap(10.0)
             .items_center()
             .child(
-                icon("circle-alert")
-                    .size(18.0)
-                    .text_color(theme.destructive),
+                div()
+                    .size(30.0)
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .rounded(theme.radius)
+                    .bg(theme.destructive.alpha(0.14))
+                    .child(
+                        icon("circle-alert")
+                            .size(17.0)
+                            .text_color(theme.destructive),
+                    ),
             )
             .child(
                 text(title)
@@ -252,9 +381,9 @@ impl Shell {
             .gap(8.0)
             .px(16.0)
             .py(14.0)
-            .rounded(10.0)
-            .border(1.0, theme.destructive.alpha(0.35))
-            .bg(theme.destructive.alpha(0.07))
+            .rounded(theme.radius_lg)
+            .border(1.0, theme.destructive.alpha(0.30))
+            .bg(theme.destructive.alpha(0.06))
             .child(head)
             .child(
                 selectable(cx, "error-message", &error.message)
@@ -285,9 +414,13 @@ impl Shell {
                 );
             }
         }
-        scroll("error-card")
-            .size_full()
-            .child(div().w_full().p(14.0).child(card))
+        scroll("error-card").size_full().child(
+            div()
+                .w_full()
+                .p(14.0)
+                .child(card)
+                .rise(("error-in", tab.runs), 0),
+        )
     }
 
     /// Which result shows, its changes, and what it read.
@@ -320,7 +453,8 @@ impl Shell {
         }
         bar = bar.child(div().flex_1());
         if let Some(grid) = grid {
-            let rows = thousands(grid.set().rows.len());
+            let held = grid.set().rows.len();
+            let rows = thousands(held);
             if grid.set().truncated {
                 let limited = pill(format!("Limited to {rows}"), theme.warning);
                 bar = bar.child(self.tip(
@@ -335,8 +469,12 @@ impl Shell {
                 .as_ref()
                 .is_some_and(|paging| paging.has_more);
             bar = bar.child(pill(
-                format!("{rows}{} rows", if more { "+" } else { "" }),
-                theme.primary,
+                match (held, more) {
+                    (1, false) => "1 row".to_owned(),
+                    (_, false) => format!("{rows} rows"),
+                    (_, true) => format!("{rows}+ rows"),
+                },
+                theme.link,
             ));
         }
         if let Some(age) = reading.cached {
@@ -643,6 +781,8 @@ impl Shell {
         let id = tab.id;
         let running = tab.running.is_some() || self.queued.contains_key(&id);
         let refresh = Button::new("data-refresh", if running { "Reading…" } else { "Refresh" })
+            // Saving what changed is the one that stands out.
+            .variant(Variant::Secondary)
             .icon(icon("refresh-cw"))
             .disabled(running)
             .on_click(move |shell: &mut Self, _, cx| {
@@ -684,19 +824,22 @@ impl Shell {
             "Read the rows again from the server, past the cache",
             refresh,
         );
-        let stop = self.act(
-            cx,
-            (
-                "data-stop",
-                "stop",
-                format!(
-                    "Cancel ({})",
-                    super::keys::hint(crate::ui::shortcuts::Command::Cancel)
+        let stop = running.then(|| {
+            self.act(
+                cx,
+                (
+                    "data-stop",
+                    "stop",
+                    format!(
+                        "Cancel ({})",
+                        super::keys::hint(crate::ui::shortcuts::Command::Cancel)
+                    ),
                 ),
-            ),
-            !running,
-            move |shell, _| shell.cancel_run(id),
-        );
+                false,
+                move |shell, _| shell.cancel_run(id),
+            )
+            .appear("data-stop-in")
+        });
         let connection = tab.connection;
         let subtype = view.subtype.clone();
         let schema = view.schema.clone();
@@ -729,12 +872,12 @@ impl Shell {
             .items_center()
             .flex_shrink_0()
             .child(refresh)
+            .children(stop)
             .child(auto)
-            .child(stop)
             .child(editor)
             .children(self.transaction_controls(cx, tab))
             .child(div().flex_1())
-            .child(icon(kind).size(14.0).text_color(theme.primary))
+            .child(icon(kind).size(14.0).text_color(theme.link))
             .child(
                 text(name)
                     .font_family(CODE_FONT)
@@ -761,7 +904,7 @@ impl Shell {
             .child(
                 icon("funnel")
                     .size(14.0)
-                    .text_color(if active { theme.primary } else { dim }),
+                    .text_color(if active { theme.link } else { dim }),
             );
         let (word, hint) = match view.subtype.as_deref() {
             None => (
@@ -813,7 +956,7 @@ impl Shell {
             text(word)
                 .font_family(CODE_FONT)
                 .text_size(12.0)
-                .text_color(theme.primary),
+                .text_color(theme.link),
         )
         .child(div().flex_1().min_w(0.0).child(field))
         .children(apply)

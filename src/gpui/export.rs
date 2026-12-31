@@ -4,8 +4,8 @@
 use std::path::{Path, PathBuf};
 
 use higanbana_gpui::components::{
-    Button, Checkbox, Component, Dialog, DialogSize, SegmentedControl, Selection, Toast, Variant,
-    grid_clipboard, rows_to_delimited,
+    Button, Checkbox, Component, Dialog, DialogSize, SegmentedControl, Selection, Toast, ToastTone,
+    Variant, grid_clipboard, rows_to_delimited,
 };
 use higanbana_gpui::element::CODE_FONT;
 use higanbana_gpui::prelude::*;
@@ -217,7 +217,7 @@ impl Shell {
                 |shell: &mut Self, saved, cx| {
                     shell.writing -= 1;
                     shell.toasts.push(match saved {
-                        Ok(message) => Toast::new(message),
+                        Ok(message) => Toast::new(message).tone(ToastTone::Success),
                         Err(error) => error_toast("Could not export the rows", error),
                     });
                     cx.notify();

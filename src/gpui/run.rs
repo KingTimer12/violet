@@ -1,7 +1,7 @@
 //! Running an editor: the statement under the cursor or the whole script,
 //! explained or not, after a look at writes that touch every row.
 
-use higanbana_gpui::components::{Component, ConfirmDialog, Toast};
+use higanbana_gpui::components::{Component, ConfirmDialog, Toast, ToastTone};
 use higanbana_gpui::prelude::*;
 use violet_app::{CachePolicy, ExecOptions};
 use violet_core::{ConnectionId, Language, ResultSet};
@@ -27,7 +27,8 @@ pub struct RunReview {
 
 impl Shell {
     pub(super) fn info(&mut self, message: impl Into<String>) {
-        self.toasts.push(Toast::new(message.into()));
+        self.toasts
+            .push(Toast::new(message.into()).tone(ToastTone::Info));
     }
 
     /// Puts `text` on the clipboard, and says so.

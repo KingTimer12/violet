@@ -133,7 +133,7 @@ fn step(
             }),
     );
     if let Some(target) = &node.target {
-        title = title.child(mono(target.clone(), 12.0, theme.primary));
+        title = title.child(mono(target.clone(), 12.0, theme.link));
     }
     for warning in &node.warnings {
         title = title
@@ -155,13 +155,19 @@ fn step(
         body = body.child(mono(detail.clone(), 11.0, theme::dim(theme)));
     }
     // The step's share of the heaviest one.
-    body = body.child(div().w(BAR).h(4.0).rounded(2.0).bg(theme.border).child(
-        div().w(BAR * share).h(4.0).rounded(2.0).bg(if flagged {
-            theme.warning
-        } else {
-            theme.primary
-        }),
-    ));
+    body = body.child(
+        div()
+            .mt(2.0)
+            .w(BAR)
+            .h(5.0)
+            .rounded(2.5)
+            .bg(theme.secondary)
+            .child(div().w(BAR * share).h(5.0).rounded(2.5).bg(if flagged {
+                theme.warning
+            } else {
+                theme.link.lerp(theme.primary, share)
+            })),
+    );
     into = into.child(
         div()
             .pl(18.0 + INDENT * depth as f32)
@@ -199,7 +205,7 @@ fn compare(theme: &Theme, old: &Plan, new: &Plan, mut into: Element<Shell>) -> E
                 .text_color(color),
         );
         if let Some(target) = &change.target {
-            title = title.child(line(target.clone(), theme.primary));
+            title = title.child(line(target.clone(), theme.link));
         }
         if let Some(was) = &change.was {
             title = title.child(line(format!("was {was}"), theme.muted_foreground));
@@ -290,7 +296,7 @@ fn flame(theme: &Theme, tab: &Tab, plan: &Plan, notes: Element<Shell>) -> Elemen
         Some(node) => {
             about = about.child(text(node.label.clone()).font_bold());
             if let Some(target) = &node.target {
-                about = about.child(line(target.clone(), theme.primary));
+                about = about.child(line(target.clone(), theme.link));
             }
             about = about.child(line(facts(node).join("  ·  "), theme.muted_foreground));
             for warning in &node.warnings {

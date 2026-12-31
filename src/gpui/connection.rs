@@ -669,19 +669,28 @@ impl Shell {
 
         // Driver choice, when there is more than one.
         if d.drivers.len() > 1 && !d.editing {
-            let picker = SegmentedControl::by_value(
-                "driver",
-                &d.profile.driver,
-                d.drivers.iter().map(|x| (x.id.clone(), x.name.clone())),
-                |shell: &mut Self, id, cx| {
+            let picked = d.drivers.iter().position(|x| x.id == d.profile.driver);
+            let ids: Vec<_> = d.drivers.iter().map(|x| x.id.clone()).collect();
+            let picker = d
+                .drivers
+                .iter()
+                .fold(
+                    SegmentedControl::new("driver", picked.unwrap_or(usize::MAX)),
+                    |picker, x| {
+                        picker
+                            .icon_item(super::providers::driver_icon(x.id.as_str()), x.name.clone())
+                    },
+                )
+                .full_width()
+                .on_change(move |shell: &mut Self, index, cx| {
                     let drivers = &shell.connection.drivers;
-                    if let Some(driver) = drivers.iter().find(|x| x.id == id).cloned() {
+                    let picked = ids.get(index);
+                    if let Some(driver) = drivers.iter().find(|x| Some(&x.id) == picked).cloned() {
                         shell.connection.switch_driver(&driver);
                     }
                     cx.notify();
-                },
-            )
-            .render(cx);
+                })
+                .render(cx);
             form = form.field(Field::new("Database", picker));
         }
 

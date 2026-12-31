@@ -105,7 +105,7 @@ anyhow = "1"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 serde_json.workspace = true
 # The interface, on Windows and macOS.
-higanbana-gpui = { git = "https://github.com/KingTimer12/higanbana-client", rev = "ba432c414543fcd0285369ce7f56f2c1f35512b6" }
+higanbana-gpui = { git = "https://github.com/KingTimer12/higanbana-client", rev = "5430074e4e784b4496aaa208b257499e601f9a91" }
 # Waits for the async file dialogs off the UI thread.
 pollster = "0.4"
 
