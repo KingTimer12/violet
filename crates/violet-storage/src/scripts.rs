@@ -8,6 +8,7 @@
 //! Names are kept as typed; characters a file name cannot hold are
 //! written `%XX`.
 
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -302,7 +303,7 @@ fn encode(name: &str) -> String {
         if escape {
             let mut bytes = [0; 4];
             for byte in c.encode_utf8(&mut bytes).bytes() {
-                encoded.push_str(&format!("%{byte:02X}"));
+                let _ = write!(encoded, "%{byte:02X}");
             }
         } else {
             encoded.push(c);

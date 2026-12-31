@@ -170,7 +170,7 @@ impl ConnectionProfile {
     /// Whether the profile opens a database file (a file-based driver's,
     /// port 0) rather than a server: the host is then the file's path.
     #[must_use]
-    pub fn is_file(&self) -> bool {
+    pub const fn is_file(&self) -> bool {
         self.port == 0
     }
 

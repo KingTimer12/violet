@@ -4,6 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::completion::KeywordCase;
+use crate::ui::workspace::TableView;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeChoice {
@@ -11,17 +14,6 @@ pub enum ThemeChoice {
     System,
     Dark,
     Light,
-}
-
-/// The case completion offers keywords in.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum KeywordCase {
-    /// Lower case after a lower-case prefix, else upper case.
-    #[default]
-    Typed,
-    Upper,
-    Lower,
 }
 
 /// A workspace besides the default one: its own connections, open editors
@@ -78,6 +70,8 @@ pub struct Settings {
     /// The command that starts the agent panel's agent; empty for Claude
     /// Code's ACP adapter.
     pub agent_command: String,
+    /// What a table opens on: the view last picked in a table's tab.
+    pub table_view: TableView,
     /// The case completion offers keywords in.
     pub keyword_case: KeywordCase,
 }
@@ -105,6 +99,7 @@ impl Default for Settings {
             active_project: None,
             ai: crate::ai::AiSettings::default(),
             agent_command: String::new(),
+            table_view: TableView::default(),
             keyword_case: KeywordCase::default(),
         }
     }

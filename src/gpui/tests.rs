@@ -55,11 +55,7 @@ pub(super) fn fixture() -> Fixture {
     services.profiles.upsert(profile, None).expect("it saves");
     let mut shell = Shell::new(services, Settings::default(), Arc::new(|| {}));
     shell.open_tab(Some(id), "");
-    Fixture {
-        shell,
-        id,
-        root,
-    }
+    Fixture { shell, id, root }
 }
 
 /// What a launch on the files of `root` starts with.
@@ -68,7 +64,7 @@ fn services(root: &std::path::Path) -> Services {
     let project = dirs.project(None);
     let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
     let wasm = violet_wasm::Runtime::new(None).expect("a wasm runtime");
-    let index = violet_providers::Source::parse(violet_providers::DEFAULT_INDEX).expect("an index");
+    let index = violet_providers::DEFAULT_INDEX.parse().expect("an index");
     let providers = violet_providers::Providers::new(dirs.providers_dir(), wasm, index);
     let backend = violet_app::Backend::start(
         Arc::new(providers),
@@ -346,6 +342,7 @@ fn every_icon_the_shell_names_exists() {
         include_str!("chooser.rs"),
         include_str!("server.rs"),
         include_str!("data.rs"),
+        include_str!("diagram.rs"),
         include_str!("edit.rs"),
         include_str!("export.rs"),
         include_str!("reference.rs"),
@@ -930,7 +927,10 @@ fn the_list_follows_the_typing_and_the_catalog() {
     typist.write(" WHERE o.");
     assert!(typist.shell.tabs[active].editor.completion_loading());
     let key = (id, "public".to_owned(), "orders".to_owned());
-    assert!(matches!(typist.shell.explorer.columns[&key], Loadable::Loading));
+    assert!(matches!(
+        typist.shell.explorer.columns[&key],
+        Loadable::Loading
+    ));
     columns_arrive(typist.shell, id);
     typist.draw();
     assert!(
@@ -1374,7 +1374,10 @@ fn a_table_opens_into_its_columns() {
     shell.rebuild_tree();
     let column = only(shell, orders);
     assert_eq!(shell.tree.name(column), "id");
-    assert_eq!(shell.tree.tip(column).as_deref(), Some("id bigint NOT NULL"));
+    assert_eq!(
+        shell.tree.tip(column).as_deref(),
+        Some("id bigint NOT NULL")
+    );
     assert_eq!(shell.tree.detail(column), Some("bigint"));
     assert_eq!(shell.tree.icon(column, false), Some("key"));
 
@@ -1513,7 +1516,11 @@ fn a_server_lists_its_databases() {
     profile.database = "shop".into();
     profile.show_all_databases = true;
     let id = profile.id;
-    shell.services.profiles.upsert(profile, None).expect("saved");
+    shell
+        .services
+        .profiles
+        .upsert(profile, None)
+        .expect("saved");
     let online = |shell: &mut Shell, id, database: &str| {
         shell.handle(Event::Connected {
             id,
@@ -1569,8 +1576,14 @@ fn a_server_lists_its_databases() {
     // The ones left out are counted, and can come back.
     let scope = crate::ui::state::Explorer::database_scope(id);
     let picked: std::collections::BTreeSet<String> = ["shop".to_owned()].into();
-    shell.settings.database_filters.insert(scope.clone(), picked.clone());
-    shell.explorer.database_filters.insert(scope.clone(), picked);
+    shell
+        .settings
+        .database_filters
+        .insert(scope.clone(), picked.clone());
+    shell
+        .explorer
+        .database_filters
+        .insert(scope.clone(), picked);
     shell.rebuild_tree();
     assert_eq!(labels(shell, server), ["shop", "2 hidden databases"]);
     draw(shell);
@@ -1587,7 +1600,11 @@ fn a_mysql_database_shows_its_tables_straight_away() {
     let mut profile = ConnectionProfile::new(violet_core::DriverId::new("mysql"), 3306);
     profile.name = "My".into();
     let id = profile.id;
-    shell.services.profiles.upsert(profile, None).expect("saved");
+    shell
+        .services
+        .profiles
+        .upsert(profile, None)
+        .expect("saved");
     shell.handle(Event::Connected {
         id,
         server: ServerInfo {
@@ -1647,7 +1664,10 @@ fn the_filter_is_after_names_and_not_groups() {
             .map(|row| shell.tree.name(row.id).to_owned())
             .collect()
     };
-    assert_eq!(shown(shell, "ORD"), ["Shop", "Schemas", "public", "Tables", "orders"]);
+    assert_eq!(
+        shown(shell, "ORD"),
+        ["Shop", "Schemas", "public", "Tables", "orders"]
+    );
     // An online connection stays: what it has not listed may match.
     let folders = ["Shop", "Schemas", "Triggers", "Roles", "Extensions"];
     assert_eq!(shown(shell, "tables"), folders);
@@ -1669,7 +1689,11 @@ fn speaking(
     profile.name = "Spoken".into();
     profile.database = database.into();
     let id = profile.id;
-    shell.services.profiles.upsert(profile, None).expect("saved");
+    shell
+        .services
+        .profiles
+        .upsert(profile, None)
+        .expect("saved");
     shell.handle(Event::Connected {
         id,
         server: ServerInfo {
@@ -1860,7 +1884,7 @@ fn names_on_the_server_are_changed_with_care() {
         name: "orders".into(),
         kind: ObjectKind::Table,
     };
-    shell.ask_name(id, target.clone());
+    shell.ask_name(id, target);
     draw(shell);
     shell.name_prompt.name.set_text(" ");
     shell.submit_name();
@@ -1922,7 +1946,11 @@ fn orders(from: usize, count: usize, more: bool) -> violet_core::QueryOutput {
         numeric,
     };
     let mut set = violet_core::ResultSet {
-        columns: vec![meta("id", true), meta("customer_id", true), meta("note", false)],
+        columns: vec![
+            meta("id", true),
+            meta("customer_id", true),
+            meta("note", false),
+        ],
         ..Default::default()
     };
     for id in from..from + count {
@@ -1981,31 +2009,73 @@ fn a_data_tab_filters_sorts_and_reads_on() {
     let id = fixture.id;
     let shell = &mut fixture.shell;
     let tab = browsing(shell, id);
-    assert_eq!(shell.tab(tab).expect("a tab").sent, "SELECT * FROM \"public\".\"orders\"");
+    assert_eq!(
+        shell.tab(tab).expect("a tab").sent,
+        "SELECT * FROM \"public\".\"orders\""
+    );
 
     // The next page joins the rows on show.
     shell.fetch_more(tab, false);
     answer(shell, tab, orders(3, 2, false));
-    let rows = |shell: &Shell| shell.tab(tab).expect("there").grid().expect("there").set().rows.len();
+    let rows = |shell: &Shell| {
+        shell
+            .tab(tab)
+            .expect("there")
+            .grid()
+            .expect("there")
+            .set()
+            .rows
+            .len()
+    };
     assert_eq!(rows(shell), 4);
     shell.fetch_more(tab, false);
-    assert!(shell.tab(tab).expect("there").running.is_none(), "all are read");
+    assert!(
+        shell.tab(tab).expect("there").running.is_none(),
+        "all are read"
+    );
 
     // The server sorts and filters.
     shell.sort_results(tab, Some((2, higanbana_gpui::components::SortDir::Desc)));
-    assert!(shell.tab(tab).expect("there").sent.contains("ORDER BY \"note\" DESC"));
+    assert!(
+        shell
+            .tab(tab)
+            .expect("there")
+            .sent
+            .contains("ORDER BY \"note\" DESC")
+    );
     answer(shell, tab, orders(1, 2, false));
-    shell.tab_mut(tab).expect("there").reading.filter.set_text("id > 1; DROP TABLE t");
+    shell
+        .tab_mut(tab)
+        .expect("there")
+        .reading
+        .filter
+        .set_text("id > 1; DROP TABLE t");
     shell.run_data(tab, violet_app::CachePolicy::Use);
-    assert!(shell.tab(tab).expect("there").running.is_none(), "one condition only");
-    shell.tab_mut(tab).expect("there").reading.filter.set_text("id > 1");
+    assert!(
+        shell.tab(tab).expect("there").running.is_none(),
+        "one condition only"
+    );
+    shell
+        .tab_mut(tab)
+        .expect("there")
+        .reading
+        .filter
+        .set_text("id > 1");
     shell.run_data(tab, violet_app::CachePolicy::Use);
     let sent = shell.tab(tab).expect("there").sent.clone();
-    assert!(sent.contains("id > 1") && sent.contains("ORDER BY"), "{sent}");
+    assert!(
+        sent.contains("id > 1") && sent.contains("ORDER BY"),
+        "{sent}"
+    );
     answer(shell, tab, orders(2, 1, false));
     draw(shell);
     // Data tabs are not kept for the next launch.
-    assert!(!relaunch(&fixture).tabs.iter().any(|tab| tab.title == "orders"));
+    assert!(
+        !relaunch(&fixture)
+            .tabs
+            .iter()
+            .any(|tab| tab.title == "orders")
+    );
 }
 
 #[test]
@@ -2021,10 +2091,22 @@ fn a_querys_sort_wraps_it_and_comes_off() {
     let sort = higanbana_gpui::components::SortDir::Asc;
     shell.sort_results(tab, Some((0, sort)));
     let sorted = shell.tab(tab).expect("there").sent.clone();
-    assert!(sorted.contains(&sent) && sorted.ends_with("ORDER BY 1 ASC"), "{sorted}");
+    assert!(
+        sorted.contains(&sent) && sorted.ends_with("ORDER BY 1 ASC"),
+        "{sorted}"
+    );
     answer(shell, tab, orders(1, 2, true));
     draw(shell);
-    assert_eq!(shell.tab(tab).expect("there").grid().expect("there").state.sort, Some((0, sort)));
+    assert_eq!(
+        shell
+            .tab(tab)
+            .expect("there")
+            .grid()
+            .expect("there")
+            .state
+            .sort,
+        Some((0, sort))
+    );
     shell.sort_results(tab, None);
     assert_eq!(shell.tab(tab).expect("there").sent, sent);
 }
@@ -2046,7 +2128,11 @@ fn rows_change_only_once_reviewed_and_applied() {
     shell.type_cell(tab, (0, 2), "it's".into());
     shell.type_cell(tab, (0, 1), "8".into());
     shell.type_cell(tab, (0, 1), "7".into());
-    assert_eq!(reading(shell), (1, 0, 0), "back to the server's is no change");
+    assert_eq!(
+        reading(shell),
+        (1, 0, 0),
+        "back to the server's is no change"
+    );
     let mut cx = EventCx::default();
     shell.add_row(tab, &mut cx);
     shell.add_row(tab, &mut cx);
@@ -2085,7 +2171,10 @@ fn rows_change_only_once_reviewed_and_applied() {
         result: Ok(violet_core::QueryOutput::default()),
     });
     assert_eq!(reading(shell), (0, 0, 0));
-    assert!(shell.tab(tab).expect("there").running.is_some(), "read again");
+    assert!(
+        shell.tab(tab).expect("there").running.is_some(),
+        "read again"
+    );
 }
 
 #[test]
@@ -2108,7 +2197,10 @@ fn a_foreign_key_opens_the_row_it_points_at() {
         }]),
     });
     draw(shell);
-    assert_eq!(shell.tab(tab).expect("there").reading.links, [false, true, false]);
+    assert_eq!(
+        shell.tab(tab).expect("there").reading.links,
+        [false, true, false]
+    );
     shell.follow_key(tab, 0, 1);
     let step = &shell.reference.as_ref().expect("a panel").steps[0];
     let super::reference::Lookup::Loading(request) = step.lookup else {
@@ -2148,6 +2240,12 @@ fn rows_go_to_a_file_and_the_clipboard() {
         request,
         result: Ok(orders(1, 3, false)),
     });
+    // It is written away from the interface.
+    let mut app = Headless::new(1360.0, 860.0);
+    app.update(shell, super::Shell::write_exports);
+    assert_eq!((shell.writing, shell.to_write.len()), (1, 0));
+    assert!(app.wait_tasks(shell, Duration::from_secs(10)));
+    assert_eq!(shell.writing, 0);
     let file = std::fs::read_to_string(path.with_extension("csv")).expect("a file");
     assert_eq!(file.trim_end().lines().count(), 4);
 
@@ -2187,7 +2285,11 @@ fn each_result_of_a_script_can_show() {
 }
 
 /// Runs `sql` in the active editor and answers it.
-fn run_and_answer(shell: &mut Shell, sql: &str, result: violet_core::Result<violet_core::QueryOutput>) {
+fn run_and_answer(
+    shell: &mut Shell,
+    sql: &str,
+    result: violet_core::Result<violet_core::QueryOutput>,
+) {
     type_in(shell, sql);
     let tab = shell.tabs[shell.active].id;
     shell.run_tab(tab, crate::ui::action::RunScope::Script, true);
@@ -2205,13 +2307,25 @@ fn runs_go_to_the_history_and_come_back() {
     let secret = "ALTER ROLE me PASSWORD 'hunter2'";
     run_and_answer(shell, secret, Err(DbError::new(ErrorKind::Other, secret)));
     assert_eq!(shell.history.len(), 2);
-    assert_eq!((shell.history[0].rows, shell.history[0].error.is_none()), (Some(1), true));
+    assert_eq!(
+        (shell.history[0].rows, shell.history[0].error.is_none()),
+        (Some(1), true)
+    );
     // Neither the statement nor what the server quotes keeps the password.
     let kept = &shell.history[1];
     assert!(!kept.sql.contains("hunter2"), "{}", kept.sql);
-    assert!(!kept.error.as_deref().expect("it failed").contains("hunter2"));
+    assert!(
+        !kept
+            .error
+            .as_deref()
+            .expect("it failed")
+            .contains("hunter2")
+    );
 
-    shell.command(crate::ui::shortcuts::Command::History, &mut EventCx::default());
+    shell.command(
+        crate::ui::shortcuts::Command::History,
+        &mut EventCx::default(),
+    );
     assert_eq!(shell.history_dialog.selected, Some(1));
     assert!(draw(shell).find("history-open").is_some());
     shell.history_dialog.search.set_text("select");
@@ -2271,7 +2385,10 @@ fn an_open_transaction_is_never_dropped_silently() {
     assert!(shell.link(id).is_online());
     shell.tx_confirm = None;
     shell.transact(id, TxCommand::AutoCommit(true));
-    assert_eq!(shell.tx_confirm.as_ref().map(|c| c.then), Some(Then::AutoCommit));
+    assert_eq!(
+        shell.tx_confirm.as_ref().map(|c| c.then),
+        Some(Then::AutoCommit)
+    );
     shell.tx_confirm = None;
 
     assert!(!shell.closes_window(&mut cx));
@@ -2302,7 +2419,10 @@ fn pings_time_the_connection_and_tell_when_it_is_lost() {
     draw(shell);
     assert!(shell.tabs[shell.active].render.is_some());
     shell.ping(id);
-    pong(shell, Err(DbError::new(ErrorKind::Connection, "reset by peer")));
+    pong(
+        shell,
+        Err(DbError::new(ErrorKind::Connection, "reset by peer")),
+    );
     assert!(!shell.link(id).is_online());
     assert_eq!(shell.explorer.metrics[&id].drops, 1);
 }
@@ -2347,7 +2467,10 @@ fn a_workspace_goes_to_a_file_and_back() {
     let path = fixture.root.join("w.dbv2bak");
     let shell = &mut fixture.shell;
     let password = violet_core::Secret::new("a long enough one".to_owned());
-    let (saved, secrets) = (shell.services.profiles.saved(), shell.services.profiles.secrets());
+    let (saved, secrets) = (
+        shell.services.profiles.saved(),
+        shell.services.profiles.secrets(),
+    );
     let scripts = shell.services.scripts.root().to_path_buf();
     let done = export_to(path.clone(), &saved, &*secrets, &scripts, &password);
     shell.projects.backup = Some(super::projects::Backup::default());
@@ -2374,13 +2497,15 @@ fn providers_on_offer_are_listed_and_fill_the_form() {
     assert!(!shell.connection.open && shell.providers.awaiting_new_connection);
     let info = violet_core::Driver::info(&Speaks(violet_core::Language::Sql));
     let driver = info.id.clone();
-    shell.handle(Event::Providers(Ok(vec![violet_core::ports::ProviderListing {
-        info,
-        version: "1.1.0".into(),
-        description: "For tests".into(),
-        size: 387_836,
-        installed: Some("1.0.0".into()),
-    }])));
+    shell.handle(Event::Providers(Ok(vec![
+        violet_core::ports::ProviderListing {
+            info,
+            version: "1.1.0".into(),
+            description: "For tests".into(),
+            size: 387_836,
+            installed: Some("1.0.0".into()),
+        },
+    ])));
     assert!(shell.connection.open);
     shell.connection.open = false;
     shell.providers.open = true;
@@ -2411,7 +2536,10 @@ fn the_theme_goes_around_and_is_kept() {
             shell.settings.theme
         })
         .collect();
-    assert_eq!(seen, [ThemeChoice::Light, ThemeChoice::Dark, ThemeChoice::System]);
+    assert_eq!(
+        seen,
+        [ThemeChoice::Light, ThemeChoice::Dark, ThemeChoice::System]
+    );
 }
 
 #[test]
@@ -2444,7 +2572,12 @@ fn a_data_tab_takes_no_editor_command() {
     let tab = browsing(shell, id);
     let sql = shell.tab(tab).expect("there").editor.text().to_owned();
     let mut cx = EventCx::default();
-    for command in [Command::Save, Command::AskAi, Command::Format, Command::Comment] {
+    for command in [
+        Command::Save,
+        Command::AskAi,
+        Command::Format,
+        Command::Comment,
+    ] {
         shell.command(command, &mut cx);
         assert!(!shell.dialog_open(), "{command:?}");
     }
@@ -2472,7 +2605,10 @@ fn f2_on_a_data_tab_renames_its_table() {
     // The tab reads the table by its new name from now on.
     let tab = shell.tab(tab).expect("there");
     let view = tab.reading.view.as_ref().expect("a view");
-    assert_eq!((view.relation.as_str(), tab.title.as_str()), ("sales", "sales"));
+    assert_eq!(
+        (view.relation.as_str(), tab.title.as_str()),
+        ("sales", "sales")
+    );
 }
 
 #[test]
@@ -2484,7 +2620,11 @@ fn new_editors_and_f4_follow_the_tab_in_front() {
     let mut other = ConnectionProfile::new(violet_core::DriverId::new("postgres"), 5432);
     other.name = "Logs".into();
     let logs = other.id;
-    shell.services.profiles.upsert(other, None).expect("it saves");
+    shell
+        .services
+        .profiles
+        .upsert(other, None)
+        .expect("it saves");
     shell.selected = Some(logs);
     let mut cx = EventCx::default();
     shell.command(Command::NewEditor, &mut cx);
@@ -2519,15 +2659,22 @@ fn a_changed_shortcut_works_at_once() {
     let shell = &mut fixture.shell;
     let mut app = Headless::new(1360.0, 860.0);
     app.settle(shell);
-    let keys = crate::ui::shortcuts::parse("Command+F9").expect("a shortcut");
-    app.update(shell, |shell, cx| shell.set_shortcut(Command::ToggleSidebar, Some(keys), cx));
+    let keys = "Command+F9".parse().expect("a shortcut");
+    app.update(shell, |shell, cx| {
+        shell.set_shortcut(Command::ToggleSidebar, Some(keys), cx);
+    });
     let before = shell.settings.sidebar;
     app.press(shell, "cmd-f9");
     assert_ne!(shell.settings.sidebar, before);
-    app.update(shell, |shell, cx| shell.set_shortcut(Command::ToggleSidebar, None, cx));
+    app.update(shell, |shell, cx| {
+        shell.set_shortcut(Command::ToggleSidebar, None, cx);
+    });
     let before = shell.settings.sidebar;
     app.press(shell, "cmd-f9");
-    assert_eq!(shell.settings.sidebar, before, "the old keys are free again");
+    assert_eq!(
+        shell.settings.sidebar, before,
+        "the old keys are free again"
+    );
 }
 
 #[test]
@@ -2545,7 +2692,11 @@ fn a_failed_run_says_all_the_server_does() {
         assert!(tree.find(id).is_some(), "{id}");
     }
     // What the server never read has nothing to fix.
-    run_and_answer(shell, "SELECT x", Err(DbError::new(ErrorKind::Cancelled, "stopped")));
+    run_and_answer(
+        shell,
+        "SELECT x",
+        Err(DbError::new(ErrorKind::Cancelled, "stopped")),
+    );
     assert!(draw(shell).find("fix-with-ai").is_none());
 }
 
@@ -2602,7 +2753,11 @@ fn a_tab_has_the_colour_of_its_connection() {
     assert!(draw(shell).find(strip).is_none());
     let mut profile = shell.profile(id).expect("it");
     profile.color = Some([239, 68, 68]);
-    shell.services.profiles.upsert(profile, None).expect("it saves");
+    shell
+        .services
+        .profiles
+        .upsert(profile, None)
+        .expect("it saves");
     assert!(draw(shell).find(strip).is_some());
 }
 
@@ -2642,7 +2797,10 @@ fn advanced_copy_has_its_keys_in_the_grid() {
     let shell = &mut fixture.shell;
     let tab = browsing(shell, id);
     let mut app = still(shell);
-    shell.grid_state(tab).selection.click((0, 0), higanbana_gpui::components::data::Mode::Replace);
+    shell
+        .grid_state(tab)
+        .selection
+        .click((0, 0), higanbana_gpui::components::data::Mode::Replace);
     app.update(shell, |_, cx| cx.focus(("results", tab as usize)));
     app.press(shell, "cmd-shift-c");
     assert!(shell.dialog_open());
@@ -2701,4 +2859,46 @@ fn the_tab_strip_takes_the_width_it_has() {
     let strip = DocumentTabs::<Shell>::scroll_id("doc-tabs");
     let strip = tree.rect(tree.find(strip).expect("the strip"));
     assert!(strip.size.width > 600.0, "{strip:?}");
+}
+
+/// Off macOS, which draws its own.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn the_bar_at_the_top_is_the_windows_title_bar() {
+    use higanbana_gpui::gfx::{HitKind, HitRegion};
+    use higanbana_gpui::point;
+
+    let mut fixture = fixture();
+    let tree = draw(&mut fixture.shell);
+    let place = |id: &'static str| tree.rect(tree.find(id).expect(id));
+    let close = place("window-close");
+    assert_eq!(
+        (close.origin.x + close.size.width, close.origin.y),
+        (1360.0, 0.0)
+    );
+    assert!(place("window-minimize").origin.x < place("window-maximize").origin.x);
+    assert!(place("window-maximize").origin.x < close.origin.x);
+
+    let mut regions: Vec<HitRegion> = Vec::new();
+    tree.hit_regions(&mut regions);
+    let kind = |at| {
+        (regions.iter().rev())
+            .find(|region| region.rect.contains(at))
+            .map(|region| region.kind)
+    };
+    // The bar moves the window, all but what is in it to be clicked.
+    assert_eq!(kind(point(700.0, 20.0)), Some(HitKind::Caption));
+    assert_eq!(
+        kind(place("window-maximize").center()),
+        Some(HitKind::Maximize)
+    );
+    for id in [
+        "window-minimize",
+        "window-close",
+        "theme",
+        "title-connection",
+    ] {
+        assert_eq!(kind(place(id).center()), Some(HitKind::Client), "{id}");
+    }
+    assert_eq!(kind(point(700.0, 400.0)), None);
 }

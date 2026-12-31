@@ -81,7 +81,7 @@ pub fn refused(output: &QueryOutput) -> bool {
 }
 
 /// The title of the dialog for `op`, what it says, and its button.
-pub fn wording(op: KeyOp) -> (&'static str, &'static str, &'static str) {
+pub const fn wording(op: KeyOp) -> (&'static str, &'static str, &'static str) {
     match op {
         KeyOp::Ttl => (
             "Time to live",

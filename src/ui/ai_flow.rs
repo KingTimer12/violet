@@ -3,6 +3,7 @@
 //! one that failed. The request goes with the connection's schema; what
 //! comes back goes into the editor for review and never runs on its own.
 
+use std::fmt::Write as _;
 use std::ops::Range;
 
 use violet_core::Language;
@@ -110,14 +111,14 @@ pub fn subject(
             // contains (…)`, and no row leaves without the user's say.
             let mut why = error.message.clone();
             if let Some(hint) = &error.hint {
-                why.push_str(&format!("\nHint: {hint}"));
+                let _ = write!(why, "\nHint: {hint}");
             }
             if let Some(code) = &error.code {
-                why.push_str(&format!("\nCode: {code}"));
+                let _ = write!(why, "\nCode: {code}");
             }
             if let Some(position) = error.position {
                 let at = (position as usize).saturating_sub(shift);
-                why.push_str(&format!("\nAt character {at} of the statement."));
+                let _ = write!(why, "\nAt character {at} of the statement.");
             }
             Subject {
                 task: Task::Fix(why),
@@ -139,6 +140,13 @@ pub fn subject(
     Ok(subject)
 }
 
+/// The text after an edit, and the byte range to select in it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Edited {
+    pub text: String,
+    pub selection: Range<usize>,
+}
+
 /// `sql` with the answer in it, selected: over the statement it fixes while
 /// that is unchanged, else in place of the selection or on lines of its own
 /// at the cursor.
@@ -148,7 +156,7 @@ pub fn place_answer(
     target: Option<&(Range<usize>, String)>,
     language: Language,
     answer: &str,
-) -> crate::editing::Edited {
+) -> Edited {
     let mut block = answer.trim().to_owned();
     if let Some((range, original)) = target
         && sql.get(range.clone()) == Some(original.as_str())
@@ -159,7 +167,7 @@ pub fn place_answer(
         if original.trim_end().ends_with(';') && !block.ends_with(';') {
             block.push(';');
         }
-        return crate::editing::Edited {
+        return Edited {
             text: format!("{}{block}{}", &sql[..range.start], &sql[range.end..]),
             selection: range.start..range.start + block.len(),
         };
@@ -180,14 +188,14 @@ pub fn place_answer(
         text.push('\n');
     }
     text.push_str(&sql[range.end..]);
-    crate::editing::Edited {
+    Edited {
         text,
         selection: start..end,
     }
 }
 
 /// What a language is called to a model.
-pub fn language_name(language: Language) -> &'static str {
+pub const fn language_name(language: Language) -> &'static str {
     match language {
         Language::Sql => "SQL",
         Language::Redis => "Redis commands",
@@ -211,7 +219,7 @@ pub fn has_key(provider: Provider) -> bool {
         .is_ok_and(|key| key.is_some_and(|key| !key.is_empty()))
 }
 
-pub fn index(provider: Provider) -> usize {
+pub const fn index(provider: Provider) -> usize {
     match provider {
         Provider::Anthropic => 0,
         Provider::OpenAi => 1,

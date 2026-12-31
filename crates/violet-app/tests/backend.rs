@@ -1,20 +1,22 @@
 //! The backend against a scripted driver: the result cache, paging,
 //! transactions, and providers installed on demand.
 
+#![expect(clippy::expect_used, reason = "helpers of tests fail by panicking")]
+
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use violet_app::{
-    Backend, CachePolicy, DriverRegistry, Event, ExecOptions, Transaction, TxCommand, TxControl,
+    Backend, CachePolicy, DriverRegistry, Event, ExecOptions, Transaction, TxCommand,
 };
 use violet_core::driver::AnsiDialect;
 use violet_core::ports::{ProviderListing, ProviderStore};
 use violet_core::{
     Canceller, Capabilities, ColumnInfo, ColumnMeta, ConnectionProfile, Credentials, DbError,
     DbObject, Dialect, Driver, DriverId, DriverInfo, ErrorKind, ExecLimits, Page, QueryOutput,
-    Result, ResultSet, ServerInfo, Session, SqlDialect,
+    Result, ResultSet, ServerInfo, Session, SqlDialect, TxControl,
 };
 use violet_storage::{MemoryResultCache, MemorySecretStore};
 
@@ -281,7 +283,7 @@ impl Harness {
 
     /// The transaction as reported by the time the last run or command
     /// finished.
-    fn state(&self) -> Transaction {
+    const fn state(&self) -> Transaction {
         self.transaction.get()
     }
 }
@@ -729,7 +731,7 @@ fn drivers_that_are_not_sql_never_get_sql() {
         assert!(page.has_more);
         assert_eq!(output.sets[0].rows.len(), 200);
     }
-    let request = h.backend.count(id, Some("db1".into()), browse.clone());
+    let request = h.backend.count(id, Some("db1".into()), browse);
     let counted =
         h.wait(|event| matches!(event, Event::Counted { request: r, .. } if *r == request));
     assert!(matches!(

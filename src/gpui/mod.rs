@@ -12,16 +12,19 @@ mod connection;
 mod data;
 #[cfg(debug_assertions)]
 mod devtools;
+mod diagram;
 mod edit;
 mod export;
+mod folders;
 mod grid;
 mod health;
 mod history;
-mod folders;
 mod icons;
 mod keys;
 mod keyspace;
 mod lexers;
+mod light;
+mod motion;
 mod plan;
 mod projects;
 mod providers;
@@ -33,11 +36,11 @@ mod run;
 mod scripts;
 mod server;
 mod session;
-mod theme;
 mod tasks;
-mod transactions;
 #[cfg(test)]
 mod tests;
+mod theme;
+mod transactions;
 mod tree;
 mod vault;
 
@@ -50,13 +53,14 @@ use std::time::{Duration, Instant};
 
 use higanbana_gpui::code::CodeEditorState;
 use higanbana_gpui::components::{
-    Button, CodeEditor, DocTab, DocTabsState, DocumentTabs, Component, ComponentSize, ContextMenu, DataGridState, DropdownMenu, IconButton, Input, MenuItem,
-    GridTarget, MenuState, NodeId, NodeStatus, Panel, PanelSize, Selection, Splitter, SplitterState, split_fractions, TabPlacement, Toast, Toaster,
-    Toasts, TreeDrag, TreeState, TreeView, Variant,
+    Button, CodeEditor, Component, ComponentSize, ContextMenu, DataGridState, DocTab, DocTabsState,
+    DocumentTabs, DropdownMenu, GridTarget, IconButton, Input, MenuItem, MenuState, NodeId,
+    NodeStatus, Panel, PanelSize, Selection, Splitter, SplitterState, TabPlacement, Toast,
+    ToastTone, Toaster, Toasts, TreeDrag, TreeState, TreeView, Variant, split_fractions,
 };
-use higanbana_gpui::prelude::*;
 use higanbana_gpui::gfx::WindowIcon;
-use higanbana_gpui::{Decorations, Responder, size};
+use higanbana_gpui::prelude::*;
+use higanbana_gpui::{Decorations, Enter, Responder, size};
 use violet_app::{Event, RequestId};
 use violet_core::{ConnectionId, DbObject, ObjectKind};
 use violet_storage::{AppDirs, SavedScript, ScriptFolder};
@@ -72,6 +76,7 @@ use crate::{Startup, Wake, read_settings, start};
 
 use connection::{ConnectionDialog, PasswordPrompt};
 use grid::ResultGrid;
+use motion::Moves;
 use tasks::{TaskRun, TaskUi};
 use tree::{NodeKey, TreeModel};
 use vault::VaultDialog;
@@ -84,16 +89,18 @@ const INTER: &[u8] = include_bytes!("../../assets/fonts/InterVariable.ttf");
 fn fonts_dir(dirs: &AppDirs) -> PathBuf {
     let folder = dirs.providers_dir().with_file_name("fonts");
     let file = folder.join("InterVariable.ttf");
-    let kept = std::fs::metadata(&file)
-        .is_ok_and(|found| found.len() == INTER.len() as u64);
+    let kept = std::fs::metadata(&file).is_ok_and(|found| found.len() == INTER.len() as u64);
     if !kept
-        && let Err(error) = std::fs::create_dir_all(&folder)
-            .and_then(|()| std::fs::write(&file, INTER))
+        && let Err(error) =
+            std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&file, INTER))
     {
         log::warn!("font: {error}");
     }
     folder
 }
+
+/// Under this width a toolbar shows its menus as icons.
+const NARROW_TOOLBAR: f32 = 900.0;
 
 /// How long the mouse rests on a figure before its card shows.
 const CARD_DELAY: Duration = Duration::from_millis(300);
@@ -118,6 +125,10 @@ pub fn run(
         .fonts_dir(fonts_dir(&dirs))
         .icons(icons::set())
         .labels(higanbana_gpui::Labels::en());
+    #[cfg(debug_assertions)]
+    if devtools::still() {
+        app = app.reduce_motion(true);
+    }
     if settings.theme == ThemeChoice::System {
         app = app.system_theme(theme::light(), theme::dark());
     }
@@ -143,19 +154,16 @@ pub fn run(
     for (title, detail) in errors {
         shell.toasts.push(error_toast(title, detail));
     }
-    let title_bar = Rc::clone(&shell.title_bar);
-    app = app.on_window(move |handle| title_bar.opened(handle, starts_dark));
+    let frame = Rc::clone(&shell.frame);
+    app = app.on_window(move |handle| frame.opened(handle, starts_dark));
     let options = WindowOptions {
         title: "Violet".into(),
         size: size(1360.0, 860.0),
         min_size: Some(size(880.0, 560.0)),
         resizable: true,
-        // The bar at the top holds the window's buttons on macOS.
-        decorations: if cfg!(target_os = "macos") {
-            Decorations::CustomWithButtons
-        } else {
-            Decorations::Native
-        },
+        // The bar at the top is the title bar. macOS keeps its three buttons
+        // over the start of it; elsewhere the bar draws them at its end.
+        decorations: Decorations::CustomWithButtons,
         icon: window_icon(),
         app_id: Some("dev.violet.Violet".into()),
         ..WindowOptions::default()
@@ -164,19 +172,21 @@ pub fn run(
     Ok(())
 }
 
-/// The system's title bar, dark or light as the theme is.
+/// What the system still draws of the window, its border and its menu, dark
+/// or light as the theme is.
 #[derive(Default)]
-struct TitleBar {
+struct Frame {
     window: Cell<Option<usize>>,
     dark: Cell<bool>,
 }
 
-impl TitleBar {
+impl Frame {
     /// The window `handle` opened, before its first frame.
     fn opened(&self, handle: usize, dark: bool) {
         self.window.set(Some(handle));
         self.dark.set(dark);
         violet_window::set_dark_title_bar(handle, dark);
+        violet_window::round_corners(handle);
     }
 
     fn follow(&self, dark: bool) {
@@ -232,6 +242,8 @@ struct Tab {
     /// The round trip as the run ended, when its rows came, and how long
     /// they took to show.
     rtt: Option<Duration>,
+    /// Runs that ended: what each left comes into view once.
+    runs: usize,
     received: Option<Instant>,
     render: Option<Duration>,
     /// The file the script is saved in, and its text there.
@@ -256,6 +268,11 @@ struct Tab {
     hints: crate::ui::hints_flow::Hints,
     /// The step of the flame graph under the mouse.
     flame_hover: Option<Vec<usize>>,
+    /// The tab's diagram: of whole schemas, instead of an editor, or the
+    /// other face of a table's rows, made the first time it shows.
+    diagram: Option<Box<diagram::Diagram>>,
+    /// A table's tab shows its diagram, not its rows.
+    drawing: bool,
 }
 
 impl Tab {
@@ -264,10 +281,7 @@ impl Tab {
             id,
             title,
             connection,
-            editor: lexers::apply(
-                CodeEditorState::with_text(sql),
-                violet_core::Language::Sql,
-            ),
+            editor: lexers::apply(CodeEditorState::with_text(sql), violet_core::Language::Sql),
             language: violet_core::Language::Sql,
             running: None,
             cancelling: None,
@@ -275,6 +289,7 @@ impl Tab {
             origin: (0, String::new()),
             measured: None,
             rtt: None,
+            runs: 0,
             received: None,
             render: None,
             file: None,
@@ -289,7 +304,19 @@ impl Tab {
             diagnostics: crate::diagnostics::Tracker::default(),
             hints: crate::ui::hints_flow::Hints::default(),
             flame_hover: None,
+            diagram: None,
+            drawing: false,
         }
+    }
+
+    /// Whether the tab is an editor, not a table's rows or a diagram.
+    const fn is_editor(&self) -> bool {
+        self.reading.view.is_none() && self.diagram.is_none()
+    }
+
+    /// Whether a diagram is what the tab shows now.
+    const fn shows_diagram(&self) -> bool {
+        self.diagram.is_some() && (self.drawing || self.reading.view.is_none())
     }
 }
 
@@ -396,6 +423,14 @@ pub struct Shell {
     /// Grid changes being written and rows being read to export.
     applying: HashMap<RequestId, edit::Applying>,
     exports: HashMap<RequestId, crate::ui::export_flow::PendingExport>,
+    /// Exports with their rows read, and how many are being written.
+    to_write: Vec<crate::ui::export_flow::Export>,
+    writing: usize,
+    /// The columns being read for a diagram, by request.
+    diagram_requests: HashMap<RequestId, diagram::Asked>,
+    /// The menus over a diagram.
+    diagram_menu: MenuState,
+    diagram_export: MenuState,
     /// The keys followed from a row of a tab's grid.
     reference: Option<reference::Followed>,
     /// The menu of its cells, and the cell it is on.
@@ -420,6 +455,8 @@ pub struct Shell {
     /// A tab was opened: the cursor goes to its editor.
     focus_editor: bool,
     toasts: Toasts,
+    /// The light over the window: whose connection, and how runs go.
+    light: light::Light,
     settings: Settings,
     /// Sidebar | main area.
     split_main: SplitterState,
@@ -437,7 +474,7 @@ pub struct Shell {
     /// The results grid's context menu: the tab and selection it opened on.
     grid_menu: MenuState,
     grid_menu_for: Option<(u64, GridTarget, Selection)>,
-    title_bar: Rc<TitleBar>,
+    frame: Rc<Frame>,
     /// The scene a screenshot was asked of, until it is taken.
     #[cfg(debug_assertions)]
     snapshot: Option<devtools::Snapshot>,
@@ -531,6 +568,11 @@ impl Shell {
             changes: HashMap::new(),
             applying: HashMap::new(),
             exports: HashMap::new(),
+            to_write: Vec::new(),
+            writing: 0,
+            diagram_requests: HashMap::new(),
+            diagram_menu: MenuState::default(),
+            diagram_export: MenuState::default(),
             reference: None,
             reference_menu: MenuState::default(),
             reference_cell: None,
@@ -547,6 +589,7 @@ impl Shell {
             tree_focused: false,
             focus_editor: false,
             toasts: Toasts::new().max_visible(4),
+            light: light::Light::default(),
             settings,
             split_main: SplitterState::default(),
             split_editor: SplitterState::default(),
@@ -557,7 +600,7 @@ impl Shell {
             menu: MenuState::default(),
             grid_menu: MenuState::default(),
             grid_menu_for: None,
-            title_bar: Rc::default(),
+            frame: Rc::default(),
             #[cfg(debug_assertions)]
             snapshot: devtools::Snapshot::from_env(),
             area_menu: MenuState::default(),
@@ -626,7 +669,9 @@ impl Shell {
             }
             self.rebuild_tree();
             self.load_open_nodes();
+            self.follow_diagrams();
             self.schedule_retries(cx);
+            self.write_exports(cx);
         }
         self.poll_agent(cx);
         self.ai_step(cx);
@@ -799,6 +844,10 @@ impl Shell {
                     self.change_done(change, &result);
                     return;
                 }
+                if let Some(asked) = self.diagram_requests.remove(&request) {
+                    self.diagram_columns_read(asked, result);
+                    return;
+                }
                 if self.table_stats_read(request, &result) {
                     return;
                 }
@@ -807,7 +856,7 @@ impl Shell {
                     return;
                 }
                 if let Some(pending) = self.exports.remove(&request) {
-                    self.export_read(&pending, result);
+                    self.export_read(pending, result);
                     return;
                 }
                 if self.awaits_reference(request) {
@@ -831,9 +880,7 @@ impl Shell {
                 pattern,
                 more,
                 result,
-            } => self
-                .explorer
-                .keys_listed(id, schema, pattern, more, result),
+            } => self.explorer.keys_listed(id, schema, pattern, more, result),
             Event::KeysMatching {
                 id,
                 schema,
@@ -981,10 +1028,7 @@ impl Shell {
                 }
             }
             Some(NodeKey::Schema(id, schema)) => {
-                let listed = self
-                    .explorer
-                    .objects
-                    .contains_key(&(id, schema.clone()));
+                let listed = self.explorer.objects.contains_key(&(id, schema.clone()));
                 if !listed {
                     self.load_objects(id, schema);
                 }
@@ -1037,7 +1081,9 @@ impl Shell {
                     self.open_tab(Some(id), "");
                 }
             }
-            Some(NodeKey::Object(id, object)) if browsable(&object) => self.browse(id, &object),
+            Some(NodeKey::Object(id, object)) if browsable(&object) => {
+                self.open_table(id, &object);
+            }
             Some(NodeKey::Object(id, object)) if object.kind == ObjectKind::Function => {
                 self.open_definition(id, &object.schema, &object.name, object.kind);
             }
@@ -1076,7 +1122,7 @@ impl Shell {
         let (Some(session), Some(tab)) = (session, self.tabs.get(self.active)) else {
             return;
         };
-        let follows = tab.reading.view.is_none()
+        let follows = tab.is_editor()
             && tab.running.is_none()
             && !tab.reading.has_changes()
             && tab.connection != Some(session)
@@ -1132,7 +1178,11 @@ impl Shell {
             self.requests.remove(&request);
         }
         self.queued.remove(&tab.id);
-        if self.reference.as_ref().is_some_and(|open| open.tab == tab.id) {
+        if self
+            .reference
+            .as_ref()
+            .is_some_and(|open| open.tab == tab.id)
+        {
             self.reference = None;
         }
         self.doc_tabs.close(tab.id);
@@ -1146,10 +1196,13 @@ impl Shell {
             return;
         };
         let id = tab.id;
-        let picked = tab.grid().and_then(|grid| {
-            let cell = grid.state.selection.focus?;
-            Some(grid.order().cell(cell))
-        });
+        let picked = tab
+            .grid()
+            .filter(|_| !tab.shows_diagram())
+            .and_then(|grid| {
+                let cell = grid.state.selection.focus?;
+                Some(grid.order().cell(cell))
+            });
         if let Some(cell) = picked {
             if tab.can_edit(cell) {
                 self.edit_cell(id, cell);
@@ -1204,8 +1257,12 @@ impl Shell {
     /// strip reorders and selects by itself.
     fn resync_tabs(&mut self) {
         let order = &self.doc_tabs.order;
-        self.tabs
-            .sort_by_key(|tab| order.iter().position(|id| *id == tab.id).unwrap_or(usize::MAX));
+        self.tabs.sort_by_key(|tab| {
+            order
+                .iter()
+                .position(|id| *id == tab.id)
+                .unwrap_or(usize::MAX)
+        });
         self.active = self
             .doc_tabs
             .active
@@ -1235,7 +1292,7 @@ impl Shell {
         .icon_color(|id| {
             model
                 .tint(id, &theme)
-                .or_else(|| self.tree_state.is_selected(id).then_some(theme.primary))
+                .or_else(|| self.tree_state.is_selected(id).then_some(theme.link))
         })
         .label_weight(|id| model.weight(id))
         .status(|id| model.status(id))
@@ -1277,8 +1334,8 @@ impl Shell {
         })
         .on_toggle(|shell: &mut Self, node, open, _| shell.tree_toggled(node, open))
         .on_activate(|shell: &mut Self, node, _| shell.tree_activated(node))
-        .on_retry(|shell: &mut Self, node, _| {
-            match shell.tree.key(node).cloned() {
+        .on_retry(
+            |shell: &mut Self, node, _| match shell.tree.key(node).cloned() {
                 Some(NodeKey::Connection(id)) => shell.retry_connection(id),
                 Some(NodeKey::Database(parent, name, session)) => match session {
                     Some(id) if shell.link(id).is_online() => shell.refresh_connection(id),
@@ -1304,8 +1361,8 @@ impl Shell {
                     shell.rebuild_tree();
                 }
                 _ => {}
-            }
-        })
+            },
+        )
         .on_select(|shell: &mut Self, selected, _| {
             let key = selected.first().and_then(|node| shell.tree.key(*node));
             if let Some(id) = key.and_then(NodeKey::connection) {
@@ -1338,8 +1395,10 @@ impl Shell {
             &mut shell.area_menu
         })
         .items([
-            MenuItem::action("New connection", |shell: &mut Self, _| shell.new_connection())
-                .icon("plus"),
+            MenuItem::action("New connection", |shell: &mut Self, _| {
+                shell.new_connection();
+            })
+            .icon("plus"),
             MenuItem::action("New folder…", |shell: &mut Self, _| {
                 shell.ask_connection_folder("");
             })
@@ -1348,6 +1407,8 @@ impl Shell {
         .render(cx);
 
         div()
+            .id("sidebar-in")
+            .enter(Enter::from(-14.0, 0.0), motion::REVEAL)
             .size_full()
             .flex_col()
             .bg(theme.sidebar)
@@ -1361,10 +1422,10 @@ impl Shell {
                     .items_center()
                     .justify_between()
                     .child(
-                        text("CONNECTIONS")
-                            .text_size(10.5)
+                        text("Connections")
+                            .text_size(12.5)
                             .font_weight(600)
-                            .text_color(theme::dim(&theme)),
+                            .text_color(theme.foreground),
                     )
                     .child(
                         div()
@@ -1378,22 +1439,18 @@ impl Shell {
                                     |shell, _| shell.open_vault(),
                                 )
                             }))
-                            .child(
-                                self.act(
-                                    cx,
-                                    ("new-folder", "folder", "New folder"),
-                                    false,
-                                    |shell, _| shell.ask_connection_folder(""),
-                                ),
-                            )
-                            .child(
-                                self.act(
-                                    cx,
-                                    ("new-connection", "plus", "New connection"),
-                                    false,
-                                    |shell, _| shell.new_connection(),
-                                ),
-                            ),
+                            .child(self.act(
+                                cx,
+                                ("new-folder", "folder", "New folder"),
+                                false,
+                                |shell, _| shell.ask_connection_folder(""),
+                            ))
+                            .child(self.act(
+                                cx,
+                                ("new-connection", "plus", "New connection"),
+                                false,
+                                |shell, _| shell.new_connection(),
+                            )),
                     ),
             )
             .child(
@@ -1471,20 +1528,26 @@ impl Shell {
             .icon("terminal")
         };
         let copy = |label: &'static str, value: String| {
-            MenuItem::action(label, move |shell: &mut Self, cx| shell.copy_text(&value, cx))
-                .icon("copy")
+            MenuItem::action(label, move |shell: &mut Self, cx| {
+                shell.copy_text(&value, cx);
+            })
+            .icon("copy")
         };
         let redis = self.language(id) == violet_core::Language::Redis;
+        let sql = self.language(id) == violet_core::Language::Sql;
+        let database_diagram = || {
+            MenuItem::action("ER diagram", move |shell: &mut Self, _| {
+                shell.open_database_diagram(id);
+            })
+            .icon("workflow")
+        };
         // Backup and restore, on all of the connection or on `objects`; a
         // Redis restore runs on the server's side, not over a connection.
         let archive = move |backup: &'static str, objects: Vec<violet_core::ObjectRef>| {
             let mut items = vec![
                 MenuItem::separator(),
-                MenuItem::action(backup, {
-                    let objects = objects.clone();
-                    move |shell: &mut Self, _| {
-                        shell.open_task(id, violet_core::TaskKind::Backup, objects.clone());
-                    }
+                MenuItem::action(backup, move |shell: &mut Self, _| {
+                    shell.open_task(id, violet_core::TaskKind::Backup, objects.clone());
                 })
                 .icon("archive"),
             ];
@@ -1576,6 +1639,9 @@ impl Shell {
                         .icon("funnel"),
                     );
                 }
+                if sql {
+                    items.insert(at, database_diagram());
+                }
                 items.extend(archive("Backup…", Vec::new()));
                 items.extend(manage());
                 items
@@ -1589,6 +1655,9 @@ impl Shell {
                         })
                         .icon("refresh-cw"),
                     ];
+                    if sql {
+                        items.push(database_diagram());
+                    }
                     // Its own database closes with the connection.
                     if id != parent {
                         items.push(
@@ -1742,16 +1811,16 @@ impl Shell {
                     String::new()
                 };
                 let mut items = vec![
-                new_editor(start),
-                MenuItem::action("Refresh", {
-                    let schema = schema.clone();
-                    move |shell: &mut Self, _| {
-                        shell.refresh_schema(id, &schema);
-                    }
-                })
-                .icon("refresh-cw"),
-                MenuItem::separator(),
-            ];
+                    new_editor(start),
+                    MenuItem::action("Refresh", {
+                        let schema = schema.clone();
+                        move |shell: &mut Self, _| {
+                            shell.refresh_schema(id, &schema);
+                        }
+                    })
+                    .icon("refresh-cw"),
+                    MenuItem::separator(),
+                ];
                 if postgres {
                     let schema = schema.clone();
                     items.push(renaming(
@@ -1761,13 +1830,21 @@ impl Shell {
                         .icon("pencil"),
                     ));
                 }
+                if sql {
+                    let schema = schema.clone();
+                    items.insert(
+                        1,
+                        MenuItem::action("ER diagram", move |shell: &mut Self, _| {
+                            shell.open_diagram(id, vec![schema.clone()]);
+                        })
+                        .icon("workflow"),
+                    );
+                }
                 items.push(copy("Copy name", schema));
                 items.extend(archive("Backup schema…", vec![target]));
                 items
             }
-            NodeKey::ConnectionFolder(_)
-            | NodeKey::Group(..)
-            | NodeKey::Nothing(..) => Vec::new(),
+            NodeKey::ConnectionFolder(_) | NodeKey::Group(..) | NodeKey::Nothing(..) => Vec::new(),
             NodeKey::Column(.., column) => vec![copy("Copy name", column.name)],
             NodeKey::Object(_, object) => {
                 let mut items = Vec::new();
@@ -1784,6 +1861,15 @@ impl Shell {
                         self.quoted(id, &object.schema),
                         self.quoted(id, &object.name)
                     )));
+                }
+                if sql && diagram::drawn(object.kind) {
+                    let target = object.clone();
+                    items.push(
+                        MenuItem::action("ER diagram", move |shell: &mut Self, _| {
+                            shell.open_table_diagram(id, &target.schema, &target.name);
+                        })
+                        .icon("workflow"),
+                    );
                 }
                 if matches!(
                     object.kind,
@@ -1837,7 +1923,7 @@ impl Shell {
                         "Backup table…",
                         vec![violet_core::ObjectRef {
                             schema: object.schema.clone(),
-                            name: Some(object.name.clone()),
+                            name: Some(object.name),
                         }],
                     ));
                 }
@@ -1848,10 +1934,7 @@ impl Shell {
 
     fn tab_strip(&self, cx: &mut RenderCx<'_, Self>) -> Element<Self> {
         let theme = cx.theme().clone();
-        let tag = |id: ConnectionId| {
-            let [r, g, b] = self.profile(id)?.color?;
-            Some(higanbana_gpui::rgb(u32::from_be_bytes([0, r, g, b])))
-        };
+        let tag = |id: ConnectionId| self.profile(id)?.color.map(theme::tag);
         let tabs = DocumentTabs::new("doc-tabs", &self.doc_tabs, |shell: &mut Self| {
             &mut shell.doc_tabs
         })
@@ -1860,6 +1943,7 @@ impl Shell {
                 .icon(match &tab.reading.view {
                     Some(view) if view.subtype.is_some() => "key",
                     Some(_) => "table",
+                    None if tab.diagram.is_some() => "workflow",
                     None => "file-code",
                 })
                 .loading(tab.running.is_some() || self.queued.contains_key(&tab.id))
@@ -1868,9 +1952,7 @@ impl Shell {
         }))
         .menu_items(|id| self.tab_menu_items(id))
         .on_select(|shell: &mut Self, _, _| shell.resync_tabs())
-        .on_close(|shell: &mut Self, id, _| {
-            shell.ask_close(id)
-        })
+        .on_close(|shell: &mut Self, id, _| shell.ask_close(id))
         .on_close_many(|shell: &mut Self, ids, _| shell.ask_close_all(ids))
         .on_reorder(|shell: &mut Self, _, _, _| shell.resync_tabs())
         .on_rename(|shell: &mut Self, id, name, _| {
@@ -1908,10 +1990,11 @@ impl Shell {
                 div()
                     .id("new-tab")
                     .size(28.0)
-                    .rounded(6.0)
+                    .rounded(theme.radius)
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
+                    .softly()
                     .hover({
                         let c = theme.list_hover;
                         move |s| s.bg(c)
@@ -1925,6 +2008,7 @@ impl Shell {
     }
 
     fn toolbar(&self, cx: &mut RenderCx<'_, Self>, tab: &Tab) -> Element<Self> {
+        let theme = cx.theme().clone();
         let running = tab.running.is_some() || self.queued.contains_key(&tab.id);
         let run = Button::new("run", if running { "Running…" } else { "Run" })
             .icon(icon("play"))
@@ -1942,7 +2026,7 @@ impl Shell {
             run,
         );
         let script = Button::new("run-script", "Run script")
-            .variant(Variant::Outline)
+            .variant(Variant::Ghost)
             .disabled(running)
             .on_click(|shell: &mut Self, _, cx| {
                 shell.run_active(RunScope::Script);
@@ -1960,10 +2044,7 @@ impl Shell {
             (
                 "format-sql",
                 "braces",
-                hint(
-                    "Format the selection, or the whole script",
-                    Command::Format,
-                ),
+                hint("Format the selection, or the whole script", Command::Format),
             ),
             false,
             |shell, cx| shell.command(Command::Format, cx),
@@ -1982,9 +2063,14 @@ impl Shell {
             false,
             |shell, cx| shell.command(Command::Find, cx),
         );
-        let explain = self.explain_button(cx, tab, running);
-        let ask = self.ai_button(cx, tab);
-        let file = self.script_button(cx, tab);
+        // Names give way to icons when the agent or a narrow window leaves
+        // little room: the connection has to stay in sight.
+        let narrow = cx
+            .bounds("toolbar")
+            .is_some_and(|bounds| bounds.size.width < NARROW_TOOLBAR);
+        let explain = self.explain_button(cx, tab, running, narrow);
+        let ask = self.ai_button(cx, tab, narrow);
+        let file = self.script_button(cx, tab, narrow);
         let picker = self.connection_picker(cx, tab);
         let history = IconButton::new("open-history", "clock")
             .size(ComponentSize::Sm)
@@ -2001,30 +2087,42 @@ impl Shell {
             .render(cx);
         let stop = running.then(|| {
             let id = tab.id;
-            let stop = IconButton::new("cancel-run", "stop").on_click(
-                move |shell: &mut Self, _, cx| {
+            let stop =
+                IconButton::new("cancel-run", "stop").on_click(move |shell: &mut Self, _, cx| {
                     shell.cancel_run(id);
                     cx.notify();
-                },
-            );
-            self.tipped(stop, "cancel-run", hint("Cancel", Command::Cancel))
-                .render(cx)
+                });
+            let stop = self
+                .tipped(stop, "cancel-run", hint("Cancel", Command::Cancel))
+                .render(cx);
+            div()
+                .rounded(theme.radius)
+                .bg(theme.destructive.alpha(0.14))
+                .text_color(theme.destructive)
+                .child(stop)
+                .appear("cancel-run-in")
         });
+        let transaction = self.transaction_controls(cx, tab);
+        let split = (!transaction.is_empty()).then(|| chrome::rule(&theme));
         div()
-            .h(44.0)
+            .id("toolbar")
+            .track_bounds()
+            .h(46.0)
             .px(12.0)
-            .gap(10.0)
+            .gap(6.0)
             .items_center()
             .flex_shrink_0()
             .child(run)
+            .children(stop)
             .child(script)
             .child(explain)
-            .children(self.transaction_controls(cx, tab))
-            .child(format)
+            .child(chrome::rule(&theme))
             .child(ask)
+            .child(format)
             .child(find)
             .child(file)
-            .children(stop)
+            .children(split)
+            .children(transaction)
             .child(div().flex_1())
             .child(history)
             .child(picker)
@@ -2037,20 +2135,15 @@ impl Shell {
         cx: &mut RenderCx<'_, Self>,
         tab: &Tab,
         running: bool,
+        narrow: bool,
     ) -> Element<Self> {
         let theme = cx.theme().clone();
         let connection = tab.connection.or(self.selected);
         let language = connection.map_or(violet_core::Language::Sql, |id| self.language(id));
         let redis = language == violet_core::Language::Redis;
-        let trigger = div()
-            .h(32.0)
-            .px(12.0)
-            .gap(6.0)
-            .items_center()
-            .rounded(theme.radius)
-            .border(1.0, theme.border)
-            .child(icon("zap").size(14.0))
-            .child(text(if redis { "Analyze" } else { "Explain" }));
+        let label = if redis { "Analyze" } else { "Explain" };
+        let label = (!narrow).then_some(label);
+        let trigger = chrome::tool(&theme, "explain-trigger", "zap", label);
         if running {
             return trigger.opacity(0.5).disabled(true);
         }
@@ -2064,7 +2157,11 @@ impl Shell {
             }
         };
         let mut items = vec![item(
-            if redis { "Profile the key" } else { "Explain plan" },
+            if redis {
+                "Profile the key"
+            } else {
+                "Explain plan"
+            },
             Command::Explain,
             RunScope::Explain,
         )];
@@ -2133,17 +2230,19 @@ impl View for Shell {
         self.watch_pings(cx);
         self.confirm_update();
         self.follow_history(cx);
+        self.follow_light(cx.now());
         #[cfg(debug_assertions)]
         self.start_snapshot(cx);
         if let Some(editor) = self.editor_to_focus() {
             cx.request_focus(editor);
         }
         let theme = cx.theme().clone();
-        self.title_bar.follow(theme.dark);
+        self.frame.follow(theme.dark);
         let active = self.active.min(self.tabs.len().saturating_sub(1));
         let syntax = theme::syntax(&theme);
 
         let editor_area = match self.tabs.get(active) {
+            Some(tab) if tab.shows_diagram() => self.diagram_area(cx, tab),
             Some(tab) if tab.reading.view.is_some() => self.data_area(cx, tab),
             Some(tab) => {
                 let id = tab.id;
@@ -2156,6 +2255,8 @@ impl View for Shell {
                 .font_size(13.0)
                 .gutter(true)
                 .wrap(true)
+                // The caret and its line say where the keyboard is.
+                .bordered(false)
                 .completion_triggers(assist::triggers(self.tab_language(tab)))
                 .completion_mut(move |shell: &mut Self, request| shell.complete(id, request))
                 .hover(move |shell: &Self, text, at| shell.hover(id, text, at))
@@ -2207,37 +2308,39 @@ impl View for Shell {
             .size_full()
             .flex_col()
             .min_w(0.0)
-            .child(self.tab_strip(cx))
+            // With nothing open the page has the window to itself.
+            .children((!self.tabs.is_empty()).then(|| self.tab_strip(cx)))
             .child(editor_area);
         let split = if self.settings.sidebar {
             let sidebar = self.sidebar(cx);
             Splitter::horizontal("split-main", &self.split_main, |shell: &mut Self| {
-            &mut shell.split_main
-        })
-        .panel(
-            Panel::new(sidebar)
-                .size(PanelSize::Px(
-                    self.settings.sidebar_width.clamp(160.0, 520.0),
-                ))
-                .min(160.0)
-                .max(520.0)
-                .collapsible(),
-        )
-        .panel(Panel::new(main).flex().min(360.0))
-        .on_resize_end(|shell: &mut Self, sizes, _| {
-            let Some(&width) = sizes.first() else {
-                return;
-            };
-            if width >= 160.0 {
-                shell.settings.sidebar_width = width;
-            } else {
-                // Dragged shut: the toggle brings it back as it was.
-                shell.settings.sidebar = false;
-                shell.split_main = SplitterState::default();
-            }
-            shell.save_settings();
-        })
-        .render(cx)
+                &mut shell.split_main
+            })
+            .line_color(theme.sidebar_border)
+            .panel(
+                Panel::new(sidebar)
+                    .size(PanelSize::Px(
+                        self.settings.sidebar_width.clamp(160.0, 520.0),
+                    ))
+                    .min(160.0)
+                    .max(520.0)
+                    .collapsible(),
+            )
+            .panel(Panel::new(main).flex().min(360.0))
+            .on_resize_end(|shell: &mut Self, sizes, _| {
+                let Some(&width) = sizes.first() else {
+                    return;
+                };
+                if width >= 160.0 {
+                    shell.settings.sidebar_width = width;
+                } else {
+                    // Dragged shut: the toggle brings it back as it was.
+                    shell.settings.sidebar = false;
+                    shell.split_main = SplitterState::default();
+                }
+                shell.save_settings();
+            })
+            .render(cx)
         } else {
             main
         };
@@ -2246,12 +2349,17 @@ impl View for Shell {
             Splitter::horizontal("split-agent", &self.split_agent, |shell: &mut Self| {
                 &mut shell.split_agent
             })
+            .line_color(theme.sidebar_border)
             .panel(Panel::new(split).flex().min(520.0))
             .panel(
-                Panel::new(agent)
-                    .size(PanelSize::Px(380.0))
-                    .min(280.0)
-                    .max(640.0),
+                Panel::new(
+                    agent
+                        .id("agent-in")
+                        .enter(Enter::from(24.0, 0.0), motion::REVEAL),
+                )
+                .size(PanelSize::Px(380.0))
+                .min(280.0)
+                .max(640.0),
             )
             .render(cx)
         } else {
@@ -2325,7 +2433,7 @@ impl Shell {
 }
 
 /// Whether double clicking an object opens its rows.
-fn browsable(object: &DbObject) -> bool {
+const fn browsable(object: &DbObject) -> bool {
     !matches!(object.kind, ObjectKind::Function | ObjectKind::Sequence)
 }
 

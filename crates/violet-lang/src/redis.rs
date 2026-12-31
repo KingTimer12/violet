@@ -2,8 +2,9 @@
 //! split on blanks, `"..."` with escapes (`\n`, `\t`, `\xHH`, `\"`) and
 //! `'...'` taken literally. Lines starting with `#` or `//` are comments.
 //!
-//! Valkey, KeyDB, Dragonfly and Garnet speak the same language.
+//! Valkey, `KeyDB`, Dragonfly and Garnet speak the same language.
 
+use std::fmt::Write as _;
 use std::ops::Range;
 
 /// What a run of text is, for colouring.
@@ -452,7 +453,7 @@ pub fn command<S: AsRef<str>>(words: &[S]) -> Option<&'static Command> {
         .map(|at| &COMMANDS[at])
 }
 
-fn is_blank(b: u8) -> bool {
+const fn is_blank(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\r')
 }
 
@@ -463,7 +464,7 @@ fn is_comment(line: &str) -> bool {
 
 /// The end of a quoted word that starts at `at` with `quote`: past the
 /// closing quote, or the end of the line when there is none.
-fn quoted_end(bytes: &[u8], mut at: usize, quote: u8) -> usize {
+const fn quoted_end(bytes: &[u8], mut at: usize, quote: u8) -> usize {
     at += 1;
     while at < bytes.len() && bytes[at] != b'\n' {
         if quote == b'"' && bytes[at] == b'\\' && at + 1 < bytes.len() && bytes[at + 1] != b'\n' {
@@ -732,7 +733,9 @@ pub fn quote(arg: &[u8]) -> String {
                 '\n' => out.push_str("\\n"),
                 '\r' => out.push_str("\\r"),
                 '\t' => out.push_str("\\t"),
-                c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
+                c if c.is_control() => {
+                    let _ = write!(out, "\\x{:02x}", c as u32);
+                }
                 c => out.push(c),
             }
         }
@@ -742,7 +745,9 @@ pub fn quote(arg: &[u8]) -> String {
                 b'"' => out.push_str("\\\""),
                 b'\\' => out.push_str("\\\\"),
                 b if b.is_ascii_graphic() || b == b' ' => out.push(b as char),
-                b => out.push_str(&format!("\\x{b:02x}")),
+                b => {
+                    let _ = write!(out, "\\x{b:02x}");
+                }
             }
         }
     }
@@ -967,7 +972,7 @@ pub fn redact_secrets(source: &str) -> String {
     out
 }
 
-/// Key types Violet shows, as `TYPE` names them (and RedisJSON's
+/// Key types Violet shows, as `TYPE` names them (and `RedisJSON`'s
 /// `ReJSON-RL` as `json`).
 pub const TYPES: &[&str] = &["string", "hash", "list", "set", "zset", "stream", "json"];
 

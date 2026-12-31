@@ -222,7 +222,7 @@ impl Shell {
             .gap(6.0)
             .items_center()
             .child(text("Agent").font_bold())
-            .child(div().size(7.0).rounded(3.5).bg(dot))
+            .child(super::chrome::lamp("agent-lamp", dot, busy))
             .child(
                 div()
                     .flex_1()
@@ -231,7 +231,11 @@ impl Shell {
             .child(self.tip(
                 cx,
                 "agent-power-tip",
-                if running { "Stop the agent" } else { "Start the agent" },
+                if running {
+                    "Stop the agent"
+                } else {
+                    "Start the agent"
+                },
                 power,
             ))
             .child(self.tip(cx, "agent-new-tip", "New conversation", fresh))
@@ -344,7 +348,7 @@ impl Shell {
                 for (step, status) in steps {
                     let (mark, color) = match status.as_str() {
                         "completed" => ("✓", theme.success),
-                        "in_progress" => ("›", theme.primary),
+                        "in_progress" => ("›", theme.link),
                         _ => ("·", theme.muted_foreground),
                     };
                     plan = plan.child(

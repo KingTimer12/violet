@@ -86,7 +86,7 @@ static HANDED_OFF: AtomicBool = AtomicBool::new(false);
 /// Whether an update was handed to the helper, which waits for Violet to
 /// exit before installing it.
 pub fn handed_off() -> bool {
-    HANDED_OFF.load(Ordering::SeqCst)
+    HANDED_OFF.load(Ordering::Acquire)
 }
 
 /// The update worker and what it found.
@@ -199,7 +199,7 @@ impl Updates {
                 match handed {
                     Ok(()) => {
                         log::info!("updates: the helper has Violet {version}; quitting");
-                        HANDED_OFF.store(true, Ordering::SeqCst);
+                        HANDED_OFF.store(true, Ordering::Release);
                         shared.quit = true;
                     }
                     Err(error) => {
@@ -285,7 +285,7 @@ fn cycle(updater: &Updater, shared: &Mutex<Shared>, repaint: &dyn Fn()) -> bool 
         log::info!("updates: this copy cannot update itself: {reason}");
         set(Status::Manual {
             version: release.version.clone(),
-            url: release.url.clone(),
+            url: release.url,
             reason: manual_reason(&reason),
         });
         return false;
@@ -312,7 +312,7 @@ fn cycle(updater: &Updater, shared: &Mutex<Shared>, repaint: &dyn Fn()) -> bool 
         Ok(prepared) => {
             let mut shared = lock(shared);
             shared.status = Status::Ready {
-                version: release.version.clone(),
+                version: release.version,
             };
             shared.prepared = Some(prepared);
             drop(shared);
@@ -323,7 +323,7 @@ fn cycle(updater: &Updater, shared: &Mutex<Shared>, repaint: &dyn Fn()) -> bool 
             log::warn!("updates: could not download {}: {error:#}", release.version);
             set(Status::Failed {
                 version: release.version.clone(),
-                url: release.url.clone(),
+                url: release.url,
                 error: format!("{error:#}"),
             });
             false

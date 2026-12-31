@@ -5,9 +5,9 @@
 use violet_core::{ConnectionId, Dialect as _, Language, SqlDialect};
 
 use super::state::{ConnectionCatalog, Explorer, Link, Loadable};
+use crate::completion::KeywordCase;
 use crate::completion::{self, Catalog, Completion};
 use crate::dialect::Family;
-use crate::settings::KeywordCase;
 
 /// What completion knows about the editor's connection.
 pub struct Assist<'a> {

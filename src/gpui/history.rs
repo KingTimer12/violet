@@ -1,12 +1,13 @@
 //! The query history: every query run from an editor and every grid change
 //! written, searchable, to run again or bring back into an editor.
 
+use std::fmt::Write as _;
 use std::time::{Duration, SystemTime};
 
 use higanbana_gpui::code::CodeEditorState;
 use higanbana_gpui::components::{
-    Button, CodeEditor, Component, ComponentSize, Dialog, DialogSize, Input, SegmentedControl, Variant,
-    VirtualList,
+    Button, CodeEditor, Component, ComponentSize, Dialog, DialogSize, Input, SegmentedControl,
+    Variant, VirtualList,
 };
 use higanbana_gpui::element::CODE_FONT;
 use higanbana_gpui::prelude::*;
@@ -14,6 +15,7 @@ use higanbana_gpui::scroll;
 use violet_core::ports::HistoryEntry;
 use violet_core::{ConnectionId, DbError, Language, QueryOutput};
 
+use super::motion::Moves;
 use super::{Shell, error_toast, theme};
 use crate::compare::RunStats;
 use crate::ui::HISTORY_SIZE;
@@ -120,9 +122,7 @@ impl Shell {
     pub(super) fn history_shown(&self) -> Vec<usize> {
         let dialog = &self.history_dialog;
         let needle = dialog.search.text().trim().to_lowercase();
-        let only = self
-            .history_connection()
-            .filter(|_| dialog.this_connection);
+        let only = self.history_connection().filter(|_| dialog.this_connection);
         (0..self.history.len())
             .rev()
             .filter(|&index| {
@@ -139,7 +139,7 @@ impl Shell {
     fn has_editor(&self) -> bool {
         self.tabs
             .get(self.active)
-            .is_some_and(|tab| tab.reading.view.is_none())
+            .is_some_and(super::Tab::is_editor)
     }
 
     /// Puts the picked query in the active editor, or in a new one.
@@ -369,8 +369,13 @@ impl Shell {
             .initial_focus("history-search")
             .title("Query history")
             .description(format!(
-                "{} queries, kept on this machine only. Enter uses the one selected.",
-                thousands(self.history.len())
+                "{} {}, kept on this machine only. Enter uses the one selected.",
+                thousands(self.history.len()),
+                if self.history.len() == 1 {
+                    "query"
+                } else {
+                    "queries"
+                }
             ))
             .child(scroll("history-body").max_h(620.0).child(body))
             .footer(buttons)
@@ -395,11 +400,12 @@ impl Shell {
             format_duration(Duration::from_millis(entry.elapsed_ms))
         );
         if let (None, Some(rows)) = (&entry.error, entry.rows) {
-            meta.push_str(&format!(
+            let _ = write!(
+                meta,
                 "  ·  {} {}",
-                thousands(usize::try_from(rows).unwrap_or(usize::MAX)),
+                thousands(rows),
                 if rows == 1 { "row" } else { "rows" }
-            ));
+            );
         }
         // Only the start fits a line.
         let line: String = entry
@@ -424,8 +430,9 @@ impl Shell {
             .flex_col()
             .justify_center()
             .gap(3.0)
-            .rounded(7.0)
+            .rounded(theme.radius)
             .cursor_pointer()
+            .softly()
             .on_click(move |shell: &mut Self, _, cx| {
                 shell.history_dialog.selected = Some(index);
                 cx.notify();
@@ -504,7 +511,7 @@ fn runs(stats: &RunStats, theme: &higanbana_gpui::Theme) -> Element<Shell> {
         stats.worst().unwrap_or(0)
     );
     if stats.failed > 0 {
-        line.push_str(&format!(" · {} failed", stats.failed));
+        let _ = write!(line, " · {} failed", stats.failed);
     }
     let change = stats.change().map(|change| {
         let (color, word) = if change > 0.1 {
@@ -523,12 +530,14 @@ fn runs(stats: &RunStats, theme: &higanbana_gpui::Theme) -> Element<Shell> {
     // One bar per run, the latest twenty, as tall as their time.
     let shown = &stats.times[stats.times.len().saturating_sub(20)..];
     let top = shown.iter().max().copied().unwrap_or(1).max(1) as f32;
-    let bars = shown.iter().map(|ms| {
+    let latest = shown.len().saturating_sub(1);
+    let bars = shown.iter().enumerate().map(|(index, ms)| {
         div()
             .w(6.0)
             .h((24.0 * *ms as f32 / top).max(2.0))
-            .rounded(1.0)
-            .bg(theme.primary)
+            .rounded(2.0)
+            // The run just picked out from the ones before it.
+            .bg(theme.link.alpha(if index == latest { 1.0 } else { 0.4 }))
     });
     div()
         .flex_col()

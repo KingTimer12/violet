@@ -9,6 +9,7 @@ use higanbana_gpui::element::CODE_FONT;
 use higanbana_gpui::prelude::*;
 use violet_core::TaskKind;
 
+use super::super::motion::{self, Moves};
 use super::super::{ComponentSize, Shell, Variant};
 use super::TaskRun;
 use crate::ui::tasks::{Severity, bytes, finished, reveal, severity, stopped};
@@ -130,17 +131,20 @@ impl Shell {
                 shell.copy_text(&lines.join("\n"), cx);
             },
         );
-        let close = Button::new("task-log-close", if run.running() { "Close" } else { "Done" })
-            .variant(if run.running() {
-                Variant::Ghost
-            } else {
-                Variant::Default
-            })
-            .on_click(|shell: &mut Self, _, cx| {
-                shell.task_log = None;
-                cx.notify();
-            })
-            .render(cx);
+        let close = Button::new(
+            "task-log-close",
+            if run.running() { "Close" } else { "Done" },
+        )
+        .variant(if run.running() {
+            Variant::Ghost
+        } else {
+            Variant::Default
+        })
+        .on_click(|shell: &mut Self, _, cx| {
+            shell.task_log = None;
+            cx.notify();
+        })
+        .render(cx);
         let mut footer = div().gap(8.0);
         if run.running() {
             let stop = Button::new("task-log-stop", "Stop")
@@ -180,10 +184,7 @@ impl Shell {
     }
 
     /// The running and finished tasks, at the foot of the sidebar.
-    pub(in crate::gpui) fn task_panel(
-        &self,
-        cx: &mut RenderCx<'_, Self>,
-    ) -> Option<Element<Self>> {
+    pub(in crate::gpui) fn task_panel(&self, cx: &mut RenderCx<'_, Self>) -> Option<Element<Self>> {
         if self.runs.is_empty() {
             return None;
         }
@@ -223,9 +224,9 @@ impl Shell {
                         .format(format_duration)
                         .size(11.0)
                         .render(cx);
-                    let size = run.size.map(|size| {
-                        note(format!("· {}", bytes(size)), theme.muted_foreground)
-                    });
+                    let size = run
+                        .size
+                        .map(|size| note(format!("· {}", bytes(size)), theme.muted_foreground));
                     (div().gap(4.0).child(timer).children(size), None)
                 }
                 Some(Ok(summary)) => {
@@ -254,9 +255,16 @@ impl Shell {
                 .flex_col()
                 .gap(4.0)
                 .p(8.0)
-                .rounded(6.0)
+                .rounded(theme.radius)
+                .border(1.0, theme.border)
                 .bg(theme.card)
                 .cursor_pointer()
+                .enter(higanbana_gpui::Enter::from(0.0, 8.0), motion::REVEAL)
+                .hover({
+                    let over = theme.list_hover;
+                    move |style| style.bg(over)
+                })
+                .softly()
                 .on_click(move |shell: &mut Self, _, cx| {
                     shell.task_log = Some(id);
                     cx.notify();

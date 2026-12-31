@@ -47,7 +47,7 @@ pub struct ScriptPrompt {
 }
 
 impl ScriptPrompt {
-    pub fn is_open(&self) -> bool {
+    pub const fn is_open(&self) -> bool {
         self.ask.is_some()
     }
 }
@@ -257,12 +257,7 @@ impl Shell {
         }
     }
 
-    fn ask_folder(
-        &mut self,
-        connection: ConnectionId,
-        database: String,
-        parent: String,
-    ) {
+    fn ask_folder(&mut self, connection: ConnectionId, database: String, parent: String) {
         self.script_prompt = ScriptPrompt {
             ask: Some(Ask::Folder {
                 connection,
@@ -457,7 +452,7 @@ impl Shell {
             return;
         }
         let Some(file) = &mut tab.file else {
-            tab.title = name.to_owned();
+            name.clone_into(&mut tab.title);
             return;
         };
         match script_flow::rename_file(&self.services.scripts, &file.path, name) {
@@ -624,7 +619,10 @@ impl Shell {
                 self.reload_scripts();
                 for folder in open {
                     let moved = format!("{to}{}", &folder[from.folder.len()..]);
-                    self.expand(self.tree.scripts_node(from.connection, &from.database, &moved));
+                    self.expand(
+                        self.tree
+                            .scripts_node(from.connection, &from.database, &moved),
+                    );
                 }
             }
             Err(error) => self.fail("Could not move the folder", error.to_string()),
@@ -680,7 +678,7 @@ impl Shell {
                         .icon("file-code"),
                     MenuItem::submenu("Move to folder", folders).icon("folder"),
                     action("History…", |shell, path, _| {
-                        shell.open_revisions(path.clone())
+                        shell.open_revisions(path.clone());
                     })
                     .icon("scroll-text"),
                     MenuItem::separator(),
@@ -699,18 +697,20 @@ impl Shell {
     // ---- view ---------------------------------------------------------
 
     /// The toolbar's menu for the script's file.
-    pub(super) fn script_button(&self, cx: &mut RenderCx<'_, Self>, tab: &Tab) -> Element<Self> {
+    pub(super) fn script_button(
+        &self,
+        cx: &mut RenderCx<'_, Self>,
+        tab: &Tab,
+        narrow: bool,
+    ) -> Element<Self> {
         let theme = cx.theme().clone();
         let id = tab.id;
-        let trigger = div()
-            .h(32.0)
-            .px(12.0)
-            .gap(6.0)
-            .items_center()
-            .rounded(theme.radius)
-            .border(1.0, theme.border)
-            .child(icon("save").size(14.0))
-            .child(text("Script"));
+        let trigger = super::chrome::tool(
+            &theme,
+            "script-trigger",
+            "save",
+            (!narrow).then_some("Script"),
+        );
         let bound = |item: MenuItem<Self>, command: Command| match keys::keystroke(command) {
             Some(stroke) => item.keystroke(&stroke),
             None => item,
@@ -798,7 +798,7 @@ impl Shell {
                 None => refresh,
             });
         }
-        if tab.reading.view.is_some() {
+        if !tab.is_editor() {
             items.extend(closing);
             return items;
         }

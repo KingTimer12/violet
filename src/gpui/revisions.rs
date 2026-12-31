@@ -134,7 +134,7 @@ impl Shell {
         if typed == version.note.comment {
             return;
         }
-        version.note.comment = typed.to_owned();
+        typed.clone_into(&mut version.note.comment);
         let store = &self.services.scripts;
         if let Err(error) =
             store.set_revision_note(&dialog.path, version.revision.id, &version.note)
@@ -432,7 +432,7 @@ fn performance_card(
         if let Some(rows) = run.rows {
             line = line.child(text(format!(
                 "{} row{}",
-                thousands(rows as usize),
+                thousands(rows),
                 if rows == 1 { "" } else { "s" }
             )));
         }

@@ -33,7 +33,11 @@ enum Row<'a> {
     Note(&'a str),
 }
 
-fn notice(cx: &mut RenderCx<'_, Shell>, kind: CalloutKind, body: impl Into<String>) -> Element<Shell> {
+fn notice(
+    cx: &mut RenderCx<'_, Shell>,
+    kind: CalloutKind,
+    body: impl Into<String>,
+) -> Element<Shell> {
     Callout::<Shell>::new(kind, body.into()).render(cx)
 }
 
@@ -59,7 +63,7 @@ fn set(shell: &mut Shell, field: &str, value: String) {
     }
 }
 
-fn kind_icon(kind: ObjectKind) -> &'static str {
+const fn kind_icon(kind: ObjectKind) -> &'static str {
     match kind {
         ObjectKind::View => "eye",
         ObjectKind::MaterializedView => "box",
@@ -102,7 +106,7 @@ impl Shell {
                 .children(whole),
         );
         let schemas = match (self.link(id), self.explorer.schemas.get(&id)) {
-            (Link::Online(_), Some(Loadable::Ready(schemas))) => schemas.clone(),
+            (Link::Online(_), Some(Loadable::Ready(schemas))) => std::sync::Arc::clone(schemas),
             (Link::Online(_), Some(Loadable::Failed(error))) => {
                 return page.child(notice(cx, CalloutKind::Error, error.clone()));
             }
@@ -113,7 +117,11 @@ impl Shell {
                 let connecting = matches!(link, Link::Connecting);
                 let connect = Button::new(
                     "task-connect",
-                    if connecting { "Connecting…" } else { "Connect" },
+                    if connecting {
+                        "Connecting…"
+                    } else {
+                        "Connect"
+                    },
                 )
                 .variant(Variant::Secondary)
                 .icon(icon("plug"))
@@ -309,8 +317,7 @@ impl Shell {
                     FieldKind::Choice(choices) => {
                         let state = ui.choices.get(&field.id).copied().unwrap_or_default();
                         let owner = key.clone();
-                        let values: Vec<String> =
-                            choices.iter().map(|c| c.value.clone()).collect();
+                        let values: Vec<String> = choices.iter().map(|c| c.value.clone()).collect();
                         Select::new(control_id, &state, move |shell: &mut Self| {
                             shell.task_ui.choices.entry(owner.clone()).or_default()
                         })
@@ -500,8 +507,8 @@ impl Shell {
             && !missing
             && let Some(format) = format_label(task, &dialog.settings)
         {
-            section = section
-                .child(text(format!("Format: {format}")).text_color(theme.muted_foreground));
+            section =
+                section.child(text(format!("Format: {format}")).text_color(theme.muted_foreground));
         }
         if dialog.plain_sql(task) {
             section = section.child(
@@ -520,11 +527,7 @@ impl Shell {
         ))
     }
 
-    fn task_programs(
-        &self,
-        cx: &mut RenderCx<'_, Self>,
-        dialog: &TaskDialog,
-    ) -> FormSection<Self> {
+    fn task_programs(&self, cx: &mut RenderCx<'_, Self>, dialog: &TaskDialog) -> FormSection<Self> {
         let theme = cx.theme().clone();
         let client = FileField::new("task-client", &self.task_ui.client, |shell: &mut Self| {
             &mut shell.task_ui.client
@@ -582,8 +585,7 @@ impl Shell {
         };
         match &dialog.programs {
             None => {
-                section
-                    .child(text("Looking for the programs…").text_color(theme.muted_foreground))
+                section.child(text("Looking for the programs…").text_color(theme.muted_foreground))
             }
             Some(programs) => programs.iter().fold(section, |section, program| {
                 let older = older_than(program, server);
@@ -608,16 +610,12 @@ fn program_row(theme: &higanbana_gpui::Theme, program: &Program) -> Element<Shel
         Some(_) => icon("circle-check").text_color(theme.success),
         None => icon("circle-alert").text_color(theme.destructive),
     };
-    let row = div()
-        .gap(8.0)
-        .items_center()
-        .child(mark.size(14.0))
-        .child(
-            text(program.name.clone())
-                .font_family(CODE_FONT)
-                .text_size(12.5)
-                .whitespace_nowrap(),
-        );
+    let row = div().gap(8.0).items_center().child(mark.size(14.0)).child(
+        text(program.name.clone())
+            .font_family(CODE_FONT)
+            .text_size(12.5)
+            .whitespace_nowrap(),
+    );
     let Some(path) = &program.path else {
         return row.child(text("not found").text_color(theme.destructive));
     };
@@ -662,7 +660,11 @@ fn object_row(
             let open = dialog.open_schemas.contains(*schema);
             let chevron = IconButton::new(
                 ("task-schema-open", at),
-                if open { "chevron-down" } else { "chevron-right" },
+                if open {
+                    "chevron-down"
+                } else {
+                    "chevron-right"
+                },
             )
             .size(ComponentSize::Sm)
             .on_click(move |shell: &mut Shell, _, cx| {
@@ -709,23 +711,20 @@ fn object_row(
                         .text_color(theme.muted_foreground),
                 )
                 .child(
-                    Checkbox::new(
-                        ("task-relation", at),
-                        all || dialog.objects.contains(&item),
-                    )
-                    .label(object.name.clone())
-                    .disabled(all)
-                    .on_change(move |shell: &mut Shell, on, cx| {
-                        if let Some(dialog) = &mut shell.task_dialog {
-                            if on {
-                                dialog.objects.insert(item.clone());
-                            } else {
-                                dialog.objects.remove(&item);
+                    Checkbox::new(("task-relation", at), all || dialog.objects.contains(&item))
+                        .label(object.name.clone())
+                        .disabled(all)
+                        .on_change(move |shell: &mut Shell, on, cx| {
+                            if let Some(dialog) = &mut shell.task_dialog {
+                                if on {
+                                    dialog.objects.insert(item.clone());
+                                } else {
+                                    dialog.objects.remove(&item);
+                                }
                             }
-                        }
-                        cx.notify();
-                    })
-                    .render(cx),
+                            cx.notify();
+                        })
+                        .render(cx),
                 )
         }
     }

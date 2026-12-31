@@ -54,7 +54,10 @@ impl ResultGrid {
                     .max()
                     .unwrap_or(4);
                 // The header carries the sort arrow, so it needs room too.
-                let kind = meta.type_name.as_deref().map_or(0, |kind| kind.chars().count() + 3);
+                let kind = meta
+                    .type_name
+                    .as_deref()
+                    .map_or(0, |kind| kind.chars().count() + 3);
                 let chars = sampled.max(meta.name.chars().count() + kind + 2);
                 (chars as f32 * CHAR_WIDTH + 20.0).clamp(MIN_WIDTH, MAX_WIDTH)
             })
@@ -69,7 +72,7 @@ impl ResultGrid {
         }
     }
 
-    pub fn set(&self) -> &ResultSet {
+    pub const fn set(&self) -> &ResultSet {
         &self.set
     }
 
@@ -109,7 +112,7 @@ impl ResultGrid {
         });
     }
 
-    pub fn order(&self) -> &RowOrder {
+    pub const fn order(&self) -> &RowOrder {
         &self.order
     }
 
@@ -166,9 +169,7 @@ impl Tab {
 
     fn content(&self, theme: &Theme, (row, column): CellPos) -> CellContent<Shell> {
         let id = self.id;
-        let added = self
-            .grid()
-            .is_some_and(|grid| row >= grid.set.rows.len());
+        let added = self.grid().is_some_and(|grid| row >= grid.set.rows.len());
         let Some(value) = self.shown(row, column) else {
             // An added row's column with no value takes its default.
             return if added && !self.reading.edits.contains_key(&(row, column)) {
@@ -192,7 +193,14 @@ impl Tab {
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .border(1.0, if on { theme.primary } else { theme.muted_foreground })
+                .border(
+                    1.0,
+                    if on {
+                        theme.primary
+                    } else {
+                        theme.muted_foreground
+                    },
+                )
                 .on_click(move |shell: &mut Shell, event, cx| {
                     // With Ctrl or Shift the click only picks the cell.
                     if event.mods != higanbana_gpui::Modifiers::default() {
@@ -225,7 +233,7 @@ impl Tab {
                     .line_clamp(1)
                     .min_w(0.0)
                     .cursor_pointer()
-                    .text_color(theme.primary)
+                    .text_color(theme.link)
                     .on_click(move |shell: &mut Shell, event, cx| {
                         if event.mods != higanbana_gpui::Modifiers::default() {
                             return;
@@ -282,7 +290,7 @@ impl Tab {
                     column = column
                         .width(*width + KEY_WIDTH)
                         .icon("key")
-                        .icon_color(theme.primary);
+                        .icon_color(theme.link);
                 }
                 if meta.numeric {
                     column.numeric()
@@ -327,7 +335,7 @@ impl Tab {
         .row_order(grid.order.clone())
         .loading(reading.append)
         .on_copy(move |shell: &mut Shell, selection, cx| {
-            shell.copy_results(tab, selection, false, cx)
+            shell.copy_results(tab, selection, false, cx);
         })
         .on_copy_advanced(move |shell: &mut Shell, _, cx| {
             shell.open_copy_dialog(tab);
@@ -338,7 +346,10 @@ impl Tab {
             shell.open_grid_menu(tab, target, selection, point);
         });
         // Scrolling to the end reads the next page.
-        if reading.paging.as_ref().is_some_and(|paging| paging.has_more)
+        if reading
+            .paging
+            .as_ref()
+            .is_some_and(|paging| paging.has_more)
             && self.running.is_none()
             && reading.added == 0
         {
@@ -361,31 +372,45 @@ impl Tab {
     }
 }
 
+/// A value to sort by: the number it reads as, and its text.
+type Cell<'a> = (Option<f64>, &'a str);
+
 /// The rows' order sorted by `column`: numbers by value when the column is
-/// numeric and both cells parse, otherwise text; `NULL` after everything.
+/// numeric, those that read as none after the ones that do; else text.
+/// `NULL` goes after everything.
 /// Descending is the exact reverse, so `NULL` comes first, as in PostgreSQL.
 fn sort_order(rows: &Rows, column: usize, numeric: bool, descending: bool) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..rows.len()).collect();
-    order.sort_by(|a, b| {
-        let (a, b) = (rows.get(*a, column).flatten(), rows.get(*b, column).flatten());
+    // Read once per row, not once per comparison.
+    let mut order: Vec<(usize, Option<Cell<'_>>)> = rows
+        .iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let value = row.get(column).flatten().map(|text| {
+                let number = numeric.then(|| text.trim().parse().ok()).flatten();
+                (number, text)
+            });
+            (index, value)
+        })
+        .collect();
+    order.sort_by(|(_, a), (_, b)| {
         let ordering = match (a, b) {
             (None, None) => Ordering::Equal,
             (None, Some(_)) => Ordering::Greater,
             (Some(_), None) => Ordering::Less,
-            (Some(a), Some(b)) => compare(a, b, numeric),
+            (Some((Some(a), _)), Some((Some(b), _))) => a.total_cmp(b),
+            // A number the grid cannot read goes past those it can, so that
+            // the order is one.
+            (Some((Some(_), _)), Some((None, _))) => Ordering::Less,
+            (Some((None, _)), Some((Some(_), _))) => Ordering::Greater,
+            (Some((None, a)), Some((None, b))) => a.cmp(b),
         };
-        if descending { ordering.reverse() } else { ordering }
+        if descending {
+            ordering.reverse()
+        } else {
+            ordering
+        }
     });
-    order
-}
-
-fn compare(a: &str, b: &str, numeric: bool) -> Ordering {
-    if numeric
-        && let (Ok(x), Ok(y)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>())
-    {
-        return x.total_cmp(&y);
-    }
-    a.cmp(b)
+    order.into_iter().map(|(index, _)| index).collect()
 }
 
 /// A cell's first line, cut short: the grid shows one line per row.
@@ -410,6 +435,25 @@ mod tests {
             rows.push([*cell]);
         }
         rows
+    }
+
+    #[test]
+    fn values_that_are_no_numbers_keep_an_order() {
+        // By text "10" < "9" < "x" < "y", by value 9 < 10: comparing pairs
+        // one way or the other has no order at all.
+        let mixed: Vec<String> = (0..200)
+            .map(|n| match n % 3 {
+                0 => format!("{}", (n * 37) % 101),
+                1 => format!("{}x", (n * 53) % 97),
+                _ => format!("-{n}"),
+            })
+            .collect();
+        let cells: Vec<Option<&str>> = mixed.iter().map(|text| Some(text.as_str())).collect();
+        let order = sort_order(&rows(&cells), 0, true, false);
+        let numbers: Vec<Option<f64>> = order.iter().map(|at| mixed[*at].parse().ok()).collect();
+        let (read, rest) = numbers.split_at(numbers.iter().flatten().count());
+        assert!(read.is_sorted() && read.iter().all(Option::is_some));
+        assert!(rest.iter().all(Option::is_none));
     }
 
     #[test]

@@ -19,6 +19,7 @@ violet-backup = { path = "crates/violet-backup" }
 violet-wasm = { path = "crates/violet-wasm" }
 violet-lang = { path = "crates/violet-lang" }
 violet-window = { path = "crates/violet-window" }
+violet-query = { path = "crates/violet-query" }
 
 async-trait = "0.1"
 directories = "6"
@@ -31,16 +32,43 @@ serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 zeroize = "1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
 rust_2018_idioms = { level = "warn", priority = -1 }
 
+[workspace.lints.cargo]
+unused_dependencies = "deny"
+
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
-unwrap_used = "warn"
+# Panics belong to tests (see clippy.toml): Violet holds unsaved work.
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
 dbg_macro = "warn"
+print_stdout = "warn"
+# An exception says why, and goes once it is not needed.
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+# Of the `pedantic` and `nursery` groups, what has paid off here.
+assigning_clones = "warn"
+clone_on_ref_ptr = "warn"
+doc_markdown = "warn"
+format_push_string = "warn"
+implicit_clone = "warn"
+missing_const_for_fn = "warn"
+needless_collect = "warn"
+or_fun_call = "warn"
+redundant_clone = "warn"
+redundant_closure_for_method_calls = "warn"
+semicolon_if_nothing_returned = "warn"
+trivially_copy_pass_by_ref = "warn"
+use_self = "warn"
 
 [package]
 name = "violet"
@@ -58,6 +86,7 @@ violet-wasm.workspace = true
 violet-storage.workspace = true
 violet-backup.workspace = true
 violet-lang.workspace = true
+violet-query.workspace = true
 violet-window.workspace = true
 hotpath.workspace = true
 log.workspace = true
@@ -74,10 +103,9 @@ fastframe-log = { git = "https://github.com/crmne/fastframe", tag = "v0.2.3" }
 fastframe-update = { git = "https://github.com/crmne/fastframe", tag = "v0.6.0" }
 anyhow = "1"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
-zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 serde_json.workspace = true
 # The interface, on Windows and macOS.
-higanbana-gpui = { git = "https://github.com/KingTimer12/higanbana-client", rev = "ba432c414543fcd0285369ce7f56f2c1f35512b6" }
+higanbana-gpui = { git = "https://github.com/KingTimer12/higanbana-client", rev = "5430074e4e784b4496aaa208b257499e601f9a91" }
 # Waits for the async file dialogs off the UI thread.
 pollster = "0.4"
 
@@ -109,3 +137,5 @@ strip = true
 # while iterating; Violet's own crates keep fast incremental builds.
 [profile.dev.package."*"]
 opt-level = 2
+# Backtraces still name their functions; the program database halves.
+debug = false

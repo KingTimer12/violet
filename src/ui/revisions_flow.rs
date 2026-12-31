@@ -2,6 +2,7 @@
 //! from each to the script as it is now, and a way to put one back in
 //! the editor.
 
+use std::fmt::Write as _;
 use std::time::Duration;
 
 use violet_core::QueryOutput;
@@ -105,10 +106,7 @@ pub(crate) fn second_line(note: &RevisionNote) -> Option<(String, bool)> {
     let run = note.performance.as_ref()?.run.as_ref()?;
     let mut text = format_ms(run.elapsed_ms);
     if let Some(rows) = run.rows {
-        text.push_str(&format!(
-            " \u{B7} {} rows",
-            super::workspace::thousands(rows as usize)
-        ));
+        let _ = write!(text, " \u{B7} {} rows", super::workspace::thousands(rows));
     }
     Some((text, false))
 }
@@ -184,11 +182,15 @@ fn summarize_plan(sql: &str, plan: &crate::plan::Plan) -> PlanSummary {
         .map(|node| {
             let mut line = node.label.clone();
             if let Some(target) = &node.target {
-                line.push_str(&format!(" on {target}"));
+                let _ = write!(line, " on {target}");
             }
             match (node.time_ms, node.cost) {
-                (Some(ms), _) => line.push_str(&format!(" \u{B7} {}", format_ms(ms))),
-                (None, Some(cost)) => line.push_str(&format!(" \u{B7} cost {cost:.0}")),
+                (Some(ms), _) => {
+                    let _ = write!(line, " \u{B7} {}", format_ms(ms));
+                }
+                (None, Some(cost)) => {
+                    let _ = write!(line, " \u{B7} cost {cost:.0}");
+                }
                 (None, None) => {}
             }
             line

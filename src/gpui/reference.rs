@@ -100,7 +100,11 @@ impl Shell {
         let Some(keys) = self.keys_from(connection, &schema, &table, &names) else {
             return;
         };
-        if let Some(step) = self.reference.as_mut().and_then(|open| open.steps.last_mut()) {
+        if let Some(step) = self
+            .reference
+            .as_mut()
+            .and_then(|open| open.steps.last_mut())
+        {
             step.links = link_columns(&keys, &names);
         }
     }
@@ -186,12 +190,7 @@ impl Shell {
 
     /// Reads the rows the key `source` has at `column` points at; `None`
     /// when no key takes the column, or the row's key has a NULL.
-    fn step(
-        &self,
-        connection: ConnectionId,
-        source: &Source<'_>,
-        column: usize,
-    ) -> Option<Step> {
+    fn step(&self, connection: ConnectionId, source: &Source<'_>, column: usize) -> Option<Step> {
         let followed = shared::followed(source, column)?;
         let dialect = self.dialect(connection);
         let lookup = match followed.filter(dialect) {
@@ -266,9 +265,11 @@ impl Shell {
             }
             Lookup::Found(set) => rows(step, set, &theme),
         };
-        let menu = ContextMenu::new("reference-menu", &self.reference_menu, |shell: &mut Self| {
-            &mut shell.reference_menu
-        })
+        let menu = ContextMenu::new(
+            "reference-menu",
+            &self.reference_menu,
+            |shell: &mut Self| &mut shell.reference_menu,
+        )
         .items(self.reference_items())
         .render(cx);
         Some(
@@ -298,7 +299,7 @@ impl Shell {
         let mut title = div()
             .gap(6.0)
             .items_center()
-            .child(icon("key").size(13.0).text_color(theme.primary));
+            .child(icon("key").size(13.0).text_color(theme.link));
         for (depth, followed) in open.steps.iter().enumerate() {
             if depth > 0 {
                 title = title.child(icon("chevron-right").size(12.0));
@@ -308,7 +309,7 @@ impl Shell {
                 name.font_weight(600)
             } else {
                 name.id(("reference-crumb", depth))
-                    .text_color(theme.primary)
+                    .text_color(theme.link)
                     .cursor_pointer()
                     .on_click(move |shell: &mut Self, _, cx| {
                         if let Some(open) = &mut shell.reference {
@@ -359,10 +360,10 @@ impl Shell {
                     key.ref_table,
                     key.ref_columns.join(", ")
                 ))
-                    .line_clamp(1)
-                    .font_family(CODE_FONT)
-                    .text_size(10.5)
-                    .text_color(theme::dim(&theme)),
+                .line_clamp(1)
+                .font_family(CODE_FONT)
+                .text_size(10.5)
+                .text_color(theme::dim(&theme)),
             )
             .child(div().flex_1())
             .child(self.tipped(whole, "reference-open", label).render(cx))
@@ -390,8 +391,10 @@ impl Shell {
             return Vec::new();
         };
         let copy = |label: &'static str, value: String| {
-            MenuItem::action(label, move |shell: &mut Self, cx| shell.copy_text(&value, cx))
-                .icon("copy")
+            MenuItem::action(label, move |shell: &mut Self, cx| {
+                shell.copy_text(&value, cx);
+            })
+            .icon("copy")
         };
         let wkt = value
             .as_deref()
@@ -421,11 +424,7 @@ fn rows(step: &Step, set: &ResultSet, theme: &higanbana_gpui::Theme) -> Element<
                     .font_weight(600)
                     .text_size(12.0)
                     .whitespace_nowrap()
-                    .text_color(if marked {
-                        theme.primary
-                    } else {
-                        theme.foreground
-                    }),
+                    .text_color(if marked { theme.link } else { theme.foreground }),
             ),
         );
         if marked {
@@ -434,9 +433,9 @@ fn rows(step: &Step, set: &ResultSet, theme: &higanbana_gpui::Theme) -> Element<
         for row in 0..shown {
             let value = set.rows.get(row, column).flatten();
             let label = match value {
-                Some(value) if Look::of(meta) == Look::Geometry => {
-                    text(super::grid::one_line(&crate::ui::cells::geometry_text(value)))
-                }
+                Some(value) if Look::of(meta) == Look::Geometry => text(super::grid::one_line(
+                    &crate::ui::cells::geometry_text(value),
+                )),
                 Some(value) => text(super::grid::one_line(value)),
                 None => text("NULL")
                     .italic()
@@ -459,7 +458,7 @@ fn rows(step: &Step, set: &ResultSet, theme: &higanbana_gpui::Theme) -> Element<
             cells = cells.child(cell.child(if link && value.is_some() {
                 label
                     .id(("reference-link", row * 4096 + column))
-                    .text_color(theme.primary)
+                    .text_color(theme.link)
                     .cursor_pointer()
                     .on_click(move |shell: &mut Shell, _, cx| {
                         shell.follow_on(row, column);

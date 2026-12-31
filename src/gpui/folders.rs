@@ -32,7 +32,11 @@ impl Shell {
         Ok(())
     }
 
-    pub(super) fn rename_connection_folder(&mut self, from: &str, name: &str) -> Result<(), String> {
+    pub(super) fn rename_connection_folder(
+        &mut self,
+        from: &str,
+        name: &str,
+    ) -> Result<(), String> {
         let parent = violet_app::parent_folder(from);
         if folder_path(parent, name) == from {
             return Ok(());
@@ -118,13 +122,11 @@ impl Shell {
             Some(NodeKey::ConnectionFolder(path)) => {
                 let within = format!("{path}/");
                 let inside = dragged.iter().any(|node| match self.tree.key(*node) {
-                    Some(NodeKey::Connection(id)) => self
-                        .services
-                        .profiles
-                        .get(*id)
-                        .is_some_and(|profile| {
+                    Some(NodeKey::Connection(id)) => {
+                        self.services.profiles.get(*id).is_some_and(|profile| {
                             profile.folder == *path || profile.folder.starts_with(&within)
-                        }),
+                        })
+                    }
                     Some(NodeKey::ConnectionFolder(folder)) => folder.starts_with(&within),
                     _ => false,
                 });
@@ -178,9 +180,8 @@ impl Shell {
                 shell.ask_connection_folder(folder);
             })
             .icon("folder"),
-            action("Rename…", |shell, folder| shell.ask_rename_folder(folder)).icon("pencil"),
-            action("Delete", |shell, folder| shell.delete_connection_folder(folder))
-                .icon("trash-2"),
+            action("Rename…", Self::ask_rename_folder).icon("pencil"),
+            action("Delete", Self::delete_connection_folder).icon("trash-2"),
         ]
     }
 

@@ -95,19 +95,31 @@ pub struct Options<'a> {
     pub headers: bool,
 }
 
+/// Why rows could not be written as a file.
+#[derive(Debug, thiserror::Error)]
+pub enum ExportError {
+    #[error("Excel sheets hold at most {} rows", XLSX_MAX_ROWS - 1)]
+    TooManyRows,
+    #[error("the workbook could not be packed: {0}")]
+    Pack(#[from] zip::result::ZipError),
+    #[error("the workbook could not be written: {0}")]
+    Write(#[from] std::io::Error),
+}
+
 /// The file's bytes.
-pub fn render(set: &ResultSet, format: Format, options: &Options<'_>) -> anyhow::Result<Vec<u8>> {
+///
+/// # Errors
+/// Only for [`Format::Xlsx`]: more rows than a sheet holds, or a workbook
+/// that could not be packed.
+pub fn render(
+    set: &ResultSet,
+    format: Format,
+    options: &Options<'_>,
+) -> Result<Vec<u8>, ExportError> {
     Ok(match format {
         Format::Csv | Format::Tsv => {
             let separator = if format == Format::Csv { ',' } else { '\t' };
-            let text = to_delimited(set, separator);
-            if options.headers {
-                text.into_bytes()
-            } else {
-                // The header is the first line; the rest are the rows.
-                text.split_once('\n')
-                    .map_or_else(Vec::new, |(_, rows)| rows.as_bytes().to_vec())
-            }
+            delimited(set, separator, options.headers).into_bytes()
         }
         Format::Xlsx => xlsx(set, options.title)?,
         Format::Json => json(set).into_bytes(),
@@ -191,17 +203,22 @@ fn write_field(out: &mut String, value: &str, separator: char) {
 
 /// The set as CSV (or TSV), header first, built in one buffer sized up
 /// front.
-#[hotpath::measure]
 pub fn to_delimited(set: &ResultSet, separator: char) -> String {
+    delimited(set, separator, true)
+}
+
+#[hotpath::measure]
+fn delimited(set: &ResultSet, separator: char, headers: bool) -> String {
     let cells = set.rows.len() * set.columns.len();
     let mut out = String::with_capacity(set.rows.text_len() + cells + 64);
-    write_row(
-        &mut out,
-        set.columns.iter().map(|c| Some(c.name.as_str())),
-        separator,
-    );
-    for row in set.rows.iter() {
-        out.push('\n');
+    if headers {
+        let names = set.columns.iter().map(|c| Some(c.name.as_str()));
+        write_row(&mut out, names, separator);
+    }
+    for (index, row) in set.rows.iter().enumerate() {
+        if headers || index > 0 {
+            out.push('\n');
+        }
         write_row(&mut out, row.iter(), separator);
     }
     out
@@ -329,7 +346,7 @@ fn escape_markup(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-fn allowed_in_xml(c: char) -> bool {
+const fn allowed_in_xml(c: char) -> bool {
     !c.is_control() || matches!(c, '\t' | '\n' | '\r')
 }
 
@@ -425,12 +442,10 @@ fn column_letters(mut index: usize) -> String {
 
 /// A workbook with one sheet: a bold, frozen header with filters, numbers
 /// as numbers and booleans as booleans.
-fn xlsx(set: &ResultSet, title: &str) -> anyhow::Result<Vec<u8>> {
-    anyhow::ensure!(
-        set.rows.len() < XLSX_MAX_ROWS,
-        "Excel sheets hold at most {} rows",
-        XLSX_MAX_ROWS - 1
-    );
+fn xlsx(set: &ResultSet, title: &str) -> Result<Vec<u8>, ExportError> {
+    if set.rows.len() >= XLSX_MAX_ROWS {
+        return Err(ExportError::TooManyRows);
+    }
     let letters: Vec<String> = (0..set.columns.len()).map(column_letters).collect();
     let last = letters.last().cloned().unwrap_or_else(|| "A".to_owned());
     let mut sheet = String::with_capacity(set.rows.text_len() * 2 + 4096);
@@ -634,6 +649,22 @@ mod tests {
             title: "notes",
             headers: true,
         }
+    }
+
+    #[test]
+    fn rows_alone_leave_the_whole_header_out() {
+        // The name takes two lines: cutting the first one off is not enough.
+        let mut set = sample();
+        set.columns[0].name = "i\nd".into();
+        let quote = |name: &str| name.to_owned();
+        let options = Options {
+            table: "t",
+            quote: &quote,
+            title: "t",
+            headers: false,
+        };
+        let text = render(&set, Format::Csv, &options).expect("a file");
+        assert_eq!(text, b"1,plain,t\n2,\"a, \"\"b\"\"\nc\",f\n3,,");
     }
 
     #[test]

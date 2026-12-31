@@ -6,6 +6,7 @@
 //! every database brings its own; this view only knows how to draw a field.
 
 use std::collections::{BTreeSet, HashSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use violet_app::tasks::{Program, TaskSummary};
@@ -51,7 +52,7 @@ pub enum Page {
 }
 
 /// The dialog's pages, first to last.
-pub fn pages(kind: TaskKind, objects: bool) -> &'static [(Page, &'static str)] {
+pub const fn pages(kind: TaskKind, objects: bool) -> &'static [(Page, &'static str)] {
     match (kind, objects) {
         (TaskKind::Backup, true) => &[
             (Page::Objects, "Objects"),
@@ -162,7 +163,10 @@ impl TaskDialog {
         if self.initialized {
             return;
         }
-        self.settings = task.normalize(last.unwrap_or(&task.defaults()));
+        self.settings = match last {
+            Some(last) => task.normalize(last),
+            None => task.normalize(&task.defaults()),
+        };
         self.initialized = true;
     }
 
@@ -499,7 +503,7 @@ fn major(version: &str) -> Option<u32> {
 }
 
 /// Why there is no command to show yet.
-pub fn no_command(kind: TaskKind, path: bool) -> &'static str {
+pub const fn no_command(kind: TaskKind, path: bool) -> &'static str {
     match (path, kind) {
         (true, _) => "Preparing the command…",
         (false, TaskKind::Backup) => "Choose where the backup goes in Output.",
@@ -515,13 +519,13 @@ pub fn finished(kind: TaskKind, summary: &TaskSummary) -> String {
         format_duration(summary.elapsed)
     );
     if let Some(size) = summary.bytes.filter(|_| kind == TaskKind::Backup) {
-        text.push_str(&format!(" · {}", bytes(size)));
+        let _ = write!(text, " · {}", bytes(size));
     }
     text
 }
 
 /// What a task stopped halfway leaves behind.
-pub fn stopped(kind: TaskKind) -> &'static str {
+pub const fn stopped(kind: TaskKind) -> &'static str {
     match kind {
         TaskKind::Backup => "Stopped. What was written so far is left in place.",
         TaskKind::Restore => {

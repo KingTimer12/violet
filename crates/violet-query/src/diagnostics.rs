@@ -72,12 +72,12 @@ impl Tracker {
     }
 
     /// Has the text read again: what the catalog says of it changed.
-    pub fn expire(&mut self) {
+    pub const fn expire(&mut self) {
         self.fresh = false;
     }
 
     /// Whether the text last shown stood still and was read.
-    pub fn settled(&self) -> bool {
+    pub const fn settled(&self) -> bool {
         self.fresh
     }
 
@@ -303,8 +303,22 @@ mod tests {
     #[ignore = "timing"]
     fn long_script_timing() {
         use crate::completion::History;
-        use crate::ui::assist::Source;
-        use crate::ui::state::Explorer;
+        /// Nothing loaded: what the script says is all there is.
+        struct Empty;
+        impl Catalog for Empty {
+            fn schemas(&self) -> &[String] {
+                &[]
+            }
+            fn objects(&self, _: &str) -> Option<&[violet_core::DbObject]> {
+                None
+            }
+            fn columns(&self, _: &str, _: &str) -> Option<&[violet_core::ColumnInfo]> {
+                None
+            }
+            fn foreign_keys(&self, _: &str) -> Option<&[violet_core::ForeignKey]> {
+                None
+            }
+        }
         let reads = |count: usize| -> String {
             (0..count)
                 .map(|n| format!("SELECT id, t.name FROM table_{n} t WHERE id = {n}; -- note\n"))
@@ -312,23 +326,26 @@ mod tests {
         };
         let makes = |count: usize| -> String {
             (0..count)
-                .map(|n| format!("CREATE TABLE t_{n} (id int, name text);\nSELECT t_{n}.id FROM t_{n};\n"))
+                .map(|n| {
+                    format!(
+                        "CREATE TABLE t_{n} (id int, name text);\nSELECT t_{n}.id FROM t_{n};\n"
+                    )
+                })
                 .collect()
         };
-        let explorer = Explorer::default();
+        let (history, quote) = (History::default(), |name: &str| format!("\"{name}\""));
         for (script, text) in [
             ("reads", &reads as &dyn Fn(usize) -> String),
             ("creates", &makes),
         ] {
             for family in [Family::Postgres, Family::MySql] {
-                let source = Source {
-                    explorer: &explorer,
-                    connection: None,
-                    language: violet_core::Language::Sql,
+                let options = Options {
+                    search: &[],
+                    database: None,
+                    quote: &quote,
                     family,
-                    dialect: violet_core::SqlDialect::ANSI,
                     case: Default::default(),
-                    history: Some(&History::default()),
+                    history: &history,
                 };
                 let run = |name: &str, f: &dyn Fn(&str)| {
                     let times = [1500, 3000].map(|count| {
@@ -342,22 +359,28 @@ mod tests {
                 };
                 run("syntax", &|text| drop(syntax(text, family)));
                 run("names", &|text| {
-                    source.with(|a| drop(completion::unknown_names(text, a.catalog, &a.options)));
+                    drop(completion::unknown_names(text, &Empty, &options));
                 });
                 run("complete", &|text| {
                     let text = format!("{text}SELECT * FROM t");
-                    source.with(|a| drop(a.complete(&text, text.len())));
+                    drop(completion::complete(&text, text.len(), &Empty, &options));
                 });
                 run("opens", &|text| {
                     completion::opens_by_itself(text, text.len());
                 });
                 run("hover", &|text| {
-                    source.with(|a| drop(completion::hover(text, text.len() / 2, a.catalog, &a.options)));
+                    drop(completion::hover(text, text.len() / 2, &Empty, &options));
                 });
-                run("signature", &|text| drop(completion::sql_signature(text, text.len(), family)));
-                run("statement", &|text| drop(crate::sql::statement_at(text, text.len() / 2)));
+                run("signature", &|text| {
+                    drop(completion::sql_signature(text, text.len(), family));
+                });
+                run("statement", &|text| {
+                    drop(crate::sql::statement_at(text, text.len() / 2));
+                });
                 run("plan", &|text| drop(crate::sql::plan(text)));
-                run("format", &|text| drop(crate::format::format(text, Default::default())));
+                run("format", &|text| {
+                    drop(crate::format::format(text, Default::default()));
+                });
             }
         }
     }

@@ -172,7 +172,7 @@ const MAX_ARGS: usize = 512;
 const MAX_ARG: usize = 32 << 10;
 const MAX_ENV: usize = 32;
 
-/// Lines of pg_dump 17 and later that older servers reject, swapped while
+/// Lines of `pg_dump` 17 and later that older servers reject, swapped while
 /// psql reads a dump: `transaction_timeout` set only where the server knows
 /// it, and `public`, which dumps that pick schemas create, kept if it exists.
 const PSQL_SWAPS: &[(&str, &str)] = &[
@@ -479,7 +479,7 @@ impl Download {
     /// Checks a download a provider declared: a known platform, HTTPS, a
     /// digest, a bounded size and plain relative paths.
     pub fn check(&self) -> Result<()> {
-        let bad = |what: &str| Err(invalid(format!("download for {}: {what}", self.platform)));
+        let bad = |what: &str| Err(invalid(&format!("download for {}: {what}", self.platform)));
         if !PLATFORMS.contains(&self.platform.as_str()) {
             return bad("unknown platform");
         }
@@ -520,9 +520,9 @@ impl Task {
     /// Checks a description that came from a provider: names, sizes,
     /// references, and that no fixed text can run other commands or point
     /// the program at another server.
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines, reason = "one line per kind of option")]
     pub fn check(&self) -> Result<()> {
-        let bad = |what: String| Err(invalid(format!("{} task: {what}", self.kind)));
+        let bad = |what: String| Err(invalid(&format!("{} task: {what}", self.kind)));
         if self.programs.is_empty() || self.programs.len() > MAX_PROGRAMS {
             return bad(format!("needs 1 to {MAX_PROGRAMS} programs"));
         }
@@ -917,7 +917,7 @@ impl Task {
                 .chain(env.iter().map(|(_, v)| v))
                 .any(|a| a.len() > MAX_ARG || a.contains('\0'))
         {
-            return Err(invalid("the command is too long or holds a NUL".into()));
+            return Err(invalid("the command is too long or holds a NUL"));
         }
         let mut stdin_from_path = template.stdin_from_path;
         let mut stdin_lines = Vec::new();
@@ -1113,7 +1113,7 @@ fn runs_commands(arg: &str) -> bool {
         })
 }
 
-fn invalid(message: String) -> DbError {
+fn invalid(message: &str) -> DbError {
     DbError::new(ErrorKind::Provider, format!("Unusable task: {message}"))
 }
 
@@ -1589,7 +1589,7 @@ mod tests {
         refuse(&|t| {
             t.commands[0]
                 .parts
-                .push(CommandPart::Extra("format".into()))
+                .push(CommandPart::Extra("format".into()));
         });
     }
 
@@ -1731,7 +1731,7 @@ mod tests {
             },
             Download {
                 platform: "plan9".into(),
-                ..good.clone()
+                ..good
             },
         ] {
             assert!(bad.check().is_err(), "{bad:?}");

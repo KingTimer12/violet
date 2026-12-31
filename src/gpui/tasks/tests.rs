@@ -8,9 +8,7 @@ use std::time::Duration;
 use higanbana_gpui::testing::Headless;
 use violet_app::Offer;
 use violet_app::tasks::Program;
-use violet_core::{
-    Choice, Condition, DbError, Field, Login, Target, TaskSettings, ToolCommand,
-};
+use violet_core::{Choice, Condition, DbError, Field, Login, Target, TaskSettings, ToolCommand};
 
 use super::super::tests::{Fixture, connect, draw, fixture};
 use super::*;
@@ -172,7 +170,10 @@ fn a_backup_starts_only_once_its_command_is_known() {
     shell.task_ui.folder.set_text("somewhere");
     draw(shell);
     assert!(!shell.task_ready());
-    prepared(shell, Err(DbError::new(ErrorKind::Other, "dump was not found")));
+    prepared(
+        shell,
+        Err(DbError::new(ErrorKind::Other, "dump was not found")),
+    );
     draw(shell);
     shell.task_start_clicked();
     assert!(shell.runs.is_empty(), "it cannot run");
@@ -182,7 +183,10 @@ fn a_backup_starts_only_once_its_command_is_known() {
     shell.task_ui.name.set_text("other");
     draw(shell);
     let result = Ok(command());
-    shell.task_event(Event::TaskPreview { request: old, result });
+    shell.task_event(Event::TaskPreview {
+        request: old,
+        result,
+    });
     assert!(!shell.task_ready());
 
     prepared(shell, Ok(command()));
@@ -230,7 +234,12 @@ fn settings_follow_the_dialog() {
 
     // A field that does not apply goes.
     let plain = TaskSettings::from([("format".to_owned(), "plain".to_owned())]);
-    shell.task_dialog.as_mut().expect("open").settings.extend(plain);
+    shell
+        .task_dialog
+        .as_mut()
+        .expect("open")
+        .settings
+        .extend(plain);
     app.update(shell, |_, cx| cx.notify());
     assert!(app.tree.find(level).is_none());
 
@@ -247,7 +256,10 @@ fn what_to_back_up_is_picked() {
     let shell = &mut fixture.shell;
     shell.open_task(id, TaskKind::Backup, Vec::new());
     app.settle(shell);
-    assert!(app.tree.find("task-connect").is_some(), "it asks to connect");
+    assert!(
+        app.tree.find("task-connect").is_some(),
+        "it asks to connect"
+    );
 
     connect(shell, id);
     app.update(shell, |_, cx| cx.notify());
@@ -283,13 +295,27 @@ fn a_restore_file_is_looked_at_once() {
     shell.open_task(id, TaskKind::Restore, Vec::new());
     shell.task_ui.input.set_text("no such file");
     draw(shell);
-    assert!(shell.task_dialog.as_mut().expect("open").uninspected().is_none());
+    assert!(
+        shell
+            .task_dialog
+            .as_mut()
+            .expect("open")
+            .uninspected()
+            .is_none()
+    );
 
     // Any file that is there will do.
     let file = std::env::current_exe().expect("this test");
     shell.task_ui.input.set_text(file.to_string_lossy());
     draw(shell);
-    assert!(shell.task_dialog.as_mut().expect("open").uninspected().is_none());
+    assert!(
+        shell
+            .task_dialog
+            .as_mut()
+            .expect("open")
+            .uninspected()
+            .is_none()
+    );
     shell.task_event(Event::InputInspected {
         path: file,
         result: Ok(TaskSettings::from([("format".into(), "plain".into())])),

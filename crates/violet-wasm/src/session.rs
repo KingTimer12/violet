@@ -41,15 +41,15 @@ pub(crate) struct Exports {
 }
 
 impl Exports {
-    fn data(&self) -> Option<&data_api::Guest> {
+    const fn data(&self) -> Option<&data_api::Guest> {
         self.data.as_ref()
     }
 
-    fn violet_provider_provider(&self) -> &provider_api::Guest {
+    const fn violet_provider_provider(&self) -> &provider_api::Guest {
         &self.provider
     }
 
-    pub(crate) fn tools(&self) -> Option<&tools_api::Guest> {
+    pub(crate) const fn tools(&self) -> Option<&tools_api::Guest> {
         self.tools.as_ref()
     }
 }
@@ -125,7 +125,7 @@ impl Instance {
             .map_err(|error| crashed(&error))
     }
 
-    pub(crate) fn exports(&self) -> &Exports {
+    pub(crate) const fn exports(&self) -> &Exports {
         &self.world
     }
 }
@@ -252,7 +252,7 @@ impl WasmSession {
             ResourceAny,
         ) -> wasmtime::Result<std::result::Result<T, wit::DbError>>,
     ) -> Result<T> {
-        if self.broken.load(Ordering::SeqCst) {
+        if self.broken.load(Ordering::Acquire) {
             return Err(gone());
         }
         let mut live = self.live.lock().await;
@@ -267,7 +267,7 @@ impl WasmSession {
         match outcome {
             Ok(result) => result.map_err(convert::error),
             Err(error) => {
-                self.broken.store(true, Ordering::SeqCst);
+                self.broken.store(true, Ordering::Release);
                 *live = None;
                 if self.kill.fired() {
                     Err(DbError::new(ErrorKind::Cancelled, "The session was closed"))
@@ -512,7 +512,7 @@ impl Session for WasmSession {
             mut instance,
             session,
         }) = live.take()
-            && !self.broken.load(Ordering::SeqCst)
+            && !self.broken.load(Ordering::Acquire)
         {
             refuel(&mut instance.store);
             let goodbye = session.resource_drop_async(&mut instance.store);

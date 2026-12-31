@@ -19,6 +19,14 @@ pub struct PendingExport {
     pub dialect: violet_core::SqlDialect,
 }
 
+/// Rows ready to be written.
+pub struct Export {
+    pub pending: PendingExport,
+    pub set: ResultSet,
+    /// The server has more rows.
+    pub more: bool,
+}
+
 /// Renders and writes the file, and says what was written; `more` when the
 /// server has more rows.
 pub fn save(
@@ -33,9 +41,9 @@ pub fn save(
         title: &pending.title,
         headers: true,
     };
-    export::render(set, pending.format, &options)
-        .and_then(|bytes| Ok(std::fs::write(&pending.path, bytes)?))
-        .map_err(|error| error.to_string())?;
+    let bytes = export::render(set, pending.format, &options).map_err(|error| error.to_string())?;
+    std::fs::write(&pending.path, bytes)
+        .map_err(|error| format!("{}: {error}", pending.path.display()))?;
     let name = pending.path.file_name().map_or_else(
         || pending.path.display().to_string(),
         |name| name.to_string_lossy().into_owned(),

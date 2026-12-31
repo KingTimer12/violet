@@ -1,7 +1,7 @@
 //! Running an editor: the statement under the cursor or the whole script,
 //! explained or not, after a look at writes that touch every row.
 
-use higanbana_gpui::components::{Component, ConfirmDialog, Toast};
+use higanbana_gpui::components::{Component, ConfirmDialog, Toast, ToastTone};
 use higanbana_gpui::prelude::*;
 use violet_app::{CachePolicy, ExecOptions};
 use violet_core::{ConnectionId, Language, ResultSet};
@@ -27,7 +27,8 @@ pub struct RunReview {
 
 impl Shell {
     pub(super) fn info(&mut self, message: impl Into<String>) {
-        self.toasts.push(Toast::new(message.into()));
+        self.toasts
+            .push(Toast::new(message.into()).tone(ToastTone::Info));
     }
 
     /// Puts `text` on the clipboard, and says so.
@@ -55,9 +56,14 @@ impl Shell {
 
     pub(super) fn family(&self, id: ConnectionId) -> Family {
         // A session on another database has its connection's driver.
-        let saved = self.explorer.opened.get(&id).map_or(id, |(parent, _)| *parent);
-        (self.services.profiles.get(saved))
-            .map_or_else(Family::default, |profile| Family::of(profile.driver.as_str()))
+        let saved = self
+            .explorer
+            .opened
+            .get(&id)
+            .map_or(id, |(parent, _)| *parent);
+        (self.services.profiles.get(saved)).map_or_else(Family::default, |profile| {
+            Family::of(profile.driver.as_str())
+        })
     }
 
     pub(super) fn run_active(&mut self, scope: RunScope) {
@@ -72,6 +78,11 @@ impl Shell {
         let Some(tab) = self.tabs.iter().find(|tab| tab.id == tab_id) else {
             return;
         };
+        // Rows asked for before the connection opened are read all the same,
+        // whichever face of the table shows by then.
+        if tab.shows_diagram() && (scope != RunScope::Data || tab.reading.view.is_none()) {
+            return;
+        }
         if tab.reading.view.is_some() {
             // A data tab has no statement of its own to explain.
             if matches!(scope, RunScope::Explain | RunScope::ExplainAnalyze) {
@@ -268,13 +279,10 @@ impl Shell {
         let control = sql::transaction_control(&sql);
         // A key-value store's data tab reads its own database.
         let schema = self.tab(tab_id).and_then(super::Tab::schema);
-        let request = self.services.backend.execute_script(
-            connection,
-            schema,
-            sql.clone(),
-            options,
-            control,
-        );
+        let request =
+            self.services
+                .backend
+                .execute_script(connection, schema, sql.clone(), options, control);
         self.requests.insert(request, tab_id);
         if crate::plan::is_explain(&sql) {
             self.explains.insert(request, (connection, sql.clone()));

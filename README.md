@@ -31,6 +31,10 @@ machine.
 violet (bin)            composition root + interface: src/gpui draws it,
   │                     src/ui decides what it says and does
   │
+  ├── violet-query      what Violet knows about statements and catalogs: SQL,
+  │                     completion, diagnostics, hints, formatting, plans,
+  │                     health, ER diagrams, exports. No I/O, no UI
+  │
   ├── violet-app        application layer: Backend (async runtime, sessions,
   │                     commands → events, providers installed on demand),
   │                     ProfileService, DriverRegistry
@@ -168,7 +172,7 @@ tables, views and foreign keys the script itself creates (`CREATE TABLE`
 with `REFERENCES`, `CREATE VIEW ... AS`) before they exist on the server.
 Columns and foreign keys are read from the server the first time they are
 needed; foreign keys come from the standard `information_schema`, so any
-database that has it is covered. ↑↓ choose, ↵ or ⇥ insert, esc closes.
+database that has it is covered, and from its pragmas in SQLite. ↑↓ choose, ↵ or ⇥ insert, esc closes.
 
 ## Query console
 
@@ -321,8 +325,9 @@ the file (including `\!`, a shell command): only restore files you trust.
 
 ## Browsing data and the result cache
 
-Clicking a table or view in the tree opens its data tab, as in DBeaver
-(the chevron still lists its columns). Rows arrive 200 at a time; the
+Clicking a table in the tree opens its tab, on its [diagram](#er-diagrams) or
+on its rows; a view opens on its rows (the chevron still lists its columns).
+Rows arrive 200 at a time; the
 footer fetches the next page, fetches everything up to the row cap, or
 counts the rows. Type a `WHERE` condition in the filter bar and press
 Enter; click a column header and pick ascending, descending or no sort.
@@ -330,6 +335,31 @@ Sorting and filtering run on the server. A single `SELECT` run from an
 editor is paged the same way, and sorts the same way: Violet reads it
 again as `SELECT * FROM (<query>) ORDER BY <column position>`, so every
 row is sorted, not only the page shown.
+
+### ER diagrams
+
+A table's tab has two faces, **Data** and **Diagram**: its rows, and the
+table with the ones its keys link it to. A table opens on the diagram, then
+on whichever you picked last, and each is read only once you look at it.
+**View data**, a foreign key followed and a double click in a diagram always
+show the rows. **ER diagram** in the menu of a schema or a database draws all
+of its tables, in a tab of their own.
+
+Tables are boxes with their columns, primary keys and types; foreign keys are
+links.
+A crow's foot marks the side many rows point from, a bar the side with one,
+and a ring a key that may be empty. Links go around the other tables.
+
+- **Moving about**: drag the background to pan, the wheel zooms where the
+  mouse is (Shift + wheel goes sideways), `+`, `-` and `0` zoom and fit it
+  all. Drag a table to put it elsewhere; the arrange button lays them all
+  out again. What was moved is kept while the tab is open.
+- **Fewer tables**: the list button shows or hides them by name; **Show only
+  related tables** in a table's menu keeps the ones one, two or three keys
+  away. **Keys** and **Names** leave out the other columns.
+- Clicking a table marks its links, and light runs along them from each key
+  to what it points at; double-clicking opens its rows.
+- **Saving**: the whole diagram as SVG, or what is on screen as PNG.
 
 ### Editing rows
 
@@ -514,6 +544,23 @@ before signing with it.
 
 `VIOLET_HOME=<dir>` keeps config and logs under one directory.
 
+### Look and motion
+
+Violet is where the visible spectrum ends: every database keeps its own
+colour, and they meet in one place. The light in the interface always says
+something:
+
+- Along the title bar it is the **colour of the connection** the open tab
+  runs on: give production a red one and it shows before you run anything.
+- **Pulses** cross it while a query runs, and it flashes green or red once
+  when the query ends.
+- The status bar draws the last **round trips** as a line.
+
+Colours are in `src/gpui/theme.rs`, where a test holds every text colour to
+WCAG's 4.5:1 on every surface, light and dark. Durations and easings are in
+`src/gpui/motion.rs`. Nothing moves when the system asks for less motion, and
+nothing asks for frames once it has settled.
+
 ## Development
 
 ```sh
@@ -524,6 +571,8 @@ WASI_SDK_PATH=/opt/wasi-sdk scripts/package-providers.sh dist
 VIOLET_PROVIDER_INDEX=$PWD/dist/providers.json cargo run
 
 cargo test --workspace
+cargo test -p violet-query   # the statements' logic alone, in seconds
+cargo clippy --workspace --all-targets && cargo fmt --all --check
 # The PostgreSQL provider against a real server:
 docker run -d --rm -e POSTGRES_PASSWORD=violet -e POSTGRES_USER=violet -p 55499:5432 postgres:17-alpine
 VIOLET_TEST_PG=localhost:55499:violet:violet:violet cargo test -p violet-wasm

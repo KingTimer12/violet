@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 /// Pings kept per connection.
-const KEPT: usize = 30;
+pub const KEPT: usize = 30;
 
 /// A connection's recent round trips.
 #[derive(Clone, Debug, Default)]
@@ -21,6 +21,11 @@ impl Latency {
         }
         self.samples.push_back(rtt);
         self.at = Some(now);
+    }
+
+    /// The round trips kept, oldest first.
+    pub fn samples(&self) -> impl Iterator<Item = Duration> + '_ {
+        self.samples.iter().copied()
     }
 
     /// The latest round trip.
@@ -82,7 +87,7 @@ pub struct Metrics {
 
 impl Metrics {
     /// A connect starts at `now`.
-    pub fn connecting(&mut self, now: Instant) {
+    pub const fn connecting(&mut self, now: Instant) {
         self.connecting_since = Some(now);
     }
 
@@ -99,18 +104,18 @@ impl Metrics {
     }
 
     /// The connect failed.
-    pub fn connect_failed(&mut self) {
+    pub const fn connect_failed(&mut self) {
         self.connecting_since = None;
     }
 
     /// The user closed the session.
-    pub fn closed(&mut self) {
+    pub const fn closed(&mut self) {
         self.online_since = None;
         self.unanswered = 0;
     }
 
     /// The session was lost.
-    pub fn dropped(&mut self) {
+    pub const fn dropped(&mut self) {
         self.closed();
         self.drops += 1;
     }
@@ -120,17 +125,17 @@ impl Metrics {
         self.latency.record(rtt, now);
     }
 
-    pub fn ping_failed(&mut self) {
+    pub const fn ping_failed(&mut self) {
         self.unanswered += 1;
     }
 
     /// Pings keep failing though the session is still open.
-    pub fn not_answering(&self) -> bool {
+    pub const fn not_answering(&self) -> bool {
         self.unanswered >= UNANSWERED
     }
 
     /// Sessions opened after the first one.
-    pub fn reconnects(&self) -> u32 {
+    pub const fn reconnects(&self) -> u32 {
         self.connects.saturating_sub(1)
     }
 

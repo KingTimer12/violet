@@ -2,14 +2,15 @@
 //! keymap, and the dialog that changes them. The shortcuts themselves are
 //! in `ui::shortcuts`.
 
-use higanbana_gpui::components::{CodeEditor, 
-    Button, Callout, CalloutKind, Component, ComponentSize, Dialog, IconButton, ShortcutRecorder,
-    ShortcutRecorderState, Variant,
+use higanbana_gpui::components::{
+    Button, Callout, CalloutKind, CodeEditor, Component, ComponentSize, Dialog, IconButton,
+    ShortcutRecorder, ShortcutRecorderState, Variant,
 };
 use higanbana_gpui::prelude::*;
 use higanbana_gpui::{Keystroke, scroll};
 
 use super::Shell;
+use super::motion::Moves;
 use crate::ui::action::RunScope;
 use crate::ui::shortcuts::{self, Command, Key, Modifiers, Shortcut};
 
@@ -86,9 +87,8 @@ fn from_keystroke(stroke: &Keystroke) -> Option<Shortcut> {
     if other {
         return None;
     }
-    let key = Key::all().find(|key| {
-        Keystroke::parse(&key.token()).is_ok_and(|parsed| parsed.key == stroke.key)
-    })?;
+    let key = Key::all()
+        .find(|key| Keystroke::parse(&key.token()).is_ok_and(|parsed| parsed.key == stroke.key))?;
     let modifiers = Modifiers {
         command,
         alt: stroke.alt,
@@ -116,7 +116,7 @@ pub fn bindings() -> impl Iterator<Item = (Command, String)> {
 
 impl Shell {
     /// Whether a dialog is over the window: shortcuts then do nothing.
-    pub(super) fn dialog_open(&self) -> bool {
+    pub(super) const fn dialog_open(&self) -> bool {
         self.connection.open
             || self.vault.open
             || self.keys.open
@@ -173,11 +173,12 @@ impl Shell {
             return;
         }
         let active = self.tabs.get(self.active).map(|tab| tab.id);
-        // A data tab has no script: its query is Violet's.
+        // A data tab has no script, as its query is Violet's; nor has a
+        // diagram.
         let data = self
             .tabs
             .get(self.active)
-            .is_some_and(|tab| tab.reading.view.is_some());
+            .is_some_and(|tab| !tab.is_editor());
         if data
             && matches!(
                 command,
@@ -326,7 +327,7 @@ impl Shell {
             Some(shortcut) => self
                 .settings
                 .shortcuts
-                .insert(command.key().to_owned(), shortcuts::to_text(shortcut)),
+                .insert(command.key().to_owned(), shortcut.to_string()),
             None => self.settings.shortcuts.remove(command.key()),
         };
         shortcuts::apply(&self.settings.shortcuts);
@@ -359,7 +360,8 @@ impl Shell {
         if !self.keys.open {
             return dialog.render(cx);
         }
-        let mut rows = div().flex_col().gap(6.0);
+        let over = cx.theme().list_hover;
+        let mut rows = div().flex_col().gap(2.0);
         for (index, command) in COMMANDS.into_iter().enumerate() {
             let recorder = ShortcutRecorder::new(
                 ("shortcut", index),
@@ -385,15 +387,26 @@ impl Shell {
                 .and_then(|stroke| Keystroke::parse(&stroke).ok())
                 .map_or_else(String::new, |stroke| stroke.display());
             let reset = self
-                .tipped_at(reset, ("shortcut-reset", index), format!("Back to {default}"))
+                .tipped_at(
+                    reset,
+                    ("shortcut-reset", index),
+                    format!("Back to {default}"),
+                )
                 .render(cx);
             rows = rows.child(
                 div()
+                    .id(("shortcut-row", index))
+                    .py(4.0)
+                    .px(8.0)
                     .gap(8.0)
                     .items_center()
+                    .rounded(7.0)
+                    .hover(move |style| style.bg(over))
+                    .softly()
                     .child(div().flex_1().child(text(command.label())))
                     .child(recorder)
-                    .child(reset),
+                    // Nothing to go back to, nothing to press.
+                    .child(div().opacity(if changed { 1.0 } else { 0.0 }).child(reset)),
             );
         }
         let changed = COMMANDS
@@ -454,7 +467,7 @@ mod tests {
 
     #[test]
     fn a_minus_key_is_not_read_as_a_separator() {
-        let shortcut = shortcuts::parse("Command+Minus").expect("a shortcut");
+        let shortcut = "Command+Minus".parse().expect("a shortcut");
         let stroke = Keystroke::parse(&stroke_text(shortcut).expect("text")).expect("it parses");
         assert_eq!(from_keystroke(&stroke), Some(shortcut));
     }

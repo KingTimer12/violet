@@ -34,7 +34,7 @@ pub struct TableStats {
 
 impl Family {
     /// What the database cannot tell of a table, and why.
-    pub fn stats_gaps(self) -> &'static [&'static str] {
+    pub const fn stats_gaps(self) -> &'static [&'static str] {
         match self {
             Self::Postgres => &[],
             Self::MySql => &[

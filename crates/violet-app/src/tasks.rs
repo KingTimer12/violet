@@ -104,7 +104,7 @@ fn world_writable(path: &Path) -> bool {
 }
 
 #[cfg(not(unix))]
-fn world_writable(_path: &Path) -> bool {
+const fn world_writable(_path: &Path) -> bool {
     false
 }
 

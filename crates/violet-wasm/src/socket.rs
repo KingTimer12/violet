@@ -39,7 +39,7 @@ pub(crate) const MAX_OPENS: usize = 16;
 pub(crate) struct PlainBudget(AtomicUsize);
 
 impl PlainBudget {
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self(AtomicUsize::new(PLAIN_PREAMBLE))
     }
 
@@ -47,7 +47,8 @@ impl PlainBudget {
     /// that is more than is left.
     fn spend(&self, n: usize) -> bool {
         self.0
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+            // The count guards nothing but itself.
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
                 left.checked_sub(n)
             })
             .is_ok()
@@ -73,6 +74,8 @@ pub(crate) struct Kill {
 
 impl Kill {
     pub fn fire(&self) {
+        // Sequentially consistent, here and in `fired`: the flag goes before
+        // the wake, as waiting registers before it looks at the flag.
         self.fired.store(true, Ordering::SeqCst);
         self.notify.notify_waiters();
     }
@@ -295,7 +298,7 @@ impl Socket {
         Ok(())
     }
 
-    pub(crate) fn is_tls(&self) -> bool {
+    pub(crate) const fn is_tls(&self) -> bool {
         matches!(self.transport, Transport::Tls(_))
     }
 }

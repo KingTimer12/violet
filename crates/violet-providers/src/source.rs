@@ -1,6 +1,7 @@
 //! Where the catalogue and the providers are fetched from.
 
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::time::Duration;
 
 use violet_core::{DbError, ErrorKind, Result, is_loopback};
@@ -20,10 +21,12 @@ fn error(message: impl Into<String>) -> DbError {
     DbError::new(ErrorKind::Provider, message)
 }
 
-impl Source {
-    /// Parses a location, refusing plain HTTP to anything but loopback:
-    /// on a network, someone could swap the catalogue and its digests.
-    pub fn parse(location: &str) -> Result<Self> {
+impl FromStr for Source {
+    type Err = DbError;
+
+    /// Reads a location, refusing plain HTTP to anything but loopback: on a
+    /// network, someone could swap the catalogue and its digests.
+    fn from_str(location: &str) -> Result<Self> {
         let location = location.trim();
         if let Some(rest) = location.strip_prefix("http://") {
             let host = authority_host(rest);
@@ -46,11 +49,13 @@ impl Source {
         }
         Ok(Self::File(PathBuf::from(location)))
     }
+}
 
+impl Source {
     /// `reference` (an entry's `url`) resolved against this location.
     pub fn join(&self, reference: &str) -> Result<Self> {
         if reference.contains("://") {
-            let source = Self::parse(reference)?;
+            let source = reference.parse()?;
             // A web catalogue cannot point into the local disk.
             return match (self, &source) {
                 (Self::Web(_), Self::File(_)) => Err(error("A web catalogue named a local file")),
@@ -145,16 +150,32 @@ mod tests {
 
     #[test]
     fn plain_http_only_reaches_this_machine() {
-        assert!(Source::parse("https://example.com/providers.json").is_ok());
-        assert!(Source::parse("http://localhost:8000/providers.json").is_ok());
-        assert!(Source::parse("http://127.0.0.1/p.json").is_ok());
-        assert!(Source::parse("http://[::1]:80/p.json").is_ok());
-        assert!(Source::parse("http://example.com/p.json").is_err());
-        assert!(Source::parse("http://localhost@evil.com/p.json").is_err());
-        assert!(Source::parse("http://localhost.evil.com/p.json").is_err());
-        assert!(Source::parse("ftp://x/y").is_err());
+        assert!(
+            "https://example.com/providers.json"
+                .parse::<Source>()
+                .is_ok()
+        );
+        assert!(
+            "http://localhost:8000/providers.json"
+                .parse::<Source>()
+                .is_ok()
+        );
+        assert!("http://127.0.0.1/p.json".parse::<Source>().is_ok());
+        assert!("http://[::1]:80/p.json".parse::<Source>().is_ok());
+        assert!("http://example.com/p.json".parse::<Source>().is_err());
+        assert!(
+            "http://localhost@evil.com/p.json"
+                .parse::<Source>()
+                .is_err()
+        );
+        assert!(
+            "http://localhost.evil.com/p.json"
+                .parse::<Source>()
+                .is_err()
+        );
+        assert!("ftp://x/y".parse::<Source>().is_err());
         assert_eq!(
-            Source::parse("/tmp/p.json").ok(),
+            "/tmp/p.json".parse::<Source>().ok(),
             Some(Source::File("/tmp/p.json".into()))
         );
     }
@@ -180,16 +201,17 @@ mod tests {
 
     #[test]
     fn downloads_may_be_exactly_the_limit() {
-        let exact = Source::parse(&serve(b"hello")).expect("source");
+        let exact = Source::from_str(&serve(b"hello")).expect("source");
         assert_eq!(exact.read(5).expect("exact size"), b"hello");
-        let bigger = Source::parse(&serve(b"hello!")).expect("source");
+        let bigger = Source::from_str(&serve(b"hello!")).expect("source");
         assert!(bigger.read(5).is_err());
     }
 
     #[test]
     fn entries_resolve_next_to_their_catalogue() {
-        let web = Source::parse("https://github.com/o/r/releases/latest/download/providers.json")
-            .expect("web");
+        let web =
+            Source::from_str("https://github.com/o/r/releases/latest/download/providers.json")
+                .expect("web");
         assert_eq!(
             web.join("postgres-0.1.0.wasm").ok(),
             Some(Source::Web(
@@ -201,7 +223,7 @@ mod tests {
         assert!(web.join("/etc/passwd").is_err());
         assert!(web.join("../x.wasm").is_err());
 
-        let file = Source::parse("/srv/dist/providers.json").expect("file");
+        let file = Source::from_str("/srv/dist/providers.json").expect("file");
         assert_eq!(
             file.join("p.wasm").ok(),
             Some(Source::File("/srv/dist/p.wasm".into()))

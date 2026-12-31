@@ -7,6 +7,12 @@
 //! WASI_SDK_PATH=/opt/wasi-sdk scripts/package-providers.sh
 //! ```
 
+#![expect(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "helpers of tests fail by panicking"
+)]
+
 use std::path::{Path, PathBuf};
 
 use violet_core::{

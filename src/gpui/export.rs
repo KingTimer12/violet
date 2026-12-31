@@ -4,8 +4,8 @@
 use std::path::{Path, PathBuf};
 
 use higanbana_gpui::components::{
-    Button, Checkbox, Component, Dialog, DialogSize, SegmentedControl, Selection, Toast, Variant,
-    grid_clipboard, rows_to_delimited,
+    Button, Checkbox, Component, Dialog, DialogSize, SegmentedControl, Selection, Toast, ToastTone,
+    Variant, grid_clipboard, rows_to_delimited,
 };
 use higanbana_gpui::element::CODE_FONT;
 use higanbana_gpui::prelude::*;
@@ -16,7 +16,7 @@ use violet_core::{Dialect as _, Page, QueryOutput, Result, ResultSet, SqlDialect
 use super::{Shell, Tab, answer_picker, error_toast};
 use crate::export::{self, Format};
 use crate::ui::copy_flow;
-use crate::ui::export_flow::{PendingExport, file_stem, save};
+use crate::ui::export_flow::{Export, PendingExport, file_stem, save};
 use crate::ui::workspace::thousands;
 
 /// The picked cells on their way to the clipboard in some format.
@@ -158,6 +158,7 @@ impl Shell {
                         dialect,
                     },
                 );
+                shell.write_exports(cx);
             }
             cx.notify();
         });
@@ -197,18 +198,44 @@ impl Shell {
             return;
         }
         if let Some(grid) = tab.grid() {
-            let toast = written(&pending, grid.set(), false);
-            self.toasts.push(toast);
+            let set = grid.set().clone();
+            self.to_write.push(Export {
+                pending,
+                set,
+                more: false,
+            });
         }
     }
 
-    /// Writes an export once its rows are read.
-    pub(super) fn export_read(&mut self, pending: &PendingExport, result: Result<QueryOutput>) {
+    /// Writes the exports that have their rows, away from the interface: a
+    /// large workbook takes a while to pack.
+    pub(super) fn write_exports(&mut self, cx: &mut EventCx) {
+        for export in std::mem::take(&mut self.to_write) {
+            self.writing += 1;
+            cx.spawn(
+                move || save(&export.pending, &export.set, export.more),
+                |shell: &mut Self, saved, cx| {
+                    shell.writing -= 1;
+                    shell.toasts.push(match saved {
+                        Ok(message) => Toast::new(message).tone(ToastTone::Success),
+                        Err(error) => error_toast("Could not export the rows", error),
+                    });
+                    cx.notify();
+                },
+            );
+        }
+    }
+
+    /// The rows of an export were read: [`Self::write_exports`] writes them.
+    pub(super) fn export_read(&mut self, pending: PendingExport, result: Result<QueryOutput>) {
         let toast = match result {
             Ok(output) => {
                 let more = output.page.is_some_and(|page| page.has_more);
-                match output.sets.iter().find(|set| set.has_rows()) {
-                    Some(set) => written(pending, set, more),
+                match output.sets.into_iter().find(ResultSet::has_rows) {
+                    Some(set) => {
+                        self.to_write.push(Export { pending, set, more });
+                        return;
+                    }
                     None => error_toast("Could not export the rows", "The query returned no rows."),
                 }
             }
@@ -383,12 +410,5 @@ impl Shell {
                     }),
             )
             .render(cx)
-    }
-}
-
-fn written(pending: &PendingExport, set: &ResultSet, more: bool) -> Toast {
-    match save(pending, set, more) {
-        Ok(message) => Toast::new(message),
-        Err(error) => error_toast("Could not export the rows", error),
     }
 }

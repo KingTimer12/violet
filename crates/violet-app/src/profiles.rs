@@ -290,7 +290,8 @@ mod tests {
 
     fn service() -> (ProfileService, Arc<Secrets>) {
         let secrets = Arc::new(Secrets::default());
-        let (service, error) = ProfileService::load(Arc::new(Memory::default()), secrets.clone());
+        let (service, error) =
+            ProfileService::load(Arc::new(Memory::default()), Arc::clone(&secrets) as _);
         assert!(error.is_none());
         (service, secrets)
     }
@@ -362,7 +363,8 @@ mod tests {
         let secrets = Arc::new(Secrets::default());
         let mut profile = ConnectionProfile::new(DriverId::new("postgres"), 5432);
         profile.host = "prod.example.com".to_owned();
-        let (mut service, _) = ProfileService::load(repository.clone(), secrets.clone());
+        let (mut service, _) =
+            ProfileService::load(Arc::clone(&repository) as _, Arc::clone(&secrets) as _);
         service
             .upsert(profile.clone(), Some(&Secret::new("pw")))
             .expect("save");
@@ -376,7 +378,7 @@ mod tests {
                 folders: Vec::new(),
             })
             .expect("tamper");
-        let (mut service, _) = ProfileService::load(repository, secrets.clone());
+        let (mut service, _) = ProfileService::load(repository, Arc::clone(&secrets) as _);
         assert_eq!(
             secrets
                 .get(tampered.id, &tampered.secret_target())
@@ -405,7 +407,7 @@ mod tests {
             .upsert(kept.clone(), Some(&Secret::new("here")))
             .expect("save");
 
-        let mut replaced = kept.clone();
+        let mut replaced = kept;
         replaced.name = "From backup".to_owned();
         let added = ConnectionProfile::new(DriverId::new("mysql"), 3306);
         let backup = SavedProfiles {

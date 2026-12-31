@@ -18,6 +18,7 @@ use crate::health::bytes;
 use crate::stats::TableStats;
 use crate::ui::key_flow::KeyOp;
 use crate::ui::state::{Link, Loadable};
+use crate::ui::workspace::TableView;
 use crate::ui::{definition_flow, rename_flow, stats_flow};
 
 /// A definition being read.
@@ -51,7 +52,7 @@ pub struct NamePrompt {
 }
 
 impl NamePrompt {
-    pub fn is_open(&self) -> bool {
+    pub const fn is_open(&self) -> bool {
         self.ask.is_some()
     }
 }
@@ -157,7 +158,7 @@ impl Shell {
                 tab.connection == Some(connection)
                     && tab.title == title
                     && tab.file.is_none()
-                    && tab.reading.view.is_none()
+                    && tab.is_editor()
             })
             .map(|tab| tab.id);
         if let Some(tab) = open {
@@ -356,11 +357,7 @@ impl Shell {
     /// Deletes the database once its phrase was typed exactly.
     pub(super) fn drop_database(&mut self) {
         let typed = self.drop_prompt.typed.text();
-        let Some(ask) = self
-            .drop_prompt
-            .ask
-            .take_if(|ask| ask.phrase == typed)
-        else {
+        let Some(ask) = self.drop_prompt.ask.take_if(|ask| ask.phrase == typed) else {
             return;
         };
         if !self.link(ask.connection).is_online() {
@@ -407,7 +404,12 @@ impl Shell {
 
     /// Data tabs open on what was renamed read it by its new name.
     fn renamed(&mut self, id: ConnectionId, from: &str, to: &str, what: &Renamed) {
-        for tab in self.tabs.iter_mut().filter(|tab| tab.connection == Some(id)) {
+        let mut stale = Vec::new();
+        for tab in self
+            .tabs
+            .iter_mut()
+            .filter(|tab| tab.connection == Some(id))
+        {
             let Some(view) = &mut tab.reading.view else {
                 continue;
             };
@@ -419,8 +421,16 @@ impl Shell {
                         to.clone_into(&mut tab.title);
                     }
                 }
-                _ => {}
+                _ => continue,
             }
+            // Its diagram knows it by the old name.
+            if tab.diagram.take().is_some() && tab.drawing {
+                stale.push(tab.id);
+            }
+        }
+        for tab in stale {
+            self.show_table(tab, TableView::Diagram);
+            self.reload_diagram(tab);
         }
     }
 
@@ -627,9 +637,7 @@ impl Shell {
                 div()
                     .gap(8.0)
                     .items_center()
-                    .child(
-                        text(ask.phrase.clone()).font_family(higanbana_gpui::element::CODE_FONT),
-                    )
+                    .child(text(ask.phrase.clone()).font_family(higanbana_gpui::element::CODE_FONT))
                     .child(
                         Button::new("drop-copy", "Copy")
                             .variant(Variant::Ghost)
@@ -773,7 +781,11 @@ fn indexes(stats: &TableStats, theme: &higanbana_gpui::Theme) -> Element<Shell> 
         let mut row = div().gap(8.0).items_center().child(
             text(index.name.clone())
                 .font_family(higanbana_gpui::element::CODE_FONT)
-                .text_color(if unused { theme.warning } else { theme.foreground }),
+                .text_color(if unused {
+                    theme.warning
+                } else {
+                    theme.foreground
+                }),
         );
         if let Some(scans) = index.scans {
             row = row.child(text(format!("{scans:.0} scans")).text_color(theme.muted_foreground));

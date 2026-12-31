@@ -292,9 +292,44 @@ do zero. Os testes ligam `set_reduce_motion(true)` antes (`tests.rs`, `still`).
 
 ## Barra de título e fonte no Windows
 
+- **Um diálogo aberto trava a moldura.** O Violet usa `Decorations::CustomWithButtons` também no
+  Windows. Com um overlay modal, `Tree::hit_regions` marca a janela toda como `Client`, então não dá
+  para arrastar, e `dismiss_outside` trata o clique em minimizar, maximizar ou fechar como clique
+  fora: fecha o diálogo e engole o clique. Cabe à lib: deixar valendo, por cima do modal, as regiões
+  `window_drag`/`window_control` e os botões dentro delas que chamam `window_command`.
+- **Os cantos ficam retos com a barra do app** no Windows 11. O Violet pede
+  `DWMWA_WINDOW_CORNER_PREFERENCE` = `DWMWCP_ROUND` (`crates/violet-window`). Cabe à lib, em
+  `hg_window_set_decorations`.
 - **A barra nativa não segue o tema**: com `Decorations::Native` ela fica clara mesmo com o app
   escuro. O Violet pega o HWND com `App::on_window` e pede `DWMWA_USE_IMMERSIVE_DARK_MODE`
   (`crates/violet-window`). Cabe à lib: ela já sabe qual é o tema e quando ele muda.
 - **Família de fonte ausente cai em Segoe UI sem aviso.** O DirectWrite chama a
   `InterVariable.ttf` de "Inter Variable Text" (por causa do eixo óptico), não "Inter Variable".
   Um aviso no stderr quando a reserva entra teria mostrado isso no primeiro dia.
+
+## Diagrama ER
+
+Feito no app, sem componente da lib (`src/gpui/diagram.rs`): tabelas em `div`, ligações e pontos do
+fundo em `Shader`, zoom e deslocamento com `scale`/`translate` num elemento de tamanho zero, e `cx.memo`
+por tabela. Nada aqui precisa virar padrão da lib; fica anotado o que se achou no caminho.
+
+- **Cada shader e cada recorte é um desenho.** 3.400 ligações custavam ~90 ms por quadro no envio.
+  Abaixo de 20% de zoom elas viram `div`s finas, desenhadas antes de todas as tabelas, e os nomes
+  depois: três lotes no total, ~7 ms com 3.000 tabelas na tela.
+- Resolvido na `5430074`: o clique segue o elemento quando o `mouse_down` muda a ordem dos irmãos (saiu
+  a contagem de duplo clique do app), e `on_wheel_event` diz onde está o mouse.
+- **Não há como desenhar fora da tela**: o PNG sai de `capture_frame`, então é só o que está à vista. O
+  diagrama inteiro sai em SVG, escrito pelo app.
+
+## Visual "espectro"
+
+A luz da barra de título e das boas-vindas é do app (`src/gpui/light.rs`, `motion.rs`). O que faltava
+na lib veio na `5430074`, e os contornos saíram:
+
+- O anel de foco pinta só por fora do campo: saíram o fundo opaco e a lupa desenhada pelo app.
+- `Toaster` mostra o tom do aviso, e o erro deixou de ser um bloco cheio: saiu a pilha de avisos do app.
+- `Button` e `IconButton` trocam de cor com transição.
+- `EventCx::set_theme` tem cross-fade: saiu o `set_system_theme` com o mesmo tema duas vezes.
+- `Splitter::line_color`: as linhas da moldura usam `sidebar_border`.
+
+Ainda falta: o `Toaster` não tem recuo configurável, então os avisos cobrem a barra de status.

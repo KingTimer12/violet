@@ -86,7 +86,7 @@ fn redis_profile(text: &str) -> Result<String, String> {
 }
 
 /// The cheapest statement of the language, to time a round trip with.
-pub fn ping(language: Language) -> &'static str {
+pub const fn ping(language: Language) -> &'static str {
     match language {
         Language::Sql => "SELECT 1",
         Language::Redis => "PING",
@@ -167,7 +167,7 @@ pub fn redis_profile_report(sets: &[ResultSet]) -> Option<ResultSet> {
 }
 
 /// The extension scripts are saved with, without the dot.
-pub fn extension(language: Language) -> &'static str {
+pub const fn extension(language: Language) -> &'static str {
     match language {
         Language::Redis => "redis",
         Language::Sql | Language::Mongodb => "sql",
@@ -175,7 +175,7 @@ pub fn extension(language: Language) -> &'static str {
 }
 
 /// What an editor of the language is called in menus.
-pub fn editor_name(language: Language) -> &'static str {
+pub const fn editor_name(language: Language) -> &'static str {
     match language {
         Language::Redis => "Redis editor",
         Language::Sql | Language::Mongodb => "SQL editor",
@@ -237,7 +237,8 @@ mod tests {
             cell_set(Some("90000")),
         ];
         let report = redis_profile_report(&sets).expect("a report");
-        let rows: Vec<Vec<Option<String>>> = report.rows.iter().map(|row| row.to_vec()).collect();
+        let rows: Vec<Vec<Option<String>>> =
+            report.rows.iter().map(violet_core::Row::to_vec).collect();
         assert_eq!(rows[0], [Some("Type".into()), Some("hash".into())]);
         assert_eq!(rows[1][1].as_deref(), Some("2.0 KiB (2048 bytes)"));
         assert_eq!(rows[2][1].as_deref(), Some("listpack"));

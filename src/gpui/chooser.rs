@@ -33,7 +33,12 @@ impl Shell {
         };
         let picked = self.settings.schema_filters.get(&scope).cloned();
         self.chooser = ChooserDialog {
-            choice: Some(Chooser::new(TreeFilter::Schemas, scope, all.to_vec(), picked)),
+            choice: Some(Chooser::new(
+                TreeFilter::Schemas,
+                scope,
+                all.to_vec(),
+                picked,
+            )),
             filter: TextInputState::default(),
         };
     }
@@ -168,7 +173,7 @@ impl Shell {
                 .placeholder(format!("Filter {noun}"))
                 .on_change(|shell: &mut Self, filter, cx| {
                     if let Some(choice) = &mut shell.chooser.choice {
-                        choice.filter = filter.to_owned();
+                        filter.clone_into(&mut choice.filter);
                     }
                     cx.notify();
                 })

@@ -4,6 +4,8 @@
 //! the settings by command name, as text such as `Command+Shift+F`.
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
 use std::sync::RwLock;
 
 /// A key, by the name the settings keep it under.
@@ -271,7 +273,10 @@ pub fn get(command: Command) -> Shortcut {
 pub fn apply(changed: &BTreeMap<String, String>) {
     let mut keymap = DEFAULTS;
     for command in Command::ALL {
-        if let Some(shortcut) = changed.get(command.key()).and_then(|text| parse(text)) {
+        if let Some(shortcut) = changed
+            .get(command.key())
+            .and_then(|text| text.parse().ok())
+        {
             keymap[command as usize] = shortcut;
         }
     }
@@ -287,21 +292,21 @@ pub fn taken_by(shortcut: Shortcut) -> Option<Command> {
         .find(|command| get(*command) == shortcut)
 }
 
-/// `shortcut` as the settings keep it: `Command+Shift+F`.
-pub fn to_text(shortcut: Shortcut) -> String {
-    let mut parts = Vec::new();
-    let modifiers = shortcut.modifiers;
-    if modifiers.command {
-        parts.push("Command");
+/// As the settings keep it: `Command+Shift+F`.
+impl fmt::Display for Shortcut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let modifiers = self.modifiers;
+        for (on, name) in [
+            (modifiers.command, "Command+"),
+            (modifiers.alt, "Alt+"),
+            (modifiers.shift, "Shift+"),
+        ] {
+            if on {
+                f.write_str(name)?;
+            }
+        }
+        f.write_str(self.key.0)
     }
-    if modifiers.alt {
-        parts.push("Alt");
-    }
-    if modifiers.shift {
-        parts.push("Shift");
-    }
-    parts.push(shortcut.key.0);
-    parts.join("+")
 }
 
 /// Whether `shortcut` is one text fields need: copying, pasting, undoing.
@@ -315,20 +320,40 @@ pub fn reserved(shortcut: Shortcut) -> bool {
         )
 }
 
-/// Reads [`to_text`]'s form back; `Ctrl` and `Cmd` stand for `Command`.
-pub fn parse(text: &str) -> Option<Shortcut> {
-    let mut parts: Vec<&str> = text.split('+').map(str::trim).collect();
-    let key = Key::from_name(parts.pop()?)?;
-    let mut modifiers = Modifiers::NONE;
-    for part in parts {
-        match part.to_ascii_lowercase().as_str() {
-            "command" | "ctrl" | "cmd" => modifiers.command = true,
-            "alt" | "option" => modifiers.alt = true,
-            "shift" => modifiers.shift = true,
-            _ => return None,
-        }
+/// A text that is no shortcut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NotAShortcut;
+
+impl fmt::Display for NotAShortcut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("not a shortcut: a key after any of Command, Alt and Shift")
     }
-    Some(Shortcut::new(modifiers, key))
+}
+
+impl std::error::Error for NotAShortcut {}
+
+/// Reads what [`Display`](fmt::Display) writes; `Ctrl` and `Cmd` stand for
+/// `Command`.
+impl FromStr for Shortcut {
+    type Err = NotAShortcut;
+
+    fn from_str(text: &str) -> Result<Self, NotAShortcut> {
+        let (names, key) = match text.rsplit_once('+') {
+            Some((names, key)) => (Some(names), key),
+            None => (None, text),
+        };
+        let key = Key::from_name(key.trim()).ok_or(NotAShortcut)?;
+        let mut modifiers = Modifiers::NONE;
+        for name in names.into_iter().flat_map(|names| names.split('+')) {
+            match name.trim().to_ascii_lowercase().as_str() {
+                "command" | "ctrl" | "cmd" => modifiers.command = true,
+                "alt" | "option" => modifiers.alt = true,
+                "shift" => modifiers.shift = true,
+                _ => return Err(NotAShortcut),
+            }
+        }
+        Ok(Self::new(modifiers, key))
+    }
 }
 
 #[cfg(test)]
@@ -339,11 +364,11 @@ mod tests {
     fn shortcuts_read_back_as_written() {
         for command in Command::ALL {
             let shortcut = command.default_shortcut();
-            assert_eq!(parse(&to_text(shortcut)), Some(shortcut));
+            assert_eq!(shortcut.to_string().parse(), Ok(shortcut));
         }
         assert_eq!(
-            parse("Ctrl+Alt+K"),
-            Some(Shortcut::new(
+            "Ctrl+Alt+K".parse(),
+            Ok(Shortcut::new(
                 Modifiers {
                     alt: true,
                     ..Modifiers::COMMAND
@@ -351,9 +376,9 @@ mod tests {
                 Key("K")
             ))
         );
-        assert_eq!(parse("Hyper+K"), None);
-        assert_eq!(parse("Alt+AltLeft"), None);
-        assert_eq!(parse("Command+Nope"), None);
+        for wrong in ["Hyper+K", "Alt+AltLeft", "Command+Nope", "", "+"] {
+            assert_eq!(wrong.parse::<Shortcut>(), Err(NotAShortcut), "{wrong}");
+        }
     }
 
     #[test]

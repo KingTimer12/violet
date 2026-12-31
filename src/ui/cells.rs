@@ -12,7 +12,7 @@ pub enum Look {
     Text,
     /// A check box, for the values that read as true or false.
     Boolean,
-    /// Well-known binary (PostGIS, MySQL), shown as well-known text.
+    /// Well-known binary (`PostGIS`, MySQL), shown as well-known text.
     Geometry,
 }
 

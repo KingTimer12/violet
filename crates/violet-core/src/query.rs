@@ -1,5 +1,6 @@
 //! The results of running SQL.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 /// A column of a result set.
@@ -31,7 +32,7 @@ pub struct ResultSet {
 
 impl ResultSet {
     #[must_use]
-    pub fn has_rows(&self) -> bool {
+    pub const fn has_rows(&self) -> bool {
         !self.columns.is_empty()
     }
 }
@@ -42,9 +43,17 @@ impl ResultSet {
 /// scatters them across the heap; ten thousand rows of twenty columns are
 /// two hundred thousand allocations. Here the whole grid is two: the text
 /// and the end offset of each cell, so reading a row walks memory in order.
+///
+/// Clones share the cells until one of them changes: a result is held by the
+/// cache, by the grid that shows it and by an export being written at once.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Rows {
     width: usize,
+    cells: Arc<Cells>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Cells {
     text: String,
     /// Where each cell's text ends in `text`; [`NULL`] marks SQL `NULL`.
     ends: Vec<usize>,
@@ -66,41 +75,40 @@ impl Rows {
     /// Appends a row. Missing cells are `NULL` and extra ones are dropped,
     /// so every row is `width` wide. A grid made without a width takes the
     /// first row's.
-    pub fn push<'a>(&mut self, cells: impl IntoIterator<Item = Option<&'a str>>) {
-        let start = self.ends.len();
-        for cell in cells {
-            if let Some(text) = cell {
-                self.text.push_str(text);
-                self.ends.push(self.text.len());
+    pub fn push<'a>(&mut self, row: impl IntoIterator<Item = Option<&'a str>>) {
+        let Cells { text, ends } = Arc::make_mut(&mut self.cells);
+        let start = ends.len();
+        for cell in row {
+            if let Some(cell) = cell {
+                text.push_str(cell);
+                ends.push(text.len());
             } else {
-                self.ends.push(self.text.len() | NULL);
+                ends.push(text.len() | NULL);
             }
         }
         if self.width == 0 && start == 0 {
-            self.width = self.ends.len();
+            self.width = ends.len();
         }
         let end = start + self.width;
-        if self.ends.len() > end {
-            self.text.truncate(self.ends[end - 1] & !NULL);
-            self.ends.truncate(end);
+        if ends.len() > end {
+            text.truncate(ends[end - 1] & !NULL);
+            ends.truncate(end);
         }
-        while self.ends.len() < end {
-            self.ends.push(self.text.len() | NULL);
-        }
+        ends.resize(end, text.len() | NULL);
     }
 
     #[must_use]
     pub fn len(&self) -> usize {
-        self.ends.len().checked_div(self.width).unwrap_or(0)
+        self.cells.ends.len().checked_div(self.width).unwrap_or(0)
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.ends.is_empty()
+        self.cells.ends.is_empty()
     }
 
     #[must_use]
-    pub fn width(&self) -> usize {
+    pub const fn width(&self) -> usize {
         self.width
     }
 
@@ -123,21 +131,23 @@ impl Rows {
     /// Bytes of text held, for sizing exports.
     #[must_use]
     pub fn text_len(&self) -> usize {
-        self.text.len()
+        self.cells.text.len()
     }
 
     /// Roughly the heap the grid holds, for cache budgets.
     #[must_use]
     pub fn heap_size(&self) -> usize {
-        self.text.capacity() + self.ends.capacity() * std::mem::size_of::<usize>()
+        self.cells.text.capacity() + self.cells.ends.capacity() * std::mem::size_of::<usize>()
     }
 
     /// Keeps the first `rows` rows.
     pub fn truncate(&mut self, rows: usize) {
-        let cells = rows.saturating_mul(self.width);
-        if cells < self.ends.len() {
-            self.text.truncate(self.cell_start(cells));
-            self.ends.truncate(cells);
+        let kept = rows.saturating_mul(self.width);
+        if kept < self.cells.ends.len() {
+            let start = self.cell_start(kept);
+            let cells = Arc::make_mut(&mut self.cells);
+            cells.text.truncate(start);
+            cells.ends.truncate(kept);
         }
     }
 
@@ -172,8 +182,10 @@ impl Rows {
         }
         (previous == text.len()).then_some(Self {
             width,
-            text,
-            ends: converted,
+            cells: Arc::new(Cells {
+                text,
+                ends: converted,
+            }),
         })
     }
 
@@ -182,16 +194,13 @@ impl Rows {
     pub fn append(&mut self, other: &Self) {
         if self.width == other.width || self.is_empty() {
             if self.is_empty() {
-                self.width = other.width;
+                self.clone_from(other);
+                return;
             }
-            let base = self.text.len();
-            self.text.push_str(&other.text);
-            self.ends.extend(
-                other
-                    .ends
-                    .iter()
-                    .map(|end| ((end & !NULL) + base) | (end & NULL)),
-            );
+            let Cells { text, ends } = Arc::make_mut(&mut self.cells);
+            let base = text.len();
+            text.push_str(&other.cells.text);
+            ends.extend((other.cells.ends.iter()).map(|end| ((end & !NULL) + base) | (end & NULL)));
         } else {
             for row in other.iter() {
                 self.push(row.iter());
@@ -201,12 +210,12 @@ impl Rows {
 
     fn cell_start(&self, cell: usize) -> usize {
         cell.checked_sub(1)
-            .map_or(0, |previous| self.ends[previous] & !NULL)
+            .map_or(0, |previous| self.cells.ends[previous] & !NULL)
     }
 
     fn cell(&self, cell: usize) -> Option<&str> {
-        let end = self.ends[cell];
-        (end & NULL == 0).then(|| &self.text[self.cell_start(cell)..end])
+        let end = self.cells.ends[cell];
+        (end & NULL == 0).then(|| &self.cells.text[self.cell_start(cell)..end])
     }
 }
 
@@ -231,14 +240,13 @@ impl<'a> Row<'a> {
         // Slicing the row once leaves one bounds check, not one per cell, and
         // each cell starts where the previous one ended.
         let mut start = rows.cell_start(first);
-        rows.ends[first..first + rows.width]
-            .iter()
-            .map(move |&end| {
-                let stop = end & !NULL;
-                let cell = (end & NULL == 0).then(|| &rows.text[start..stop]);
-                start = stop;
-                cell
-            })
+        let Cells { text, ends } = &*rows.cells;
+        ends[first..first + rows.width].iter().map(move |&end| {
+            let stop = end & !NULL;
+            let cell = (end & NULL == 0).then(|| &text[start..stop]);
+            start = stop;
+            cell
+        })
     }
 
     #[must_use]
@@ -257,6 +265,17 @@ pub struct QueryOutput {
     /// How old the result was when it came from the cache instead of the
     /// server.
     pub cached: Option<Duration>,
+}
+
+/// What a script's own transaction statements do, as the interface reads
+/// them: Violet then neither opens one for it nor loses track.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TxControl {
+    /// A statement opens a transaction: `BEGIN`, `START TRANSACTION`.
+    pub begins: bool,
+    /// Whether one is open after the last statement that opens or ends one
+    /// (`COMMIT`, `ROLLBACK`, `END`); `None` without such statements.
+    pub open_after: Option<bool>,
 }
 
 /// A window of a query's rows, as a data view fetches them.
@@ -361,6 +380,27 @@ mod tests {
         let mut empty = Rows::default();
         empty.append(&next);
         assert_eq!((empty.width(), empty.len()), (2, 2));
+    }
+
+    #[test]
+    fn clones_share_the_cells_until_one_changes() {
+        let mut rows = Rows::new(1);
+        rows.push([Some("a")]);
+        let kept = rows.clone();
+        assert!(Arc::ptr_eq(&rows.cells, &kept.cells));
+        rows.push([Some("b")]);
+        assert_eq!((rows.len(), kept.len()), (2, 1));
+        assert_eq!(kept.get(0, 0), Some(Some("a")));
+        // Cut to what it holds, it is still the same.
+        let whole = rows.clone();
+        rows.truncate(5);
+        assert!(Arc::ptr_eq(&rows.cells, &whole.cells));
+        rows.truncate(1);
+        assert_eq!((&rows, whole.len()), (&kept, 2));
+        let mut empty = Rows::default();
+        empty.append(&whole);
+        assert!(Arc::ptr_eq(&empty.cells, &whole.cells));
+        assert_eq!(empty.width(), 1);
     }
 
     #[test]

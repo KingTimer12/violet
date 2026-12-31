@@ -304,12 +304,9 @@ mod tests {
         let bin = folder.install(&download(), &bytes).expect("installed");
         assert!(bin.join("pg_dump").is_file());
         assert!(!bin.join("postgres").exists());
-        assert!(
-            bin.parent()
-                .expect("parent")
-                .join("lib/libpq.dylib")
-                .exists()
-        );
+        // Links are made on Unix alone; Windows archives have none.
+        let link = bin.parent().expect("parent").join("lib/libpq.dylib");
+        assert_eq!(link.exists(), cfg!(unix));
         assert!(!bin.parent().expect("parent").join("share").exists());
         #[cfg(unix)]
         {

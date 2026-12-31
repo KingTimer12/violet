@@ -16,7 +16,7 @@ use violet_core::{
     Canceller, ColumnInfo, ConnectionId, ConnectionProfile, Credentials, DbError, DbObject, Driver,
     DriverId, DriverInfo, EntryPage, ErrorKind, ExecLimits, ForeignKey, Language, ManualCommit,
     OrderBy, Page, PageInfo, QueryOutput, Result, ResultSet, Secret, ServerInfo, Session, Task,
-    TaskKind, TaskRequest, TaskSettings, ToolCommand,
+    TaskKind, TaskRequest, TaskSettings, ToolCommand, TxControl, sqlite_foreign_keys,
 };
 
 use crate::registry::DriverRegistry;
@@ -75,17 +75,6 @@ pub struct Transaction {
     pub open: bool,
     /// Runs that may have written since it opened.
     pub writes: u32,
-}
-
-/// What a script's own transaction statements do, as the interface reads
-/// them: Violet then neither opens one for it nor loses track.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct TxControl {
-    /// A statement opens a transaction: `BEGIN`, `START TRANSACTION`.
-    pub begins: bool,
-    /// Whether one is open after the last statement that opens or ends one
-    /// (`COMMIT`, `ROLLBACK`, `END`); `None` without such statements.
-    pub open_after: Option<bool>,
 }
 
 /// What the user asks of a connection's transaction.
@@ -576,7 +565,10 @@ impl Shared {
     /// and inside the connection's transaction. `schema`, for drivers that
     /// are not SQL, is where it runs; SQL names its schemas itself.
     #[hotpath::measure]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one call each, all of them needed to run a query"
+    )]
     async fn query(
         &self,
         request: RequestId,
@@ -630,7 +622,10 @@ impl Shared {
     /// [`Shared::query`] once the transaction is settled. Inside an open
     /// one the cache is left alone: its rows may be rolled back, and a
     /// change token may not move until it ends.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one call each, all of them needed to run a query"
+    )]
     async fn query_in(
         &self,
         request: RequestId,
@@ -888,7 +883,7 @@ impl Backend {
 
     /// The most rows one result may hold.
     #[must_use]
-    pub fn max_rows(&self) -> usize {
+    pub const fn max_rows(&self) -> usize {
         self.limits.max_rows
     }
 
@@ -1241,7 +1236,19 @@ impl Backend {
                 let Some(sql) = session.dialect().foreign_keys(&schema) else {
                     return Ok(Vec::new());
                 };
-                Ok(foreign_keys_from(&session.execute(&sql, limits).await?))
+                let sets = match session.execute(&sql, limits).await {
+                    // SQLite's provider describes a standard dialect, but
+                    // keeps its catalog elsewhere.
+                    Err(error) => match (session.server_info().await, sqlite_foreign_keys(&schema))
+                    {
+                        (Ok(server), Some(sql)) if server.version.starts_with("SQLite") => {
+                            session.execute(&sql, limits).await?
+                        }
+                        _ => return Err(error),
+                    },
+                    sets => sets?,
+                };
+                Ok(foreign_keys_from(&sets))
             }
             .await;
             shared.emit(Event::ForeignKeys { id, schema, result });

@@ -6,15 +6,14 @@
 //! (`generation` goes up); the `TreeView` flattens it only then.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 
 use higanbana_gpui::components::{ChildState, Children, NodeId, NodeStatus, matches_filter};
 use higanbana_gpui::{Color, Theme, rgb};
-use violet_core::{
-    ColumnInfo, ConnectionId, ConnectionProfile, DbObject, Language, ObjectKind,
-};
+use violet_core::{ColumnInfo, ConnectionId, ConnectionProfile, DbObject, Language, ObjectKind};
 use violet_storage::{SavedScript, ScriptFolder};
 
 use crate::dialect::Family;
@@ -239,9 +238,7 @@ impl TreeModel {
             Some(Loadable::Idle | Loadable::Loading) => Branch::Loading,
             Some(Loadable::Failed(error)) => Branch::Error(error.clone()),
             Some(Loadable::Ready(all)) => {
-                let picked = explorer
-                    .database_filters
-                    .get(&Explorer::database_scope(id));
+                let picked = explorer.database_filters.get(&Explorer::database_scope(id));
                 let mut kids: Vec<_> = all
                     .iter()
                     .filter(|name| picked.is_none_or(|picked| picked.contains(*name)))
@@ -404,10 +401,7 @@ impl TreeModel {
             ));
         }
         if more && !keys.loading {
-            kids.push(self.add(
-                NodeKey::MoreKeys(id, entry.1),
-                "Load more keys…".to_owned(),
-            ));
+            kids.push(self.add(NodeKey::MoreKeys(id, entry.1), "Load more keys…".to_owned()));
         }
         self.branches.insert(node, Branch::Nodes(kids));
         node
@@ -459,10 +453,7 @@ impl TreeModel {
                 self.details.insert(node, items.len().to_string());
                 let mut kids = Vec::with_capacity(items.len().max(1));
                 for item in items.iter() {
-                    let kid = self.add(
-                        NodeKey::Item(id, folder, item.clone()),
-                        item.name.clone(),
-                    );
+                    let kid = self.add(NodeKey::Item(id, folder, item.clone()), item.name.clone());
                     if let Some(detail) = &item.detail {
                         self.details.insert(kid, detail.clone());
                     }
@@ -559,9 +550,11 @@ impl TreeModel {
             self.branches.insert(node, Branch::Nodes(kids));
             nodes.push(node);
         }
-        for script in saved.scripts.iter().filter(|script| {
-            here(script.connection, &script.database) && script.folder == folder
-        }) {
+        for script in saved
+            .scripts
+            .iter()
+            .filter(|script| here(script.connection, &script.database) && script.folder == folder)
+        {
             let node = self.add(NodeKey::Script(script.clone()), script.name.clone());
             self.say_database(node, own, &script.database);
             nodes.push(node);
@@ -676,7 +669,14 @@ impl TreeModel {
             NodeKey::Connection(id) => (0u8, id).hash(&mut hasher),
             NodeKey::Schema(id, schema) => (1u8, id, schema).hash(&mut hasher),
             NodeKey::Object(id, object) => {
-                (2u8, id, &object.schema, &object.name, object.kind, &object.subtype)
+                (
+                    2u8,
+                    id,
+                    &object.schema,
+                    &object.name,
+                    object.kind,
+                    &object.subtype,
+                )
                     .hash(&mut hasher);
             }
             NodeKey::Scripts(id, _) => (3u8, id).hash(&mut hasher),
@@ -734,9 +734,7 @@ impl TreeModel {
             NodeKey::Connection(_) | NodeKey::Database(..) | NodeKey::Folder(..) => {
                 self.links.get(&id).map(Into::into)
             }
-            NodeKey::HiddenDatabases(..) => {
-                Some("Choose the databases to show".into())
-            }
+            NodeKey::HiddenDatabases(..) => Some("Choose the databases to show".into()),
             NodeKey::Item(_, _, item) => match (&item.schema, &item.table) {
                 (Some(schema), Some(table)) => Some(format!("On {schema}.{table}").into()),
                 _ => None,
@@ -759,7 +757,9 @@ impl TreeModel {
     /// made.
     pub fn opens_on_click(&self, id: NodeId) -> bool {
         match self.keys.get(&id) {
-            Some(NodeKey::Connection(_) | NodeKey::Database(..)) => self.status(id) == Some(NodeStatus::Connected),
+            Some(NodeKey::Connection(_) | NodeKey::Database(..)) => {
+                self.status(id) == Some(NodeStatus::Connected)
+            }
             Some(NodeKey::Object(..)) => false,
             _ => true,
         }
@@ -880,7 +880,7 @@ impl TreeModel {
             NodeKey::HiddenDatabases(..) | NodeKey::Nothing(..) | NodeKey::NoKeys(..) => {
                 Some(super::theme::dim(theme))
             }
-            NodeKey::MoreKeys(..) => Some(theme.primary),
+            NodeKey::MoreKeys(..) => Some(theme.link),
             _ => None,
         }
     }
@@ -954,10 +954,10 @@ fn column_tip(column: &ColumnInfo) -> String {
         tip.push_str(" NOT NULL");
     }
     if let Some(default) = &column.default {
-        tip.push_str(&format!("\nDEFAULT {default}"));
+        let _ = write!(tip, "\nDEFAULT {default}");
     }
     if let Some(comment) = &column.comment {
-        tip.push_str(&format!("\n\n{comment}"));
+        let _ = write!(tip, "\n\n{comment}");
     }
     tip
 }
@@ -991,9 +991,7 @@ mod tests {
         };
         explorer.links.insert(id, Link::Online(server));
         let schemas: Vec<String> = schemas.iter().map(|s| (*s).to_owned()).collect();
-        explorer
-            .schemas
-            .insert(id, Loadable::Ready(schemas.into()));
+        explorer.schemas.insert(id, Loadable::Ready(schemas.into()));
         explorer.objects_loaded(
             id,
             "public".into(),
@@ -1005,7 +1003,12 @@ mod tests {
     #[test]
     fn offline_connections_are_roots_without_children() {
         let a = ConnectionId::new();
-        let model = TreeModel::build(&[(a, "A".into())], &Explorer::default(), &Saved::default(), 1);
+        let model = TreeModel::build(
+            &[(a, "A".into())],
+            &Explorer::default(),
+            &Saved::default(),
+            1,
+        );
         assert_eq!(model.roots.len(), 1);
         assert_eq!(model.status(model.roots[0]), Some(NodeStatus::Idle));
         assert_eq!(model.children(model.roots[0]), Children::Nodes(&[]));
@@ -1075,7 +1078,12 @@ mod tests {
         let mut nodes = Explorer::default();
         nodes.links.insert(a, Link::Connecting);
         nodes.links.insert(b, Link::Failed("refused".into()));
-        let model = TreeModel::build(&[(a, "A".into()), (b, "B".into())], &nodes, &Saved::default(), 1);
+        let model = TreeModel::build(
+            &[(a, "A".into()), (b, "B".into())],
+            &nodes,
+            &Saved::default(),
+            1,
+        );
         assert_eq!(model.children(model.roots[0]), Children::Loading);
         assert_eq!(model.children(model.roots[1]), Children::Error("refused"));
         assert_eq!(model.status(model.roots[1]), Some(NodeStatus::Error));

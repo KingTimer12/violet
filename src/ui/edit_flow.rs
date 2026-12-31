@@ -57,7 +57,7 @@ pub struct EditTarget {
 impl EditTarget {
     /// Whether rows can be added and deleted: a table's, each picked by
     /// its primary key; not the entries of a key-value store's key.
-    pub fn rows_change(&self) -> bool {
+    pub const fn rows_change(&self) -> bool {
         !self.keys.is_empty()
     }
 }

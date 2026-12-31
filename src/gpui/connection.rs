@@ -126,7 +126,10 @@ impl ConnectionDialog {
 
     /// The drivers on offer changed while the form is open.
     pub fn set_drivers(&mut self, drivers: Vec<DriverInfo>) {
-        if drivers.iter().any(|driver| driver.id == self.profile.driver) {
+        if drivers
+            .iter()
+            .any(|driver| driver.id == self.profile.driver)
+        {
             self.drivers = drivers;
         }
     }
@@ -139,7 +142,7 @@ impl ConnectionDialog {
     /// password.
     fn file_based(&self) -> bool {
         self.driver()
-            .map_or(self.profile.is_file(), |d| d.default_port == 0)
+            .map_or_else(|| self.profile.is_file(), |d| d.default_port == 0)
     }
 
     fn user_login(&self) -> Login {
@@ -221,10 +224,13 @@ impl ConnectionDialog {
     /// Checks the form and returns the profile it describes.
     fn finish(&mut self) -> Option<ConnectionProfile> {
         let mut profile = self.profile.clone();
-        profile.name = self.name.text().trim().to_owned();
-        profile.host = self.host.text().trim().to_owned();
-        profile.username = self.user.text().trim().to_owned();
-        profile.database = self.database.text().trim().to_owned();
+        self.name.text().trim().clone_into(&mut profile.name);
+        self.host.text().trim().clone_into(&mut profile.host);
+        self.user.text().trim().clone_into(&mut profile.username);
+        self.database
+            .text()
+            .trim()
+            .clone_into(&mut profile.database);
         profile.port = if self.file_based() {
             0
         } else {
@@ -312,7 +318,11 @@ impl Shell {
 
     pub(super) fn edit_connection(&mut self, id: ConnectionId) {
         // A session on another database is the saved connection's.
-        let id = self.explorer.opened.get(&id).map_or(id, |(parent, _)| *parent);
+        let id = self
+            .explorer
+            .opened
+            .get(&id)
+            .map_or(id, |(parent, _)| *parent);
         let Some(profile) = self.services.profiles.get(id).cloned() else {
             return;
         };
@@ -659,19 +669,28 @@ impl Shell {
 
         // Driver choice, when there is more than one.
         if d.drivers.len() > 1 && !d.editing {
-            let picker = SegmentedControl::by_value(
-                "driver",
-                &d.profile.driver,
-                d.drivers.iter().map(|x| (x.id.clone(), x.name.clone())),
-                |shell: &mut Self, id, cx| {
+            let picked = d.drivers.iter().position(|x| x.id == d.profile.driver);
+            let ids: Vec<_> = d.drivers.iter().map(|x| x.id.clone()).collect();
+            let picker = d
+                .drivers
+                .iter()
+                .fold(
+                    SegmentedControl::new("driver", picked.unwrap_or(usize::MAX)),
+                    |picker, x| {
+                        picker
+                            .icon_item(super::providers::driver_icon(x.id.as_str()), x.name.clone())
+                    },
+                )
+                .full_width()
+                .on_change(move |shell: &mut Self, index, cx| {
                     let drivers = &shell.connection.drivers;
-                    if let Some(driver) = drivers.iter().find(|x| x.id == id).cloned() {
+                    let picked = ids.get(index);
+                    if let Some(driver) = drivers.iter().find(|x| Some(&x.id) == picked).cloned() {
                         shell.connection.switch_driver(&driver);
                     }
                     cx.notify();
-                },
-            )
-            .render(cx);
+                })
+                .render(cx);
             form = form.field(Field::new("Database", picker));
         }
 

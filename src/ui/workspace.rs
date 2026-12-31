@@ -1,5 +1,6 @@
 //! Open tabs: SQL editors and table data views.
 
+use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -24,7 +25,7 @@ pub struct DataView {
 }
 
 impl DataView {
-    pub fn new(schema: String, relation: String) -> Self {
+    pub const fn new(schema: String, relation: String) -> Self {
         Self {
             schema,
             relation,
@@ -34,6 +35,17 @@ impl DataView {
             subtype: None,
         }
     }
+}
+
+/// What a table's tab shows of it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TableView {
+    /// The table and the ones its keys link it to.
+    #[default]
+    Diagram,
+    /// Its rows.
+    Data,
 }
 
 /// A plan an explain returned, and the statement that asked for it.
@@ -124,7 +136,7 @@ pub fn format_duration(duration: Duration) -> String {
 }
 
 /// `12345` as `12,345`.
-pub fn thousands(value: usize) -> String {
+pub fn thousands(value: impl fmt::Display) -> String {
     let digits = value.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (index, digit) in digits.chars().enumerate() {

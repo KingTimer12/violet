@@ -32,7 +32,7 @@ pub enum Warning {
 }
 
 impl Warning {
-    pub fn label(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
             Self::FullScan => "Full scan",
             Self::DiskSort => "Disk sort",
@@ -44,7 +44,7 @@ impl Warning {
         }
     }
 
-    pub fn hint(self) -> &'static str {
+    pub const fn hint(self) -> &'static str {
         match self {
             Self::FullScan => "Reads the whole table. An index on the filtered column may help.",
             Self::DiskSort => "The sort spilled to disk. More work memory or an index may help.",
@@ -126,7 +126,7 @@ pub struct PlanNode {
     pub warnings: Vec<Warning>,
     /// Joins its children by looping over the first one.
     pub join_loop: bool,
-    pub children: Vec<PlanNode>,
+    pub children: Vec<Self>,
 }
 
 impl PlanNode {
@@ -630,8 +630,10 @@ fn postgres_node(value: &Value) -> Option<PlanNode> {
 /// A MySQL `query_block`, or the like, with what it holds as children.
 fn mysql_block(block: &Value) -> PlanNode {
     let id = block.get("select_id").and_then(Value::as_i64);
-    let mut node =
-        PlanNode::new(id.map_or("Query block".to_owned(), |id| format!("Query block #{id}")));
+    let mut node = PlanNode::new(id.map_or_else(
+        || "Query block".to_owned(),
+        |id| format!("Query block #{id}"),
+    ));
     node.cost = block
         .get("cost_info")
         .and_then(|info| number(info, "query_cost"));
@@ -775,7 +777,7 @@ fn mysql_step(body: &str) -> PlanNode {
         }
     } else if let Some((name, condition)) = text.split_once(": ") {
         // `Filter: (a > 1)`, `Sort: a.x`.
-        node.label = name.to_owned();
+        name.clone_into(&mut node.label);
         node.details.push(format!("{name}: {condition}"));
     }
     if never {

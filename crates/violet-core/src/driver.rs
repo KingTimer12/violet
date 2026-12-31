@@ -2,6 +2,7 @@
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 
 use crate::catalog::{ColumnInfo, DbObject, EntryPage, ServerInfo};
 use crate::error::Result;
@@ -11,7 +12,10 @@ use crate::tools::{Download, Task, TaskSettings};
 
 /// What a driver can do, so the interface hides what does not apply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[allow(clippy::struct_excessive_bools)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is a capability a driver has or lacks"
+)]
 pub struct Capabilities {
     /// The server hosts several databases (listed but opened separately).
     pub databases: bool,
@@ -248,14 +252,15 @@ pub trait Dialect: Send + Sync {
             self.quote_ident(relation)
         );
         if let Some(filter) = filter.map(str::trim).filter(|f| !f.is_empty()) {
-            sql.push_str(&format!("\nWHERE ({filter}\n)"));
+            let _ = write!(sql, "\nWHERE ({filter}\n)");
         }
         if let Some(order) = order {
             let direction = if order.descending { "DESC" } else { "ASC" };
-            sql.push_str(&format!(
+            let _ = write!(
+                sql,
                 "\nORDER BY {} {direction}",
                 self.quote_ident(&order.column)
-            ));
+            );
         }
         sql
     }
@@ -349,6 +354,26 @@ fn mysql_foreign_keys(schema: &str) -> Option<String> {
          WHERE REFERENCED_TABLE_NAME IS NOT NULL \
          AND (TABLE_SCHEMA = {schema} OR REFERENCED_TABLE_SCHEMA = {schema}) \
          ORDER BY 1, 2, 3, 4, ORDINAL_POSITION"
+    ))
+}
+
+/// [`Dialect::foreign_keys`] for SQLite, which has no `information_schema`.
+/// Its keys have no names, so they are numbered; one that names no columns
+/// points at the primary key.
+#[must_use]
+pub fn sqlite_foreign_keys(schema: &str) -> Option<String> {
+    let literal = string_literal(schema)?;
+    let quoted = schema.replace('"', "\"\"");
+    Some(format!(
+        "SELECT {literal}, m.name || '_fk_' || k.id, {literal}, m.name, k.\"from\", \
+         {literal}, COALESCE((SELECT t.name FROM \"{quoted}\".sqlite_schema t \
+         WHERE t.type = 'table' AND lower(t.name) = lower(k.\"table\")), k.\"table\"), \
+         COALESCE(k.\"to\", (SELECT p.name FROM pragma_table_info(k.\"table\", {literal}) p \
+         WHERE p.pk = k.seq + 1)) \
+         FROM \"{quoted}\".sqlite_schema m \
+         JOIN pragma_foreign_key_list(m.name, {literal}) k \
+         WHERE m.type = 'table' \
+         ORDER BY m.name, k.id, k.seq"
     ))
 }
 
@@ -472,6 +497,14 @@ mod tests {
             AnsiDialect.browse("public", "users", None, None),
             r#"SELECT * FROM "public"."users""#
         );
+    }
+
+    #[test]
+    fn sqlite_lists_its_own_foreign_keys() {
+        let sql = sqlite_foreign_keys("o'k\"").expect("query");
+        assert!(sql.contains("pragma_foreign_key_list(m.name, 'o''k\"')"));
+        assert!(sql.contains("\"o'k\"\"\".sqlite_schema m"));
+        assert_eq!(sqlite_foreign_keys("a\\b"), None);
     }
 
     #[test]

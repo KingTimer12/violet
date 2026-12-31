@@ -289,7 +289,11 @@ impl Shell {
                     );
                 }
                 dialog
-                    .initial_focus(if has_password { "vault-current" } else { "vault-new" })
+                    .initial_focus(if has_password {
+                        "vault-current"
+                    } else {
+                        "vault-new"
+                    })
                     .child(form.render(cx))
                     .footer(buttons.child(set))
                     .render(cx)

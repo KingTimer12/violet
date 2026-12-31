@@ -6,6 +6,7 @@
 //! databases comes from those MCP tools (`crate::mcp`), which read the
 //! catalog and the editor, never rows.
 
+use std::fmt::Write as _;
 use std::path::Path;
 
 use serde_json::{Value, json};
@@ -304,10 +305,11 @@ fn agent_context(bench: &impl Workbench) -> Option<String> {
             }
             _ => "not connected".to_owned(),
         };
-        note.push_str(&format!(
+        let _ = write!(
+            note,
             "\nThe editor is on the connection \"{}\": {product}.\n",
             bench.profile_name(id)
-        ));
+        );
         let schema = bench.schema_for_ai(id);
         if !schema.text.is_empty() {
             note.push_str("\nSchema, as loaded in the tree:\n");
@@ -315,15 +317,16 @@ fn agent_context(bench: &impl Workbench) -> Option<String> {
         }
     }
     let text = crate::lang::redact_secrets(language, tab.sql);
-    note.push_str(&format!(
+    let _ = write!(
+        note,
         "\nThe editor \"{}\" holds:\n```\n{text}\n```\n",
         tab.name
-    ));
+    );
     if !tab.selection.is_empty()
         && let Some(selected) = tab.sql.get(tab.selection.clone())
     {
         let selected = crate::lang::redact_secrets(language, selected);
-        note.push_str(&format!("\nSelected in it:\n```\n{selected}\n```\n"));
+        let _ = write!(note, "\nSelected in it:\n```\n{selected}\n```\n");
     }
     Some(note)
 }
@@ -341,7 +344,7 @@ impl AgentPanel {
         self.conn.as_ref().is_some_and(|conn| conn.prompt.is_some())
     }
 
-    pub fn running(&self) -> bool {
+    pub const fn running(&self) -> bool {
         self.conn.is_some()
     }
 

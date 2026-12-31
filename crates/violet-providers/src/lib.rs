@@ -73,7 +73,7 @@ impl Providers {
     }
 
     #[must_use]
-    pub fn folder(&self) -> &Folder {
+    pub const fn folder(&self) -> &Folder {
         &self.folder
     }
 
@@ -251,7 +251,7 @@ impl ProviderStore for Providers {
         {
             return Ok(Some(folder.bin(&installed)));
         }
-        let source = Source::parse(&download.url)?;
+        let source = download.url.parse::<Source>()?;
         log::info!(
             "downloading {} for provider {id} from {}",
             download.label,

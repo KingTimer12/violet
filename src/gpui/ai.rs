@@ -5,15 +5,20 @@
 
 use std::ops::Range;
 
-use higanbana_gpui::components::{Badge, Button, Callout, CalloutKind, Component, Dialog, DialogSize, DropdownMenu, Field, Form, FormState, Input, MenuItem, PasswordInput, PasswordState, SegmentedControl, SelectableText, Spinner, TextArea, Variant};
+use higanbana_gpui::components::{
+    Badge, BorderBeam, Button, Callout, CalloutKind, Component, Dialog, DialogSize, DropdownMenu,
+    Field, Form, FormState, Input, MenuItem, PasswordInput, PasswordState, SegmentedControl,
+    SelectableText, Spinner, TextArea, Variant,
+};
 use higanbana_gpui::prelude::*;
 use higanbana_gpui::scroll;
 use violet_core::{ConnectionId, Language, Secret};
 use violet_storage::KeyringApiKeys;
 
+use super::motion::Moves;
 use super::{Outcome, Shell, Tab, error_toast, keys};
 use crate::ai::{self, AiSettings, Answer, Provider, Task};
-use crate::editing::Edited;
+use crate::ui::ai_flow::Edited;
 use crate::ui::ai_flow::{
     Failure, Mode, NO_STATEMENT, SECRET, SchemaStatus, Unsent, has_key, index, language_name,
     place_answer, sent_note, subject,
@@ -63,7 +68,7 @@ impl AiDialog {
         settings.ready(self.keys[index(settings.provider)])
     }
 
-    fn waiting(&self) -> bool {
+    const fn waiting(&self) -> bool {
         matches!(self.state, State::Waiting)
     }
 
@@ -120,11 +125,7 @@ impl Shell {
     /// Opens the dialog for the active editor; on the provider settings
     /// until they are complete. Explaining and fixing send right away.
     pub(super) fn open_ai(&mut self, mode: Mode, cx: &mut EventCx) {
-        let Some(tab) = self
-            .tabs
-            .get(self.active)
-            .filter(|tab| tab.reading.view.is_none())
-        else {
+        let Some(tab) = self.tabs.get(self.active).filter(|tab| tab.is_editor()) else {
             return;
         };
         let language = tab
@@ -305,7 +306,7 @@ impl Shell {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
-        if tab.reading.view.is_some() {
+        if !tab.is_editor() {
             self.info("Open an editor to insert it into");
             return;
         }
@@ -354,17 +355,19 @@ impl Shell {
     }
 
     /// The toolbar's AI menu.
-    pub(super) fn ai_button(&self, cx: &mut RenderCx<'_, Self>, tab: &Tab) -> Element<Self> {
+    pub(super) fn ai_button(
+        &self,
+        cx: &mut RenderCx<'_, Self>,
+        tab: &Tab,
+        narrow: bool,
+    ) -> Element<Self> {
         let theme = cx.theme().clone();
-        let trigger = div()
-            .h(32.0)
-            .px(12.0)
-            .gap(6.0)
-            .items_center()
-            .rounded(theme.radius)
-            .border(1.0, theme.border)
-            .child(icon("sparkles").size(14.0))
-            .child(text("Ask AI"));
+        let trigger = super::chrome::tool(
+            &theme,
+            "ai-trigger",
+            "sparkles",
+            (!narrow).then_some("Ask AI"),
+        );
         let item = |label: &'static str, mode: Mode| {
             MenuItem::action(label, move |shell: &mut Self, cx| shell.open_ai(mode, cx))
         };
@@ -376,14 +379,20 @@ impl Shell {
         if super::results::fixable(tab) {
             items.push(item("Fix the statement", Mode::Fix));
         }
-        DropdownMenu::new(
+        let menu = DropdownMenu::new(
             "ai-menu",
             &self.ai_menu,
             |shell: &mut Self| &mut shell.ai_menu,
             trigger,
         )
         .items(items)
-        .render(cx)
+        .render(cx);
+        self.tip(
+            cx,
+            "ai-tip",
+            "Have a query written, explained or fixed",
+            menu,
+        )
     }
 
     pub(super) fn ai_dialog(&self, cx: &mut RenderCx<'_, Self>) -> Element<Self> {
@@ -436,28 +445,26 @@ impl Shell {
                 settings.provider.label(),
                 settings.model()
             ))))
-            .child(
-                self.act(
-                    cx,
-                    (
-                        "ai-setup",
-                        "settings-2",
-                        if d.setup {
-                            "Hide provider settings"
-                        } else {
-                            "Provider settings"
-                        },
-                    ),
-                    false,
-                    |shell, _| {
-                        if shell.ai.setup {
-                            shell.ai.setup = false;
-                        } else {
-                            shell.ai.show_setup(&shell.settings.ai);
-                        }
+            .child(self.act(
+                cx,
+                (
+                    "ai-setup",
+                    "settings-2",
+                    if d.setup {
+                        "Hide provider settings"
+                    } else {
+                        "Provider settings"
                     },
                 ),
-            );
+                false,
+                |shell, _| {
+                    if shell.ai.setup {
+                        shell.ai.setup = false;
+                    } else {
+                        shell.ai.show_setup(&shell.settings.ai);
+                    }
+                },
+            ));
         let mut body = div().flex_col().gap(12.0).child(provider);
         if d.setup {
             body = body
@@ -482,7 +489,14 @@ impl Shell {
             cx.notify();
         })
         .render(cx);
-        body = body.child(prompt);
+        let writing = matches!(d.state, State::Waiting).then(|| {
+            BorderBeam::new()
+                .radius(theme.radius)
+                .glow(14.0)
+                .period(2.6)
+                .render(cx)
+        });
+        body = body.child(div().relative().w_full().child(prompt).children(writing));
         match &d.state {
             State::Idle => {}
             State::Waiting => {
@@ -510,7 +524,8 @@ impl Shell {
                             ),
                         );
                     }
-                    body = body.child(code_block(cx, "ai-answer", &answer.sql, 240.0));
+                    body = body
+                        .child(code_block(cx, "ai-answer", &answer.sql, 240.0).rise("ai-in", 0));
                 }
                 if !answer.notes.is_empty() {
                     body = body.child(scroll("ai-notes").max_h(220.0).child(selectable(
@@ -538,18 +553,18 @@ impl Shell {
         );
         let settled = matches!(d.state, State::Done(_) | State::Failed(_));
         let send = Button::new("ai-generate", if settled { "Try again" } else { verb })
-                .variant(if settled {
-                    Variant::Secondary
-                } else {
-                    Variant::default()
-                })
-                .icon(icon("sparkles"))
-                .disabled(!d.can_send(settings))
-                .on_click(|shell: &mut Self, _, cx| {
-                    shell.ai_generate(cx);
-                    cx.notify();
-                })
-                .render(cx);
+            .variant(if settled {
+                Variant::Secondary
+            } else {
+                Variant::default()
+            })
+            .icon(icon("sparkles"))
+            .disabled(!d.can_send(settings))
+            .on_click(|shell: &mut Self, _, cx| {
+                shell.ai_generate(cx);
+                cx.notify();
+            })
+            .render(cx);
         buttons = buttons.child(self.tip(
             cx,
             "ai-generate-tip",

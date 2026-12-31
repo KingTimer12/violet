@@ -14,6 +14,7 @@ use higanbana_gpui::prelude::*;
 use violet_app::{ExecOptions, RequestId};
 use violet_core::{ConnectionId, QueryOutput};
 
+use super::motion::Moves;
 use super::run::REREAD;
 use super::{Shell, error_toast};
 use crate::health::{self, Card, Level, Section, Server, Table};
@@ -261,7 +262,7 @@ impl Shell {
     }
 
     /// The grid's state, for `DataGrid`'s lens.
-    fn health_grid(&mut self) -> &mut DataGridState {
+    const fn health_grid(&mut self) -> &mut DataGridState {
         match &mut self.health {
             Some(view) => &mut view.grid,
             None => &mut self.spare_grid,
@@ -370,7 +371,7 @@ impl Shell {
         };
         if section.id == "overview" {
             let mut shown = div().flex_wrap().gap(8.0);
-            for card in cards {
+            for (index, card) in cards.iter().enumerate() {
                 let color = match card.level {
                     Level::Info => theme.foreground,
                     Level::Good => theme.success,
@@ -380,21 +381,29 @@ impl Shell {
                 shown = shown.child(
                     div()
                         .flex_col()
-                        .gap(2.0)
+                        .gap(5.0)
                         .w(200.0)
-                        .px(12.0)
-                        .py(8.0)
-                        .rounded(8.0)
+                        .p(12.0)
+                        .rounded(theme.radius_lg)
                         .border(1.0, theme.border)
                         .bg(theme.card)
-                        .child(muted(card.label.to_owned()).text_size(11.5))
+                        .child(
+                            div()
+                                .gap(6.0)
+                                .items_center()
+                                .children((!matches!(card.level, Level::Info)).then(|| {
+                                    super::chrome::lamp(("health-lamp", index), color, false)
+                                }))
+                                .child(muted(card.label.to_owned()).text_size(12.0)),
+                        )
                         .child(
                             text(card.value.clone())
-                                .text_size(15.0)
-                                .font_bold()
+                                .text_size(20.0)
+                                .font_weight(600)
                                 .text_color(color),
                         )
-                        .child(muted(card.hint.to_owned()).text_size(10.5)),
+                        .child(muted(card.hint.to_owned()).text_size(11.0))
+                        .rise(("health-card", index), index),
                 );
             }
             return div()

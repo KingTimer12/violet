@@ -2,7 +2,8 @@
 //! the dialog that manages them.
 
 use higanbana_gpui::components::{
-    Button, Component, ComponentSize, Dialog, DialogSize, IconButton, Spinner, Toast, Variant,
+    Button, Component, ComponentSize, Dialog, DialogSize, IconButton, Spinner, Toast, ToastTone,
+    Variant,
 };
 use higanbana_gpui::prelude::*;
 use higanbana_gpui::scroll;
@@ -10,6 +11,7 @@ use violet_app::Event;
 use violet_core::ports::ProviderListing;
 use violet_core::{DriverId, DriverInfo};
 
+use super::motion::Moves;
 use super::{Shell, error_toast, theme};
 use crate::ui::providers::{Listing, format_size};
 
@@ -97,8 +99,9 @@ impl Shell {
             }
             Event::ProviderInstalling { id } => {
                 let name = self.providers.name(&id);
-                self.toasts
-                    .push(Toast::new(format!("Downloading the {name} provider…")));
+                self.toasts.push(
+                    Toast::new(format!("Downloading the {name} provider…")).tone(ToastTone::Info),
+                );
                 self.providers.busy.insert(id);
             }
             Event::ProviderInstalled { id, result } => {
@@ -193,11 +196,11 @@ impl Shell {
             .title("Database providers")
             .description("Downloaded when a connection first needs one")
             .child(
-                div().flex_col().gap(12.0).child(body).child(
-                    text(note)
-                        .text_size(11.5)
-                        .text_color(theme::dim(&theme)),
-                ),
+                div()
+                    .flex_col()
+                    .gap(12.0)
+                    .child(body)
+                    .child(text(note).text_size(11.5).text_color(theme::dim(&theme))),
             )
             .footer(div().gap(8.0).child(refresh).child(done))
             .render(cx)
@@ -224,36 +227,39 @@ impl Shell {
                 .child(text(version).text_color(theme::dim(&theme))),
         );
         if !listing.description.is_empty() {
-            about = about
-                .child(text(listing.description.clone()).text_color(theme.muted_foreground));
+            about =
+                about.child(text(listing.description.clone()).text_color(theme.muted_foreground));
         }
         if let Some(error) = self.providers.errors.get(&id) {
             about = about.child(text(error.clone()).text_color(theme.destructive));
         }
         let mut row = div()
-            .px(14.0)
-            .py(12.0)
-            .gap(10.0)
+            .p(12.0)
+            .gap(12.0)
             .items_center()
-            .rounded(10.0)
+            .rounded(theme.radius_lg)
             .border(1.0, theme.border)
-            .bg(theme.background)
+            .bg(theme.card)
             .child(
-                icon(driver_icon(id.as_str()))
-                    .size(20.0)
-                    .text_color(theme.primary),
+                div()
+                    .size(38.0)
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .rounded(9.0)
+                    .bg(theme.link.alpha(0.12))
+                    .text_color(theme.link)
+                    .child(icon(driver_icon(id.as_str())).size(20.0)),
             )
-            .child(about);
+            .child(about)
+            .rise(("provider-row", index), index);
         if self.providers.busy.contains(&id) {
-            return row.child(
-                Spinner::new(("provider-busy", index))
-                    .size(16.0)
-                    .render(cx),
-            );
+            return row.child(Spinner::new(("provider-busy", index)).size(16.0).render(cx));
         }
         let install = |label: String| {
             let id = id.clone();
             Button::new(("provider-install", index), label)
+                .variant(Variant::Secondary)
                 .size(ComponentSize::Sm)
                 .icon(icon("download"))
                 .on_click(move |shell: &mut Self, _, cx| {
@@ -262,12 +268,21 @@ impl Shell {
                 })
         };
         if listing.installed.is_none() {
-            return row.child(install(format!("Install · {}", format_size(listing.size))).render(cx));
+            return row
+                .child(install(format!("Install · {}", format_size(listing.size))).render(cx));
         }
         if listing.outdated() {
             row = row.child(install("Update".to_owned()).render(cx));
         } else {
-            row = row.child(text("Installed").text_color(theme.success));
+            row = row.child(
+                div()
+                    .gap(5.0)
+                    .items_center()
+                    .flex_shrink_0()
+                    .text_color(theme.success)
+                    .child(icon("check").size(14.0))
+                    .child(text("Installed")),
+            );
         }
         row.child(
             self.tipped_at(

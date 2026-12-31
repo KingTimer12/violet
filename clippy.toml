@@ -1,0 +1,6 @@
+# Tests may panic: that is how they fail.
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-print-in-tests = true
+allow-unwrap-in-tests = true
+doc-valid-idents = ["MySQL", "MariaDB", "MongoDB", "PostgreSQL", "SQLite", "DBeaver", "DirectWrite", ".."]

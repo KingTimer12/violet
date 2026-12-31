@@ -1,7 +1,7 @@
 //! Geometry values, read from the well-known binary the servers send into
 //! the well-known text people read.
 //!
-//! PostGIS sends `geometry` and `geography` as hex EWKB: WKB whose type
+//! `PostGIS` sends `geometry` and `geography` as hex EWKB: WKB whose type
 //! word may carry flags for Z, M and an SRID. MySQL sends its geometry as
 //! `0x`, then a little-endian SRID and the WKB.
 
