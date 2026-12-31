@@ -100,7 +100,10 @@ fn opened(table: Option<&str>) -> (Fixture, u64) {
             object("totals", ObjectKind::View),
         ]),
     });
-    shell.open_diagram(id, vec!["public".into()], table.map(str::to_owned));
+    match table {
+        Some(table) => shell.open_table_diagram(id, "public", table),
+        None => shell.open_diagram(id, vec!["public".into()]),
+    }
     let tab = shell.tabs[shell.active].id;
     assert!(shell.diagram(tab).expect("a diagram").reading);
     shell.handle(Event::ForeignKeys {
@@ -182,7 +185,7 @@ fn a_schema_is_read_and_drawn() {
     // Asking for it again brings it forward.
     shell.open_tab(Some(id), "");
     let tabs = shell.tabs.len();
-    shell.open_diagram(id, vec!["public".into()], None);
+    shell.open_diagram(id, vec!["public".into()]);
     assert_eq!((shell.tabs.len(), shell.tabs[shell.active].id), (tabs, tab));
 }
 
@@ -191,7 +194,7 @@ fn without_the_query_each_table_is_asked_for() {
     let mut fixture = fixture();
     let (id, shell) = (fixture.id, &mut fixture.shell);
     connect(shell, id);
-    shell.open_diagram(id, vec!["public".into()], None);
+    shell.open_diagram(id, vec!["public".into()]);
     answer(shell, Err(DbError::new(ErrorKind::Query, "no")));
     let key = (id, "public".to_owned(), "orders".to_owned());
     assert!(matches!(
@@ -388,13 +391,79 @@ fn a_table_opens_its_rows_and_its_menu() {
     let view = shell.tabs[shell.active].reading.view.as_ref();
     assert_eq!(view.map(|view| view.relation.as_str()), Some("logs"));
 
-    shell.open_diagram(fixture.id, vec!["public".into()], None);
+    shell.open_diagram(fixture.id, vec!["public".into()]);
     app.update(shell, |_, cx| cx.notify());
     press(&mut app, shell, card, MouseButton::Right);
     assert!(shell.diagram_menu.is_open());
     assert_eq!(shell.diagram_menu.target().key, Some(logs as u64));
     let count = |shell: &Shell, key| shell.diagram_items(tab, key).len();
     assert!(count(shell, logs as u64) > 3 && count(shell, CANVAS) > 3);
+}
+
+#[test]
+fn a_table_has_its_rows_and_its_diagram_in_one_tab() {
+    let (mut fixture, _) = opened(None);
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    let rows_asked = |shell: &Shell, tab| shell.requests.values().any(|asked| *asked == tab);
+    let open = shell.tabs.len();
+    shell.open_table(id, &object("orders", ObjectKind::Table));
+    let tab = shell.tabs[shell.active].id;
+    // On the diagram first; the rows are not read until they are looked at.
+    assert!(shell.tabs[shell.active].shows_diagram() && !rows_asked(shell, tab));
+    assert_eq!(shown(shell, tab), ["customers", "items", "orders"]);
+    let mut app = window(shell);
+    let to = |app: &mut Headless<Shell>, shell: &mut Shell, index| {
+        app.click(
+            shell,
+            SegmentedControl::<Shell>::option_id("table-view", index),
+        );
+    };
+    to(&mut app, shell, 0);
+    assert!(!shell.tabs[shell.active].shows_diagram() && rows_asked(shell, tab));
+    // It is the same tab, and the next table opens on the view picked.
+    assert_eq!(shell.tabs.len(), open + 1);
+    shell.open_table(id, &object("items", ObjectKind::Table));
+    assert_eq!(shell.tabs.len(), open + 2);
+    assert!(!shell.tabs[shell.active].shows_diagram());
+    // Asked for by name, each view shows, whichever was picked last.
+    shell.open_table_diagram(id, "public", "orders");
+    assert_eq!(shell.tabs[shell.active].id, tab);
+    assert!(shell.tabs[shell.active].shows_diagram());
+    shell.open_data(id, "public", "orders", None);
+    assert_eq!(
+        (shell.tabs[shell.active].id, shell.tabs.len()),
+        (tab, open + 2)
+    );
+    assert!(!shell.tabs[shell.active].shows_diagram());
+    assert_eq!(shell.settings.table_view, TableView::Data);
+}
+
+#[test]
+fn a_view_has_only_rows() {
+    let (mut fixture, _) = opened(None);
+    let id = fixture.id;
+    let shell = &mut fixture.shell;
+    shell.open_table(id, &object("totals", ObjectKind::View));
+    assert!(!shell.tabs[shell.active].shows_diagram());
+    let app = window(shell);
+    assert!(app.tree.find("table-view").is_none());
+    assert!(app.tree.find("data-refresh").is_some());
+}
+
+#[test]
+fn all_the_tables_show_from_a_table_opened_alone() {
+    let (mut fixture, tab) = opened(Some("customers"));
+    let shell = &mut fixture.shell;
+    let diagram = shell.diagram_mut(tab).expect("a diagram");
+    // The others are laid out only now, each in a place of its own.
+    diagram.set_focus(None);
+    let mut places: Vec<_> = (diagram.frames.iter())
+        .map(|frame| (frame.x.to_bits(), frame.y.to_bits()))
+        .collect();
+    places.sort_unstable();
+    places.dedup();
+    assert_eq!(places.len(), 4);
 }
 
 #[test]

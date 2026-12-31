@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
-use higanbana_gpui::components::{SortDir, TooltipState};
+use higanbana_gpui::components::{Component, SegmentedControl, SortDir, TooltipState};
 use higanbana_gpui::prelude::*;
 use violet_app::{CachePolicy, ExecOptions, RequestId};
 use violet_core::{
@@ -18,7 +18,7 @@ use crate::ui::action::RunScope;
 use crate::ui::edit_flow::{self, EditTarget, Editing, Found};
 use crate::ui::reference;
 use crate::ui::state::Loadable;
-use crate::ui::workspace::{Count, DataView, Paging};
+use crate::ui::workspace::{Count, DataView, Paging, TableView};
 
 /// What Violet puts before a query it sorts.
 const SORT_PREFIX: &str = "SELECT * FROM (\n";
@@ -147,6 +147,31 @@ impl Shell {
         relation: &str,
         subtype: Option<&str>,
     ) {
+        let tab = self.table_tab(id, schema, relation, subtype);
+        self.show_table(tab, TableView::Data);
+    }
+
+    /// Opens what the user picked in the tree: a table on the view they
+    /// picked last, anything else on its rows.
+    pub(super) fn open_table(&mut self, id: ConnectionId, object: &DbObject) {
+        let view = if self.draws(id, &object.schema, &object.name) {
+            self.settings.table_view
+        } else {
+            TableView::Data
+        };
+        let tab = self.table_tab(id, &object.schema, &object.name, object.subtype.as_deref());
+        self.show_table(tab, view);
+    }
+
+    /// The tab of a relation, brought forward: the one open, or a new one
+    /// with nothing read yet.
+    pub(super) fn table_tab(
+        &mut self,
+        id: ConnectionId,
+        schema: &str,
+        relation: &str,
+        subtype: Option<&str>,
+    ) -> u64 {
         let open = self.tabs.iter().find(|tab| {
             tab.connection == Some(id)
                 && tab
@@ -158,18 +183,83 @@ impl Shell {
         if let Some(tab) = open.map(|tab| tab.id) {
             self.doc_tabs.select(tab);
             self.resync_tabs();
-            return;
+            return tab;
         }
         let mut view = DataView::new(schema.to_owned(), relation.to_owned());
         view.subtype = subtype.map(str::to_owned);
-        let tab = self.open_tab(Some(id), "");
+        let id = self.open_tab(Some(id), "");
         // It has no editor to type in.
         self.focus_editor = false;
-        if let Some(tab) = self.tab_mut(tab) {
+        if let Some(tab) = self.tab_mut(id) {
             relation.clone_into(&mut tab.title);
             tab.reading.view = Some(view);
         }
-        self.run_data(tab, CachePolicy::Use);
+        id
+    }
+
+    /// Whether `relation` is a table a diagram can show; one of a schema not
+    /// listed yet is taken for one.
+    fn draws(&self, id: ConnectionId, schema: &str, relation: &str) -> bool {
+        self.language(id) == Language::Sql
+            && match self.explorer.objects.get(&(id, schema.to_owned())) {
+                Some(Loadable::Ready(objects)) => objects
+                    .iter()
+                    .any(|object| object.name == relation && super::diagram::drawn(object.kind)),
+                _ => true,
+            }
+    }
+
+    /// Shows one face of a table's tab, reading what it needs the first
+    /// time: the rows of a table looked at as a diagram are not asked for.
+    pub(super) fn show_table(&mut self, tab_id: u64, view: TableView) {
+        let waiting = self.queued.contains_key(&tab_id);
+        let Some(tab) = self.tab_mut(tab_id) else {
+            return;
+        };
+        tab.drawing = view == TableView::Diagram;
+        if tab.drawing {
+            self.draw_table(tab_id);
+        } else if tab.reading.ran.is_none() && tab.running.is_none() && !waiting {
+            self.run_data(tab_id, CachePolicy::Use);
+        }
+    }
+
+    /// Changes between a table's rows and its diagram, where both can show;
+    /// the next table opens on the one picked.
+    pub(super) fn table_switch(
+        &self,
+        cx: &mut RenderCx<'_, Self>,
+        tab: &Tab,
+        narrow: bool,
+    ) -> Option<Element<Self>> {
+        let (view, id) = (tab.reading.view.as_ref()?, tab.id);
+        if view.subtype.is_some() || !self.draws(tab.connection?, &view.schema, &view.relation) {
+            return None;
+        }
+        let named = |label: &'static str| if narrow { "" } else { label };
+        let switch = SegmentedControl::new("table-view", usize::from(tab.shows_diagram()))
+            .icon_item("rows", named("Data"))
+            .icon_item("workflow", named("Diagram"))
+            .on_change(move |shell: &mut Self, index, cx| {
+                let view = if index == 1 {
+                    TableView::Diagram
+                } else {
+                    TableView::Data
+                };
+                shell.show_table(id, view);
+                if shell.settings.table_view != view {
+                    shell.settings.table_view = view;
+                    shell.save_settings();
+                }
+                cx.notify();
+            })
+            .render(cx);
+        Some(self.tip(
+            cx,
+            "table-view-tip",
+            "The table's rows, or the tables its keys link it to",
+            switch,
+        ))
     }
 
     pub(super) fn first_page(&self) -> Page {

@@ -306,7 +306,7 @@ impl Shell {
             return;
         };
         let (id, connection) = (tab.id, tab.connection);
-        if tab.diagram.is_some() {
+        if tab.shows_diagram() {
             self.reload_diagram(id);
             return;
         }

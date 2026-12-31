@@ -269,8 +269,11 @@ struct Tab {
     hints: crate::ui::hints_flow::Hints,
     /// The step of the flame graph under the mouse.
     flame_hover: Option<Vec<usize>>,
-    /// What the tab shows instead of an editor, when it is a diagram.
+    /// The tab's diagram: of whole schemas, instead of an editor, or the
+    /// other face of a table's rows, made the first time it shows.
     diagram: Option<Box<diagram::Diagram>>,
+    /// A table's tab shows its diagram, not its rows.
+    drawing: bool,
 }
 
 impl Tab {
@@ -303,12 +306,18 @@ impl Tab {
             hints: crate::ui::hints_flow::Hints::default(),
             flame_hover: None,
             diagram: None,
+            drawing: false,
         }
     }
 
     /// Whether the tab is an editor, not a table's rows or a diagram.
     const fn is_editor(&self) -> bool {
         self.reading.view.is_none() && self.diagram.is_none()
+    }
+
+    /// Whether a diagram is what the tab shows now.
+    const fn shows_diagram(&self) -> bool {
+        self.diagram.is_some() && (self.drawing || self.reading.view.is_none())
     }
 }
 
@@ -1073,7 +1082,9 @@ impl Shell {
                     self.open_tab(Some(id), "");
                 }
             }
-            Some(NodeKey::Object(id, object)) if browsable(&object) => self.browse(id, &object),
+            Some(NodeKey::Object(id, object)) if browsable(&object) => {
+                self.open_table(id, &object);
+            }
             Some(NodeKey::Object(id, object)) if object.kind == ObjectKind::Function => {
                 self.open_definition(id, &object.schema, &object.name, object.kind);
             }
@@ -1186,10 +1197,13 @@ impl Shell {
             return;
         };
         let id = tab.id;
-        let picked = tab.grid().and_then(|grid| {
-            let cell = grid.state.selection.focus?;
-            Some(grid.order().cell(cell))
-        });
+        let picked = tab
+            .grid()
+            .filter(|_| !tab.shows_diagram())
+            .and_then(|grid| {
+                let cell = grid.state.selection.focus?;
+                Some(grid.order().cell(cell))
+            });
         if let Some(cell) = picked {
             if tab.can_edit(cell) {
                 self.edit_cell(id, cell);
@@ -1822,7 +1836,7 @@ impl Shell {
                     items.insert(
                         1,
                         MenuItem::action("ER diagram", move |shell: &mut Self, _| {
-                            shell.open_diagram(id, vec![schema.clone()], None);
+                            shell.open_diagram(id, vec![schema.clone()]);
                         })
                         .icon("workflow"),
                     );
@@ -1853,11 +1867,7 @@ impl Shell {
                     let target = object.clone();
                     items.push(
                         MenuItem::action("ER diagram", move |shell: &mut Self, _| {
-                            shell.open_diagram(
-                                id,
-                                vec![target.schema.clone()],
-                                Some(target.name.clone()),
-                            );
+                            shell.open_table_diagram(id, &target.schema, &target.name);
                         })
                         .icon("workflow"),
                     );
@@ -1932,9 +1942,9 @@ impl Shell {
         .tabs(self.tabs.iter().map(|tab| {
             DocTab::new(tab.id, tab.title.clone())
                 .icon(match &tab.reading.view {
-                    _ if tab.diagram.is_some() => "workflow",
                     Some(view) if view.subtype.is_some() => "key",
                     Some(_) => "table",
+                    None if tab.diagram.is_some() => "workflow",
                     None => "file-code",
                 })
                 .loading(tab.running.is_some() || self.queued.contains_key(&tab.id))
@@ -2233,8 +2243,8 @@ impl View for Shell {
         let syntax = theme::syntax(&theme);
 
         let editor_area = match self.tabs.get(active) {
+            Some(tab) if tab.shows_diagram() => self.diagram_area(cx, tab),
             Some(tab) if tab.reading.view.is_some() => self.data_area(cx, tab),
-            Some(tab) if tab.diagram.is_some() => self.diagram_area(cx, tab),
             Some(tab) => {
                 let id = tab.id;
                 let editor = CodeEditor::new(

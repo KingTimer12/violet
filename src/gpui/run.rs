@@ -78,7 +78,9 @@ impl Shell {
         let Some(tab) = self.tabs.iter().find(|tab| tab.id == tab_id) else {
             return;
         };
-        if tab.diagram.is_some() {
+        // Rows asked for before the connection opened are read all the same,
+        // whichever face of the table shows by then.
+        if tab.shows_diagram() && (scope != RunScope::Data || tab.reading.view.is_none()) {
             return;
         }
         if tab.reading.view.is_some() {

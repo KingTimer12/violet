@@ -33,7 +33,7 @@ use crate::ui::catalog_flow::is_system_name;
 use crate::ui::diagram_flow::{columns_read, columns_sql};
 use crate::ui::export_flow::file_stem;
 use crate::ui::state::Link;
-use crate::ui::workspace::thousands;
+use crate::ui::workspace::{TableView, thousands};
 
 /// Zoom goes by steps of this much, so a glyph is drawn at few sizes.
 const STEP: f32 = 1.06;
@@ -55,6 +55,11 @@ const MARGIN: f32 = 36.0;
 const SCROLL: f32 = 60.0;
 /// Room around a link for the marks at its ends, in the diagram's units.
 const MARKS: f32 = 12.0;
+/// Under these widths the bar leaves out how many tables and keys there are:
+/// for whole schemas, and around a table, which has more to choose from.
+const COUNTED: (f32, f32) = (800.0, 1_250.0);
+/// Under this one, also what the wheel and the menu of the canvas do.
+const NARROW: f32 = 900.0;
 /// How long light runs along the keys of a table just picked.
 const FLOW: Duration = Duration::from_millis(2_600);
 /// The menu's key for the canvas itself, not a table.
@@ -234,10 +239,13 @@ impl Diagram {
                 .map(|table| (table, 1));
             self.selected = self.focus.map(|(table, _)| table);
         }
-        if self.focus.is_some() {
+        // Opened on a table, the rest is laid out when it is asked for.
+        if self.focus.is_some()
+            && let Some(whole) = whole
+        {
             let all = self.unhidden();
             let mut frames = self.model.arrange(&all, self.detail);
-            let moved = put_back(&mut frames, whole.unwrap_or_default());
+            let moved = put_back(&mut frames, whole);
             self.before = Some((frames, moved));
         }
         self.filter_tables();
@@ -302,7 +310,7 @@ impl Diagram {
     fn set_focus(&mut self, focus: Option<(usize, usize)>) {
         match focus {
             Some((table, _)) => {
-                if self.before.is_none() {
+                if self.before.is_none() && self.focus.is_none() {
                     self.before = Some((self.frames.clone(), self.moved.clone()));
                 }
                 // Asked about a table, it is shown.
@@ -534,20 +542,14 @@ impl Shell {
         self.tab_mut(tab)?.diagram.as_deref_mut()
     }
 
-    /// Opens the diagram of `schemas`, or brings the one open forward; with
-    /// `table`, only it and the tables next to it.
-    pub(super) fn open_diagram(
-        &mut self,
-        id: ConnectionId,
-        schemas: Vec<String>,
-        table: Option<String>,
-    ) {
+    /// Opens the diagram of `schemas`, or brings the one open forward.
+    pub(super) fn open_diagram(&mut self, id: ConnectionId, schemas: Vec<String>) {
         if !self.link(id).is_online() {
-            self.when_connected(id, move |shell| shell.open_diagram(id, schemas, table));
+            self.when_connected(id, move |shell| shell.open_diagram(id, schemas));
             return;
         }
         let open = self.tabs.iter().find(|tab| {
-            let same = |diagram: &Diagram| diagram.schemas == schemas && diagram.origin == table;
+            let same = |diagram: &Diagram| diagram.origin.is_none() && diagram.schemas == schemas;
             tab.connection == Some(id) && tab.diagram.as_deref().is_some_and(same)
         });
         if let Some(tab) = open.map(|tab| tab.id) {
@@ -555,18 +557,40 @@ impl Shell {
             self.resync_tabs();
             return;
         }
-        let title = match (&table, &schemas[..]) {
-            (Some(table), _) => format!("{table} · diagram"),
-            (None, [schema]) => format!("{schema} · diagram"),
+        let title = match &schemas[..] {
+            [schema] => format!("{schema} · diagram"),
             _ => format!("{} · diagram", self.name(id)),
         };
         let tab = self.open_tab(Some(id), "");
         self.focus_editor = false;
         if let Some(tab) = self.tab_mut(tab) {
             tab.title = title;
-            tab.diagram = Some(Box::new(Diagram::new(schemas, table)));
+            tab.diagram = Some(Box::new(Diagram::new(schemas, None)));
         }
         self.follow_diagrams();
+    }
+
+    /// Opens a table's tab on its diagram: the table and the ones next to it.
+    pub(super) fn open_table_diagram(&mut self, id: ConnectionId, schema: &str, table: &str) {
+        let tab = self.table_tab(id, schema, table, None);
+        self.show_table(tab, TableView::Diagram);
+    }
+
+    /// Makes the diagram of a table's tab, the first time it shows.
+    pub(super) fn draw_table(&mut self, tab_id: u64) {
+        let Some(tab) = self.tab_mut(tab_id).filter(|tab| tab.diagram.is_none()) else {
+            return;
+        };
+        let (Some(id), Some(view)) = (tab.connection, &tab.reading.view) else {
+            return;
+        };
+        let origin = Some(view.relation.clone());
+        tab.diagram = Some(Box::new(Diagram::new(vec![view.schema.clone()], origin)));
+        if self.link(id).is_online() {
+            self.follow_diagrams();
+        } else {
+            self.connect(id);
+        }
     }
 
     /// The diagram of a database: every schema the tree shows, but the ones
@@ -592,7 +616,7 @@ impl Shell {
             self.info("This database has no schemas to draw");
             return;
         }
-        self.open_diagram(id, schemas, None);
+        self.open_diagram(id, schemas);
     }
 
     /// Reads the catalog again, and draws the diagram anew.
@@ -1024,13 +1048,31 @@ impl Shell {
                 .text_color(theme.muted_foreground)
                 .whitespace_nowrap()
         };
+        // What the tables amount to gives way first when there is little room.
+        let width = cx
+            .bounds("er-bar")
+            .map_or(f32::INFINITY, |bounds| bounds.size.width);
+        let (whole, around) = COUNTED;
+        let counted = width
+            >= if diagram.focus.is_some() {
+                around
+            } else {
+                whole
+            };
+        let narrow = diagram.focus.is_some() && width < NARROW;
         let mut bar = div()
-            .h(40.0)
-            .px(10.0)
+            .id("er-bar")
+            .track_bounds()
+            .h(46.0)
+            .px(12.0)
             .gap(6.0)
             .items_center()
             .flex_shrink_0()
             .overflow_hidden()
+            .children(
+                self.tab(tab)
+                    .and_then(|tab| self.table_switch(cx, tab, narrow)),
+            )
             .child(self.diagram_act(
                 cx,
                 tab,
@@ -1049,18 +1091,21 @@ impl Shell {
         } else {
             format!("{} of {}", thousands(on), thousands(all))
         };
-        bar = bar.child(muted(format!(
-            "{tables} tables · {} keys",
-            thousands(links)
-        )));
+        if counted {
+            bar = bar.child(muted(format!(
+                "{tables} tables · {} keys",
+                thousands(links)
+            )));
+        }
         if diagram.reading {
             bar = bar.child(Spinner::new("er-reading").render(cx));
         }
         if let Some((table, depth)) = diagram.focus {
             let name = &diagram.model.tables[table].title;
+            if counted {
+                bar = bar.child(muted(format!("· Around {name}")));
+            }
             bar = bar
-                .child(muted("·".to_owned()))
-                .child(muted(format!("Around {name}")))
                 .child(
                     SegmentedControl::new("er-depth", depth.clamp(1, 3) - 1)
                         .items(["1", "2", "3"])
@@ -1073,7 +1118,7 @@ impl Shell {
                         .render(cx),
                 )
                 .child(
-                    Button::new("er-all", "Show all")
+                    Button::new("er-all", if narrow { "All" } else { "Show all" })
                         .variant(Variant::Ghost)
                         .size(ComponentSize::Sm)
                         .on_click(move |shell: &mut Self, _, cx| {
@@ -1111,45 +1156,47 @@ impl Shell {
         .items(save_items(tab))
         .render(cx);
         let export = self.tip(cx, "er-export-tip", "Save as an image…", export);
-        bar.child(div().flex_1())
-            .child(detail)
-            .child(
-                self.diagram_act(cx, tab, ("er-out", "zoom-out", "Zoom out (-)"), |d| {
-                    d.zoom_middle(-PRESS);
-                }),
-            )
-            .child(
-                div()
-                    .w(38.0)
-                    .justify_center()
-                    .child(muted(format!("{:.0}%", diagram.zoom() * 100.0))),
-            )
-            .child(
-                self.diagram_act(cx, tab, ("er-in", "zoom-in", "Zoom in (+)"), |d| {
-                    d.zoom_middle(PRESS);
-                }),
-            )
-            .child(
-                self.diagram_act(cx, tab, ("er-fit", "maximize", "Fit it all (0)"), |d| {
-                    d.fit = true;
-                }),
-            )
-            .child(self.diagram_act(
-                cx,
-                tab,
-                ("er-arrange", "layout-grid", "Arrange the tables again"),
-                |d| {
-                    d.arrange();
-                    d.fit = true;
-                },
-            ))
-            .child(self.act(
-                cx,
-                ("er-reload", "refresh-cw", "Read the catalog again"),
-                diagram.reading,
-                move |shell, _| shell.reload_diagram(tab),
-            ))
-            .child(export)
+        let mut bar = bar.child(div().flex_1()).child(detail);
+        if !narrow {
+            bar = bar
+                .child(
+                    self.diagram_act(cx, tab, ("er-out", "zoom-out", "Zoom out (-)"), |d| {
+                        d.zoom_middle(-PRESS);
+                    }),
+                )
+                .child(
+                    div()
+                        .w(38.0)
+                        .justify_center()
+                        .child(muted(format!("{:.0}%", diagram.zoom() * 100.0))),
+                )
+                .child(
+                    self.diagram_act(cx, tab, ("er-in", "zoom-in", "Zoom in (+)"), |d| {
+                        d.zoom_middle(PRESS);
+                    }),
+                )
+                .child(self.diagram_act(
+                    cx,
+                    tab,
+                    ("er-arrange", "layout-grid", "Arrange the tables again"),
+                    |d| {
+                        d.arrange();
+                        d.fit = true;
+                    },
+                ));
+        }
+        bar.child(
+            self.diagram_act(cx, tab, ("er-fit", "maximize", "Fit it all (0)"), |d| {
+                d.fit = true;
+            }),
+        )
+        .child(self.act(
+            cx,
+            ("er-reload", "refresh-cw", "Read the catalog again"),
+            diagram.reading,
+            move |shell, _| shell.reload_diagram(tab),
+        ))
+        .child(export)
     }
 
     /// The tables, each to show or hide.

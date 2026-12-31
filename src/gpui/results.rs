@@ -657,10 +657,11 @@ impl Shell {
             .flex_shrink_0()
             .bg(theme.sidebar)
             .child(
-                text(if paging.has_more {
-                    format!("{loaded} rows fetched")
-                } else {
-                    format!("All {loaded} rows fetched")
+                text(match (paging.loaded, paging.has_more) {
+                    (_, true) => format!("{loaded} rows fetched"),
+                    (0, false) => "No rows".to_owned(),
+                    (1, false) => "The only row fetched".to_owned(),
+                    (_, false) => format!("All {loaded} rows fetched"),
                 })
                 .text_color(theme.muted_foreground),
             );
@@ -865,18 +866,29 @@ impl Shell {
             ),
             None => (format!("{}.{}", view.schema, view.relation), "table"),
         };
-        div()
-            .h(44.0)
+        // The tab and the title bar say which table it is too.
+        let narrow = cx
+            .bounds("data-bar")
+            .is_some_and(|bounds| bounds.size.width < super::NARROW_TOOLBAR);
+        let bar = div()
+            .id("data-bar")
+            .track_bounds()
+            .h(46.0)
             .px(12.0)
             .gap(10.0)
             .items_center()
             .flex_shrink_0()
+            .overflow_hidden()
+            .children(self.table_switch(cx, tab, narrow))
             .child(refresh)
             .children(stop)
             .child(auto)
             .child(editor)
-            .children(self.transaction_controls(cx, tab))
-            .child(div().flex_1())
+            .children(self.transaction_controls(cx, tab));
+        if narrow {
+            return bar;
+        }
+        bar.child(div().flex_1())
             .child(icon(kind).size(14.0).text_color(theme.link))
             .child(
                 text(name)

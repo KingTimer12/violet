@@ -325,8 +325,9 @@ the file (including `\!`, a shell command): only restore files you trust.
 
 ## Browsing data and the result cache
 
-Clicking a table or view in the tree opens its data tab, as in DBeaver
-(the chevron still lists its columns). Rows arrive 200 at a time; the
+Clicking a table in the tree opens its tab, on its [diagram](#er-diagrams) or
+on its rows; a view opens on its rows (the chevron still lists its columns).
+Rows arrive 200 at a time; the
 footer fetches the next page, fetches everything up to the row cap, or
 counts the rows. Type a `WHERE` condition in the filter bar and press
 Enter; click a column header and pick ascending, descending or no sort.
@@ -337,9 +338,15 @@ row is sorted, not only the page shown.
 
 ### ER diagrams
 
-**ER diagram** in the tree's menu draws a schema, every schema of a
-database, or a table with the ones next to it, in a tab of its own: tables
-as boxes with their columns, primary keys and types, foreign keys as links.
+A table's tab has two faces, **Data** and **Diagram**: its rows, and the
+table with the ones its keys link it to. A table opens on the diagram, then
+on whichever you picked last, and each is read only once you look at it.
+**View data**, a foreign key followed and a double click in a diagram always
+show the rows. **ER diagram** in the menu of a schema or a database draws all
+of its tables, in a tab of their own.
+
+Tables are boxes with their columns, primary keys and types; foreign keys are
+links.
 A crow's foot marks the side many rows point from, a bar the side with one,
 and a ring a key that may be empty. Links go around the other tables.
 

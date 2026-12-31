@@ -409,7 +409,7 @@ impl Shell {
             None => bar.child(text("No connection selected")),
         };
         let mut bar = bar.child(div().flex_1());
-        if let Some(tab) = tab
+        if let Some(tab) = tab.filter(|tab| !tab.shows_diagram())
             && let Some((elapsed, _)) = tab.measured
         {
             let rows: usize = tab

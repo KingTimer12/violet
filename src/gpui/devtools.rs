@@ -16,7 +16,7 @@
 //! `running` (a query that takes long), `plan`, `ai`, `agent` and `health`. A profile without a saved password
 //! connects with `VIOLET_SCENE_PASSWORD`. Add `VIOLET_THEME=light` for the
 //! light theme, `VIOLET_STILL=1` for a system that asks for less motion, and
-//! `VIOLET_SETTLE=150` to take the picture that many milliseconds in, while
+//! `VIOLET_SCENE_PANEL=1` with the agent beside, `VIOLET_SETTLE=150` to take the picture that many milliseconds in, while
 //! things still move.
 
 use std::path::PathBuf;
@@ -162,6 +162,7 @@ impl Shell {
                 Link::Failed(_) => return true,
                 Link::Online(_) => {
                     self.set_scene(scene, id);
+                    self.agent.panel.open |= env("VIOLET_SCENE_PANEL").is_some();
                     snapshot.step = 2;
                 }
                 Link::Offline | Link::Connecting => {}
@@ -211,7 +212,10 @@ impl Shell {
             }
             "diagram" => {
                 let schema = env("VIOLET_SCENE_SCHEMA").unwrap_or_else(|| "public".to_owned());
-                self.open_diagram(id, vec![schema], env("VIOLET_SCENE_TABLE"));
+                match env("VIOLET_SCENE_TABLE") {
+                    Some(table) => self.open_table_diagram(id, &schema, &table),
+                    None => self.open_diagram(id, vec![schema]),
+                }
             }
             "health" => self.open_health(id),
             "task" => self.open_task(id, TaskKind::Backup, Vec::new()),

@@ -37,6 +37,17 @@ impl DataView {
     }
 }
 
+/// What a table's tab shows of it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TableView {
+    /// The table and the ones its keys link it to.
+    #[default]
+    Diagram,
+    /// Its rows.
+    Data,
+}
+
 /// A plan an explain returned, and the statement that asked for it.
 #[derive(Clone, Debug)]
 pub struct PlanRun {

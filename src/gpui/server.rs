@@ -18,6 +18,7 @@ use crate::health::bytes;
 use crate::stats::TableStats;
 use crate::ui::key_flow::KeyOp;
 use crate::ui::state::{Link, Loadable};
+use crate::ui::workspace::TableView;
 use crate::ui::{definition_flow, rename_flow, stats_flow};
 
 /// A definition being read.
@@ -403,6 +404,7 @@ impl Shell {
 
     /// Data tabs open on what was renamed read it by its new name.
     fn renamed(&mut self, id: ConnectionId, from: &str, to: &str, what: &Renamed) {
+        let mut stale = Vec::new();
         for tab in self
             .tabs
             .iter_mut()
@@ -419,8 +421,16 @@ impl Shell {
                         to.clone_into(&mut tab.title);
                     }
                 }
-                _ => {}
+                _ => continue,
             }
+            // Its diagram knows it by the old name.
+            if tab.diagram.take().is_some() && tab.drawing {
+                stale.push(tab.id);
+            }
+        }
+        for tab in stale {
+            self.show_table(tab, TableView::Diagram);
+            self.reload_diagram(tab);
         }
     }
 
