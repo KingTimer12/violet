@@ -333,3 +333,12 @@ na lib veio na `5430074`, e os contornos saíram:
 - `Splitter::line_color`: as linhas da moldura usam `sidebar_border`.
 
 Ainda falta: o `Toaster` não tem recuo configurável, então os avisos cobrem a barra de status.
+
+## Depois da rev 3368371
+
+- `DataGrid::detail`: os registros de uma chave estrangeira abrem numa linha extra sob a clicada, como
+  era no egui; saiu o painel embaixo da grade (`src/gpui/reference.rs`). O menu dela fica fora da
+  grade, porque a linha extra sai da árvore quando não está à vista.
+- **A tecla que vem da linha extra só é ignorada pela própria grade.** Um `on_key_down` do app em volta
+  do `DataGrid` ainda a recebe, e o Violet marca a origem com `reference_key` para o Delete num botão
+  da linha extra não apagar linhas. Ajudaria poder perguntar isso à lib.

@@ -262,6 +262,9 @@ impl Tab {
     pub(super) fn render_grid(
         &self,
         grid: &ResultGrid,
+        // The extra row a followed key opens: the row of the data it goes
+        // under, and its height.
+        extra: Option<(usize, f32, Element<Shell>)>,
         cx: &mut RenderCx<'_, Shell>,
     ) -> Element<Shell> {
         let theme = cx.theme().clone();
@@ -345,6 +348,9 @@ impl Tab {
         .on_menu(move |shell: &mut Shell, target, selection, point, _| {
             shell.open_grid_menu(tab, target, selection, point);
         });
+        if let Some((row, height, element)) = extra {
+            view = view.detail(row, height, element);
+        }
         // Scrolling to the end reads the next page.
         if reading
             .paging
@@ -363,6 +369,9 @@ impl Tab {
             .size_full()
             // What the grid leaves alone comes here.
             .on_key_down(move |shell: &mut Shell, event, cx| {
+                if std::mem::take(&mut shell.reference_key) {
+                    return;
+                }
                 if shell.grid_key(tab, event, cx) {
                     cx.stop_propagation();
                     cx.notify();

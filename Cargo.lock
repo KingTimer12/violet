@@ -1620,7 +1620,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 [[package]]
 name = "higanbana-gpui"
 version = "0.1.0"
-source = "git+https://github.com/KingTimer12/higanbana-client?rev=5430074e4e784b4496aaa208b257499e601f9a91#5430074e4e784b4496aaa208b257499e601f9a91"
+source = "git+https://github.com/KingTimer12/higanbana-client?rev=3368371ab5f9f2f3131a13cf922b4494e36e4191#3368371ab5f9f2f3131a13cf922b4494e36e4191"
 dependencies = [
  "foldhash",
  "higanbana-gpui-sys",
@@ -1635,7 +1635,7 @@ dependencies = [
 [[package]]
 name = "higanbana-gpui-sys"
 version = "0.1.0"
-source = "git+https://github.com/KingTimer12/higanbana-client?rev=5430074e4e784b4496aaa208b257499e601f9a91#5430074e4e784b4496aaa208b257499e601f9a91"
+source = "git+https://github.com/KingTimer12/higanbana-client?rev=3368371ab5f9f2f3131a13cf922b4494e36e4191#3368371ab5f9f2f3131a13cf922b4494e36e4191"
 dependencies = [
  "bindgen",
  "cc",
