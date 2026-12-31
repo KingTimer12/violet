@@ -173,11 +173,12 @@ impl Shell {
             return;
         }
         let active = self.tabs.get(self.active).map(|tab| tab.id);
-        // A data tab has no script: its query is Violet's.
+        // A data tab has no script, as its query is Violet's; nor has a
+        // diagram.
         let data = self
             .tabs
             .get(self.active)
-            .is_some_and(|tab| tab.reading.view.is_some());
+            .is_some_and(|tab| !tab.is_editor());
         if data
             && matches!(
                 command,

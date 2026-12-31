@@ -20,7 +20,7 @@ pub mod uri;
 pub use catalog::{ColumnInfo, DbObject, EntryPage, ForeignKey, ObjectKind, ServerInfo};
 pub use driver::{
     Canceller, Capabilities, Dialect, Driver, DriverInfo, Language, Login, ManualCommit, OrderBy,
-    PagedSql, Paging, Session, SqlDialect, string_literal,
+    PagedSql, Paging, Session, SqlDialect, sqlite_foreign_keys, string_literal,
 };
 pub use error::{DbError, ErrorKind, Result};
 pub use profile::{

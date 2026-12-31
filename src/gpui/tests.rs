@@ -346,6 +346,7 @@ fn every_icon_the_shell_names_exists() {
         include_str!("chooser.rs"),
         include_str!("server.rs"),
         include_str!("data.rs"),
+        include_str!("diagram.rs"),
         include_str!("edit.rs"),
         include_str!("export.rs"),
         include_str!("reference.rs"),

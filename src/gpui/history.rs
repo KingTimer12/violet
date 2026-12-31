@@ -139,7 +139,7 @@ impl Shell {
     fn has_editor(&self) -> bool {
         self.tabs
             .get(self.active)
-            .is_some_and(|tab| tab.reading.view.is_none())
+            .is_some_and(super::Tab::is_editor)
     }
 
     /// Puts the picked query in the active editor, or in a new one.

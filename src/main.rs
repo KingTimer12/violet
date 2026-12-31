@@ -12,6 +12,7 @@ mod ai;
 mod compare;
 mod completion;
 mod diagnostics;
+mod diagram;
 mod dialect;
 mod editing;
 mod export;

@@ -123,7 +123,7 @@ impl Shell {
         let Some(tab) = self
             .tabs
             .get(self.active)
-            .filter(|tab| tab.reading.view.is_none())
+            .filter(|tab| tab.is_editor())
         else {
             return;
         };
@@ -305,7 +305,7 @@ impl Shell {
         let Some(tab) = self.tabs.get(self.active) else {
             return;
         };
-        if tab.reading.view.is_some() {
+        if !tab.is_editor() {
             self.info("Open an editor to insert it into");
             return;
         }

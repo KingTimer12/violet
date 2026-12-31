@@ -24,9 +24,10 @@ pub struct SessionWatch {
 }
 
 impl Shell {
-    /// The tabs kept: data tabs read the server again when opened.
+    /// The tabs kept: data tabs and diagrams read the server again when
+    /// opened.
     fn editors(&self) -> impl Iterator<Item = &super::Tab> {
-        self.tabs.iter().filter(|tab| tab.reading.view.is_none())
+        self.tabs.iter().filter(|tab| tab.is_editor())
     }
 
     /// Changes whenever the session does, without reading the texts.

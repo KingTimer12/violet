@@ -11,6 +11,7 @@ pub(crate) mod cells;
 pub(crate) mod chrome;
 pub(crate) mod copy_flow;
 pub(crate) mod definition_flow;
+pub(crate) mod diagram_flow;
 pub(crate) mod edit_flow;
 pub(crate) mod export_flow;
 pub(crate) mod health_flow;

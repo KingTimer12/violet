@@ -1060,7 +1060,7 @@ fn column_items(tab: &Tab, column: usize) -> Vec<MenuItem<Shell>> {
 /// statement was refused, not cancelled or cut off.
 pub(super) fn fixable(tab: &Tab) -> bool {
     // A data tab's statement is Violet's, not the user's.
-    tab.reading.view.is_none()
+    tab.is_editor()
         && matches!(
             &tab.outcome,
             Some(Outcome::Failed(error)) if !matches!(

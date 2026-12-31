@@ -352,6 +352,26 @@ fn mysql_foreign_keys(schema: &str) -> Option<String> {
     ))
 }
 
+/// [`Dialect::foreign_keys`] for SQLite, which has no `information_schema`.
+/// Its keys have no names, so they are numbered; one that names no columns
+/// points at the primary key.
+#[must_use]
+pub fn sqlite_foreign_keys(schema: &str) -> Option<String> {
+    let literal = string_literal(schema)?;
+    let quoted = schema.replace('"', "\"\"");
+    Some(format!(
+        "SELECT {literal}, m.name || '_fk_' || k.id, {literal}, m.name, k.\"from\", \
+         {literal}, COALESCE((SELECT t.name FROM \"{quoted}\".sqlite_schema t \
+         WHERE t.type = 'table' AND lower(t.name) = lower(k.\"table\")), k.\"table\"), \
+         COALESCE(k.\"to\", (SELECT p.name FROM pragma_table_info(k.\"table\", {literal}) p \
+         WHERE p.pk = k.seq + 1)) \
+         FROM \"{quoted}\".sqlite_schema m \
+         JOIN pragma_foreign_key_list(m.name, {literal}) k \
+         WHERE m.type = 'table' \
+         ORDER BY m.name, k.id, k.seq"
+    ))
+}
+
 /// `text` as a standard SQL string literal, or `None` when it holds a
 /// character some databases treat specially inside one (a backslash, a NUL
 /// or another control character), so it is never sent at all.
@@ -472,6 +492,14 @@ mod tests {
             AnsiDialect.browse("public", "users", None, None),
             r#"SELECT * FROM "public"."users""#
         );
+    }
+
+    #[test]
+    fn sqlite_lists_its_own_foreign_keys() {
+        let sql = sqlite_foreign_keys("o'k\"").expect("query");
+        assert!(sql.contains("pragma_foreign_key_list(m.name, 'o''k\"')"));
+        assert!(sql.contains("\"o'k\"\"\".sqlite_schema m"));
+        assert_eq!(sqlite_foreign_keys("a\\b"), None);
     }
 
     #[test]

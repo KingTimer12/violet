@@ -72,6 +72,9 @@ impl Shell {
         let Some(tab) = self.tabs.iter().find(|tab| tab.id == tab_id) else {
             return;
         };
+        if tab.diagram.is_some() {
+            return;
+        }
         if tab.reading.view.is_some() {
             // A data tab has no statement of its own to explain.
             if matches!(scope, RunScope::Explain | RunScope::ExplainAnalyze) {

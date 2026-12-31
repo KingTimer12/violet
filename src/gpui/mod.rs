@@ -10,6 +10,7 @@ mod chooser;
 mod chrome;
 mod connection;
 mod data;
+mod diagram;
 #[cfg(debug_assertions)]
 mod devtools;
 mod edit;
@@ -256,6 +257,8 @@ struct Tab {
     hints: crate::ui::hints_flow::Hints,
     /// The step of the flame graph under the mouse.
     flame_hover: Option<Vec<usize>>,
+    /// What the tab shows instead of an editor, when it is a diagram.
+    diagram: Option<Box<diagram::Diagram>>,
 }
 
 impl Tab {
@@ -289,7 +292,13 @@ impl Tab {
             diagnostics: crate::diagnostics::Tracker::default(),
             hints: crate::ui::hints_flow::Hints::default(),
             flame_hover: None,
+            diagram: None,
         }
+    }
+
+    /// Whether the tab is an editor, not a table's rows or a diagram.
+    fn is_editor(&self) -> bool {
+        self.reading.view.is_none() && self.diagram.is_none()
     }
 }
 
@@ -396,6 +405,11 @@ pub struct Shell {
     /// Grid changes being written and rows being read to export.
     applying: HashMap<RequestId, edit::Applying>,
     exports: HashMap<RequestId, crate::ui::export_flow::PendingExport>,
+    /// The columns being read for a diagram, by request.
+    diagram_requests: HashMap<RequestId, diagram::Asked>,
+    /// The menus over a diagram.
+    diagram_menu: MenuState,
+    diagram_export: MenuState,
     /// The keys followed from a row of a tab's grid.
     reference: Option<reference::Followed>,
     /// The menu of its cells, and the cell it is on.
@@ -531,6 +545,9 @@ impl Shell {
             changes: HashMap::new(),
             applying: HashMap::new(),
             exports: HashMap::new(),
+            diagram_requests: HashMap::new(),
+            diagram_menu: MenuState::default(),
+            diagram_export: MenuState::default(),
             reference: None,
             reference_menu: MenuState::default(),
             reference_cell: None,
@@ -626,6 +643,7 @@ impl Shell {
             }
             self.rebuild_tree();
             self.load_open_nodes();
+            self.follow_diagrams();
             self.schedule_retries(cx);
         }
         self.poll_agent(cx);
@@ -797,6 +815,10 @@ impl Shell {
                 }
                 if let Some(change) = self.changes.remove(&request) {
                     self.change_done(change, &result);
+                    return;
+                }
+                if let Some(asked) = self.diagram_requests.remove(&request) {
+                    self.diagram_columns_read(asked, result);
                     return;
                 }
                 if self.table_stats_read(request, &result) {
@@ -1076,7 +1098,7 @@ impl Shell {
         let (Some(session), Some(tab)) = (session, self.tabs.get(self.active)) else {
             return;
         };
-        let follows = tab.reading.view.is_none()
+        let follows = tab.is_editor()
             && tab.running.is_none()
             && !tab.reading.has_changes()
             && tab.connection != Some(session)
@@ -1475,6 +1497,13 @@ impl Shell {
                 .icon("copy")
         };
         let redis = self.language(id) == violet_core::Language::Redis;
+        let sql = self.language(id) == violet_core::Language::Sql;
+        let database_diagram = || {
+            MenuItem::action("ER diagram", move |shell: &mut Self, _| {
+                shell.open_database_diagram(id);
+            })
+            .icon("workflow")
+        };
         // Backup and restore, on all of the connection or on `objects`; a
         // Redis restore runs on the server's side, not over a connection.
         let archive = move |backup: &'static str, objects: Vec<violet_core::ObjectRef>| {
@@ -1576,6 +1605,9 @@ impl Shell {
                         .icon("funnel"),
                     );
                 }
+                if sql {
+                    items.insert(at, database_diagram());
+                }
                 items.extend(archive("Backup…", Vec::new()));
                 items.extend(manage());
                 items
@@ -1589,6 +1621,9 @@ impl Shell {
                         })
                         .icon("refresh-cw"),
                     ];
+                    if sql {
+                        items.push(database_diagram());
+                    }
                     // Its own database closes with the connection.
                     if id != parent {
                         items.push(
@@ -1761,6 +1796,16 @@ impl Shell {
                         .icon("pencil"),
                     ));
                 }
+                if sql {
+                    let schema = schema.clone();
+                    items.insert(
+                        1,
+                        MenuItem::action("ER diagram", move |shell: &mut Self, _| {
+                            shell.open_diagram(id, vec![schema.clone()], None);
+                        })
+                        .icon("workflow"),
+                    );
+                }
                 items.push(copy("Copy name", schema));
                 items.extend(archive("Backup schema…", vec![target]));
                 items
@@ -1784,6 +1829,19 @@ impl Shell {
                         self.quoted(id, &object.schema),
                         self.quoted(id, &object.name)
                     )));
+                }
+                if sql && diagram::drawn(object.kind) {
+                    let target = object.clone();
+                    items.push(
+                        MenuItem::action("ER diagram", move |shell: &mut Self, _| {
+                            shell.open_diagram(
+                                id,
+                                vec![target.schema.clone()],
+                                Some(target.name.clone()),
+                            );
+                        })
+                        .icon("workflow"),
+                    );
                 }
                 if matches!(
                     object.kind,
@@ -1858,6 +1916,7 @@ impl Shell {
         .tabs(self.tabs.iter().map(|tab| {
             DocTab::new(tab.id, tab.title.clone())
                 .icon(match &tab.reading.view {
+                    _ if tab.diagram.is_some() => "workflow",
                     Some(view) if view.subtype.is_some() => "key",
                     Some(_) => "table",
                     None => "file-code",
@@ -2145,6 +2204,7 @@ impl View for Shell {
 
         let editor_area = match self.tabs.get(active) {
             Some(tab) if tab.reading.view.is_some() => self.data_area(cx, tab),
+            Some(tab) if tab.diagram.is_some() => self.diagram_area(cx, tab),
             Some(tab) => {
                 let id = tab.id;
                 let editor = CodeEditor::new(

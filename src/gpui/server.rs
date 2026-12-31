@@ -157,7 +157,7 @@ impl Shell {
                 tab.connection == Some(connection)
                     && tab.title == title
                     && tab.file.is_none()
-                    && tab.reading.view.is_none()
+                    && tab.is_editor()
             })
             .map(|tab| tab.id);
         if let Some(tab) = open {

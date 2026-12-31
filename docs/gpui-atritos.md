@@ -298,3 +298,19 @@ do zero. Os testes ligam `set_reduce_motion(true)` antes (`tests.rs`, `still`).
 - **Família de fonte ausente cai em Segoe UI sem aviso.** O DirectWrite chama a
   `InterVariable.ttf` de "Inter Variable Text" (por causa do eixo óptico), não "Inter Variable".
   Um aviso no stderr quando a reserva entra teria mostrado isso no primeiro dia.
+
+## Diagrama ER
+
+Feito no app, sem componente da lib (`src/gpui/diagram.rs`): tabelas em `div`, ligações e pontos do
+fundo em `Shader`, zoom e deslocamento com `scale`/`translate` num elemento de tamanho zero, e `cx.memo`
+por tabela. Nada aqui precisa virar padrão da lib; fica anotado o que se achou no caminho.
+
+- **O clique guarda a posição do elemento, não o id.** `Tree::pressed` é um índice: se o `mouse_down`
+  reconstrói a view e muda a ordem dos irmãos (a tabela escolhida vem para a frente), o `mouse_up` não
+  acha o par, e `on_click`/`on_double_click` se perdem. O diagrama conta o próprio duplo clique.
+- **Cada shader e cada recorte é um desenho.** 3.400 ligações custavam ~90 ms por quadro no envio.
+  Abaixo de 20% de zoom elas viram `div`s finas, desenhadas antes de todas as tabelas, e os nomes
+  depois: três lotes no total, ~7 ms com 3.000 tabelas na tela.
+- **`on_wheel` não diz onde está o mouse**: o app guarda a posição com `on_mouse_move_passive`.
+- **Não há como desenhar fora da tela**: o PNG sai de `capture_frame`, então é só o que está à vista. O
+  diagrama inteiro sai em SVG, escrito pelo app.

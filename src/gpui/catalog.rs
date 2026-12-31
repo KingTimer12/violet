@@ -304,6 +304,10 @@ impl Shell {
             return;
         };
         let (id, connection) = (tab.id, tab.connection);
+        if tab.diagram.is_some() {
+            self.reload_diagram(id);
+            return;
+        }
         let schema = tab.reading.view.as_ref().map(|view| view.schema.clone());
         if schema.is_some() || tab.reading.ran.is_some() {
             self.refresh_rows(id);
@@ -461,7 +465,7 @@ impl Workbench for Shell {
         let tab = self
             .tabs
             .get(self.active)
-            .filter(|tab| tab.reading.view.is_none())?;
+            .filter(|tab| tab.is_editor())?;
         Some(EditorText {
             title: &tab.title,
             name: tab.title.clone(),

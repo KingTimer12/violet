@@ -10,8 +10,9 @@
 //! profile and run `VIOLET_SCENE_SQL`), `error` (the same with a broken
 //! statement), `timing` and `history` (the same, then the run's card or the
 //! history), `data` (the rows of `VIOLET_SCENE_TABLE`, in
-//! `VIOLET_SCENE_SCHEMA`), `header` (the same, with a column's menu open)
-//! and `task` (the backup dialog). A profile without a saved password
+//! `VIOLET_SCENE_SCHEMA`), `header` (the same, with a column's menu open),
+//! `diagram` (of the schema, or around `VIOLET_SCENE_TABLE`) and `task` (the
+//! backup dialog). A profile without a saved password
 //! connects with `VIOLET_SCENE_PASSWORD`. Add `VIOLET_THEME=light` for the
 //! light theme.
 
@@ -117,7 +118,7 @@ impl Shell {
                 self.open_providers();
                 return true;
             }
-            "browse" | "error" | "timing" | "history" | "data" | "header" | "task" => {}
+            "browse" | "error" | "timing" | "history" | "data" | "header" | "diagram" | "task" => {}
             _ => return true,
         }
         let Some(id) = self.services.profiles.all().first().map(|profile| profile.id) else {
@@ -139,6 +140,9 @@ impl Shell {
             _ => {
                 let busy = (self.tabs.get(self.active))
                     .is_some_and(|tab| tab.running.is_some() || tab.outcome.is_none());
+                if scene == "diagram" {
+                    return self.diagram_ready();
+                }
                 if busy && scene != "task" {
                     return false;
                 }
@@ -167,6 +171,10 @@ impl Shell {
                 let schema = env("VIOLET_SCENE_SCHEMA").unwrap_or_else(|| "public".to_owned());
                 let table = env("VIOLET_SCENE_TABLE").unwrap_or_else(|| "customers".to_owned());
                 self.open_data(id, &schema, &table, None);
+            }
+            "diagram" => {
+                let schema = env("VIOLET_SCENE_SCHEMA").unwrap_or_else(|| "public".to_owned());
+                self.open_diagram(id, vec![schema], env("VIOLET_SCENE_TABLE"));
             }
             "task" => self.open_task(id, TaskKind::Backup, Vec::new()),
             _ => {

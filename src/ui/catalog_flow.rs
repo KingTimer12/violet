@@ -181,7 +181,7 @@ impl Chooser {
 
 /// Schemas and databases every PostgreSQL or MySQL server has, which few
 /// people browse.
-fn is_system_name(name: &str) -> bool {
+pub fn is_system_name(name: &str) -> bool {
     name.starts_with("pg_")
         || matches!(
             name,

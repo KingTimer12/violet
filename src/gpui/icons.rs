@@ -49,6 +49,7 @@ pub fn set() -> IconSet {
         "list",
         "list-ordered",
         "shapes",
+        "workflow",
         "code",
         "undo-2",
         "arrow-up-right",

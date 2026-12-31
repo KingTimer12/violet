@@ -168,7 +168,7 @@ tables, views and foreign keys the script itself creates (`CREATE TABLE`
 with `REFERENCES`, `CREATE VIEW ... AS`) before they exist on the server.
 Columns and foreign keys are read from the server the first time they are
 needed; foreign keys come from the standard `information_schema`, so any
-database that has it is covered. ↑↓ choose, ↵ or ⇥ insert, esc closes.
+database that has it is covered, and from its pragmas in SQLite. ↑↓ choose, ↵ or ⇥ insert, esc closes.
 
 ## Query console
 
@@ -330,6 +330,24 @@ Sorting and filtering run on the server. A single `SELECT` run from an
 editor is paged the same way, and sorts the same way: Violet reads it
 again as `SELECT * FROM (<query>) ORDER BY <column position>`, so every
 row is sorted, not only the page shown.
+
+### ER diagrams
+
+**ER diagram** in the tree's menu draws a schema, every schema of a
+database, or a table with the ones next to it, in a tab of its own: tables
+as boxes with their columns, primary keys and types, foreign keys as links.
+A crow's foot marks the side many rows point from, a bar the side with one,
+and a ring a key that may be empty. Links go around the other tables.
+
+- **Moving about**: drag the background to pan, the wheel zooms where the
+  mouse is (Shift + wheel goes sideways), `+`, `-` and `0` zoom and fit it
+  all. Drag a table to put it elsewhere; the arrange button lays them all
+  out again. What was moved is kept while the tab is open.
+- **Fewer tables**: the list button shows or hides them by name; **Show only
+  related tables** in a table's menu keeps the ones one, two or three keys
+  away. **Keys** and **Names** leave out the other columns.
+- Clicking a table marks its links; double-clicking opens its rows.
+- **Saving**: the whole diagram as SVG, or what is on screen as PNG.
 
 ### Editing rows
 

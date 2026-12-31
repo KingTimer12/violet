@@ -16,7 +16,7 @@ use violet_core::{
     Canceller, ColumnInfo, ConnectionId, ConnectionProfile, Credentials, DbError, DbObject, Driver,
     DriverId, DriverInfo, EntryPage, ErrorKind, ExecLimits, ForeignKey, Language, ManualCommit,
     OrderBy, Page, PageInfo, QueryOutput, Result, ResultSet, Secret, ServerInfo, Session, Task,
-    TaskKind, TaskRequest, TaskSettings, ToolCommand,
+    TaskKind, TaskRequest, TaskSettings, ToolCommand, sqlite_foreign_keys,
 };
 
 use crate::registry::DriverRegistry;
@@ -1241,7 +1241,19 @@ impl Backend {
                 let Some(sql) = session.dialect().foreign_keys(&schema) else {
                     return Ok(Vec::new());
                 };
-                Ok(foreign_keys_from(&session.execute(&sql, limits).await?))
+                let sets = match session.execute(&sql, limits).await {
+                    // SQLite's provider describes a standard dialect, but
+                    // keeps its catalog elsewhere.
+                    Err(error) => match (session.server_info().await, sqlite_foreign_keys(&schema))
+                    {
+                        (Ok(server), Some(sql)) if server.version.starts_with("SQLite") => {
+                            session.execute(&sql, limits).await?
+                        }
+                        _ => return Err(error),
+                    },
+                    sets => sets?,
+                };
+                Ok(foreign_keys_from(&sets))
             }
             .await;
             shared.emit(Event::ForeignKeys { id, schema, result });

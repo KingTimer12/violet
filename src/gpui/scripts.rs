@@ -798,7 +798,7 @@ impl Shell {
                 None => refresh,
             });
         }
-        if tab.reading.view.is_some() {
+        if !tab.is_editor() {
             items.extend(closing);
             return items;
         }
