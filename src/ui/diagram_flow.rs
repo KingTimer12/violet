@@ -119,7 +119,15 @@ mod tests {
     #[test]
     fn rows_group_by_table_and_a_cut_table_waits() {
         let row = |table, name, pk| {
-            [Some(table), Some(name), Some("int"), Some("0"), None, Some(pk), None]
+            [
+                Some(table),
+                Some(name),
+                Some("int"),
+                Some("0"),
+                None,
+                Some(pk),
+                None,
+            ]
         };
         let rows = [row("a", "id", "1"), row("a", "x", "0"), row("b", "id", "1")];
         let (tables, next) = columns_read(&answer(&rows, false));

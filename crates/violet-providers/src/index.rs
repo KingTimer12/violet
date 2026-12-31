@@ -20,6 +20,7 @@
 //! thrown away.
 
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 use violet_core::{DbError, DriverInfo, ErrorKind, Result};
 
 /// Largest provider Violet will download.
@@ -147,7 +148,7 @@ pub fn sha256(bytes: &[u8]) -> String {
     let digest = sha2::Sha256::digest(bytes);
     let mut hex = String::with_capacity(64);
     for byte in digest {
-        hex.push_str(&format!("{byte:02x}"));
+        let _ = write!(hex, "{byte:02x}");
     }
     hex
 }

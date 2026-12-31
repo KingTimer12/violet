@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::completion::KeywordCase;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeChoice {
@@ -11,17 +13,6 @@ pub enum ThemeChoice {
     System,
     Dark,
     Light,
-}
-
-/// The case completion offers keywords in.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum KeywordCase {
-    /// Lower case after a lower-case prefix, else upper case.
-    #[default]
-    Typed,
-    Upper,
-    Lower,
 }
 
 /// A workspace besides the default one: its own connections, open editors

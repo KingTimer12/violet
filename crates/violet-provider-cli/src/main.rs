@@ -16,6 +16,8 @@
 //!     (VIOLET_HOME is honoured), skipping the catalogue.
 //! ```
 
+#![expect(clippy::print_stdout, reason = "a command line tool answers on it")]
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 

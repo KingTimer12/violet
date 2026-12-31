@@ -10,15 +10,15 @@ mod chooser;
 mod chrome;
 mod connection;
 mod data;
-mod diagram;
 #[cfg(debug_assertions)]
 mod devtools;
+mod diagram;
 mod edit;
 mod export;
+mod folders;
 mod grid;
 mod health;
 mod history;
-mod folders;
 mod icons;
 mod keys;
 mod keyspace;
@@ -34,11 +34,11 @@ mod run;
 mod scripts;
 mod server;
 mod session;
-mod theme;
 mod tasks;
-mod transactions;
 #[cfg(test)]
 mod tests;
+mod theme;
+mod transactions;
 mod tree;
 mod vault;
 
@@ -51,12 +51,13 @@ use std::time::{Duration, Instant};
 
 use higanbana_gpui::code::CodeEditorState;
 use higanbana_gpui::components::{
-    Button, CodeEditor, DocTab, DocTabsState, DocumentTabs, Component, ComponentSize, ContextMenu, DataGridState, DropdownMenu, IconButton, Input, MenuItem,
-    GridTarget, MenuState, NodeId, NodeStatus, Panel, PanelSize, Selection, Splitter, SplitterState, split_fractions, TabPlacement, Toast, Toaster,
-    Toasts, TreeDrag, TreeState, TreeView, Variant,
+    Button, CodeEditor, Component, ComponentSize, ContextMenu, DataGridState, DocTab, DocTabsState,
+    DocumentTabs, DropdownMenu, GridTarget, IconButton, Input, MenuItem, MenuState, NodeId,
+    NodeStatus, Panel, PanelSize, Selection, Splitter, SplitterState, TabPlacement, Toast, Toaster,
+    Toasts, TreeDrag, TreeState, TreeView, Variant, split_fractions,
 };
-use higanbana_gpui::prelude::*;
 use higanbana_gpui::gfx::WindowIcon;
+use higanbana_gpui::prelude::*;
 use higanbana_gpui::{Decorations, Responder, size};
 use violet_app::{Event, RequestId};
 use violet_core::{ConnectionId, DbObject, ObjectKind};
@@ -85,11 +86,10 @@ const INTER: &[u8] = include_bytes!("../../assets/fonts/InterVariable.ttf");
 fn fonts_dir(dirs: &AppDirs) -> PathBuf {
     let folder = dirs.providers_dir().with_file_name("fonts");
     let file = folder.join("InterVariable.ttf");
-    let kept = std::fs::metadata(&file)
-        .is_ok_and(|found| found.len() == INTER.len() as u64);
+    let kept = std::fs::metadata(&file).is_ok_and(|found| found.len() == INTER.len() as u64);
     if !kept
-        && let Err(error) = std::fs::create_dir_all(&folder)
-            .and_then(|()| std::fs::write(&file, INTER))
+        && let Err(error) =
+            std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&file, INTER))
     {
         log::warn!("font: {error}");
     }
@@ -267,10 +267,7 @@ impl Tab {
             id,
             title,
             connection,
-            editor: lexers::apply(
-                CodeEditorState::with_text(sql),
-                violet_core::Language::Sql,
-            ),
+            editor: lexers::apply(CodeEditorState::with_text(sql), violet_core::Language::Sql),
             language: violet_core::Language::Sql,
             running: None,
             cancelling: None,
@@ -297,7 +294,7 @@ impl Tab {
     }
 
     /// Whether the tab is an editor, not a table's rows or a diagram.
-    fn is_editor(&self) -> bool {
+    const fn is_editor(&self) -> bool {
         self.reading.view.is_none() && self.diagram.is_none()
     }
 }
@@ -405,6 +402,9 @@ pub struct Shell {
     /// Grid changes being written and rows being read to export.
     applying: HashMap<RequestId, edit::Applying>,
     exports: HashMap<RequestId, crate::ui::export_flow::PendingExport>,
+    /// Exports with their rows read, and how many are being written.
+    to_write: Vec<crate::ui::export_flow::Export>,
+    writing: usize,
     /// The columns being read for a diagram, by request.
     diagram_requests: HashMap<RequestId, diagram::Asked>,
     /// The menus over a diagram.
@@ -545,6 +545,8 @@ impl Shell {
             changes: HashMap::new(),
             applying: HashMap::new(),
             exports: HashMap::new(),
+            to_write: Vec::new(),
+            writing: 0,
             diagram_requests: HashMap::new(),
             diagram_menu: MenuState::default(),
             diagram_export: MenuState::default(),
@@ -645,6 +647,7 @@ impl Shell {
             self.load_open_nodes();
             self.follow_diagrams();
             self.schedule_retries(cx);
+            self.write_exports(cx);
         }
         self.poll_agent(cx);
         self.ai_step(cx);
@@ -829,7 +832,7 @@ impl Shell {
                     return;
                 }
                 if let Some(pending) = self.exports.remove(&request) {
-                    self.export_read(&pending, result);
+                    self.export_read(pending, result);
                     return;
                 }
                 if self.awaits_reference(request) {
@@ -853,9 +856,7 @@ impl Shell {
                 pattern,
                 more,
                 result,
-            } => self
-                .explorer
-                .keys_listed(id, schema, pattern, more, result),
+            } => self.explorer.keys_listed(id, schema, pattern, more, result),
             Event::KeysMatching {
                 id,
                 schema,
@@ -1003,10 +1004,7 @@ impl Shell {
                 }
             }
             Some(NodeKey::Schema(id, schema)) => {
-                let listed = self
-                    .explorer
-                    .objects
-                    .contains_key(&(id, schema.clone()));
+                let listed = self.explorer.objects.contains_key(&(id, schema.clone()));
                 if !listed {
                     self.load_objects(id, schema);
                 }
@@ -1154,7 +1152,11 @@ impl Shell {
             self.requests.remove(&request);
         }
         self.queued.remove(&tab.id);
-        if self.reference.as_ref().is_some_and(|open| open.tab == tab.id) {
+        if self
+            .reference
+            .as_ref()
+            .is_some_and(|open| open.tab == tab.id)
+        {
             self.reference = None;
         }
         self.doc_tabs.close(tab.id);
@@ -1226,8 +1228,12 @@ impl Shell {
     /// strip reorders and selects by itself.
     fn resync_tabs(&mut self) {
         let order = &self.doc_tabs.order;
-        self.tabs
-            .sort_by_key(|tab| order.iter().position(|id| *id == tab.id).unwrap_or(usize::MAX));
+        self.tabs.sort_by_key(|tab| {
+            order
+                .iter()
+                .position(|id| *id == tab.id)
+                .unwrap_or(usize::MAX)
+        });
         self.active = self
             .doc_tabs
             .active
@@ -1299,8 +1305,8 @@ impl Shell {
         })
         .on_toggle(|shell: &mut Self, node, open, _| shell.tree_toggled(node, open))
         .on_activate(|shell: &mut Self, node, _| shell.tree_activated(node))
-        .on_retry(|shell: &mut Self, node, _| {
-            match shell.tree.key(node).cloned() {
+        .on_retry(
+            |shell: &mut Self, node, _| match shell.tree.key(node).cloned() {
                 Some(NodeKey::Connection(id)) => shell.retry_connection(id),
                 Some(NodeKey::Database(parent, name, session)) => match session {
                     Some(id) if shell.link(id).is_online() => shell.refresh_connection(id),
@@ -1326,8 +1332,8 @@ impl Shell {
                     shell.rebuild_tree();
                 }
                 _ => {}
-            }
-        })
+            },
+        )
         .on_select(|shell: &mut Self, selected, _| {
             let key = selected.first().and_then(|node| shell.tree.key(*node));
             if let Some(id) = key.and_then(NodeKey::connection) {
@@ -1360,8 +1366,10 @@ impl Shell {
             &mut shell.area_menu
         })
         .items([
-            MenuItem::action("New connection", |shell: &mut Self, _| shell.new_connection())
-                .icon("plus"),
+            MenuItem::action("New connection", |shell: &mut Self, _| {
+                shell.new_connection();
+            })
+            .icon("plus"),
             MenuItem::action("New folder…", |shell: &mut Self, _| {
                 shell.ask_connection_folder("");
             })
@@ -1400,22 +1408,18 @@ impl Shell {
                                     |shell, _| shell.open_vault(),
                                 )
                             }))
-                            .child(
-                                self.act(
-                                    cx,
-                                    ("new-folder", "folder", "New folder"),
-                                    false,
-                                    |shell, _| shell.ask_connection_folder(""),
-                                ),
-                            )
-                            .child(
-                                self.act(
-                                    cx,
-                                    ("new-connection", "plus", "New connection"),
-                                    false,
-                                    |shell, _| shell.new_connection(),
-                                ),
-                            ),
+                            .child(self.act(
+                                cx,
+                                ("new-folder", "folder", "New folder"),
+                                false,
+                                |shell, _| shell.ask_connection_folder(""),
+                            ))
+                            .child(self.act(
+                                cx,
+                                ("new-connection", "plus", "New connection"),
+                                false,
+                                |shell, _| shell.new_connection(),
+                            )),
                     ),
             )
             .child(
@@ -1493,8 +1497,10 @@ impl Shell {
             .icon("terminal")
         };
         let copy = |label: &'static str, value: String| {
-            MenuItem::action(label, move |shell: &mut Self, cx| shell.copy_text(&value, cx))
-                .icon("copy")
+            MenuItem::action(label, move |shell: &mut Self, cx| {
+                shell.copy_text(&value, cx);
+            })
+            .icon("copy")
         };
         let redis = self.language(id) == violet_core::Language::Redis;
         let sql = self.language(id) == violet_core::Language::Sql;
@@ -1509,11 +1515,8 @@ impl Shell {
         let archive = move |backup: &'static str, objects: Vec<violet_core::ObjectRef>| {
             let mut items = vec![
                 MenuItem::separator(),
-                MenuItem::action(backup, {
-                    let objects = objects.clone();
-                    move |shell: &mut Self, _| {
-                        shell.open_task(id, violet_core::TaskKind::Backup, objects.clone());
-                    }
+                MenuItem::action(backup, move |shell: &mut Self, _| {
+                    shell.open_task(id, violet_core::TaskKind::Backup, objects.clone());
                 })
                 .icon("archive"),
             ];
@@ -1777,16 +1780,16 @@ impl Shell {
                     String::new()
                 };
                 let mut items = vec![
-                new_editor(start),
-                MenuItem::action("Refresh", {
-                    let schema = schema.clone();
-                    move |shell: &mut Self, _| {
-                        shell.refresh_schema(id, &schema);
-                    }
-                })
-                .icon("refresh-cw"),
-                MenuItem::separator(),
-            ];
+                    new_editor(start),
+                    MenuItem::action("Refresh", {
+                        let schema = schema.clone();
+                        move |shell: &mut Self, _| {
+                            shell.refresh_schema(id, &schema);
+                        }
+                    })
+                    .icon("refresh-cw"),
+                    MenuItem::separator(),
+                ];
                 if postgres {
                     let schema = schema.clone();
                     items.push(renaming(
@@ -1810,9 +1813,7 @@ impl Shell {
                 items.extend(archive("Backup schema…", vec![target]));
                 items
             }
-            NodeKey::ConnectionFolder(_)
-            | NodeKey::Group(..)
-            | NodeKey::Nothing(..) => Vec::new(),
+            NodeKey::ConnectionFolder(_) | NodeKey::Group(..) | NodeKey::Nothing(..) => Vec::new(),
             NodeKey::Column(.., column) => vec![copy("Copy name", column.name)],
             NodeKey::Object(_, object) => {
                 let mut items = Vec::new();
@@ -1895,7 +1896,7 @@ impl Shell {
                         "Backup table…",
                         vec![violet_core::ObjectRef {
                             schema: object.schema.clone(),
-                            name: Some(object.name.clone()),
+                            name: Some(object.name),
                         }],
                     ));
                 }
@@ -1927,9 +1928,7 @@ impl Shell {
         }))
         .menu_items(|id| self.tab_menu_items(id))
         .on_select(|shell: &mut Self, _, _| shell.resync_tabs())
-        .on_close(|shell: &mut Self, id, _| {
-            shell.ask_close(id)
-        })
+        .on_close(|shell: &mut Self, id, _| shell.ask_close(id))
         .on_close_many(|shell: &mut Self, ids, _| shell.ask_close_all(ids))
         .on_reorder(|shell: &mut Self, _, _, _| shell.resync_tabs())
         .on_rename(|shell: &mut Self, id, name, _| {
@@ -2019,10 +2018,7 @@ impl Shell {
             (
                 "format-sql",
                 "braces",
-                hint(
-                    "Format the selection, or the whole script",
-                    Command::Format,
-                ),
+                hint("Format the selection, or the whole script", Command::Format),
             ),
             false,
             |shell, cx| shell.command(Command::Format, cx),
@@ -2060,12 +2056,11 @@ impl Shell {
             .render(cx);
         let stop = running.then(|| {
             let id = tab.id;
-            let stop = IconButton::new("cancel-run", "stop").on_click(
-                move |shell: &mut Self, _, cx| {
+            let stop =
+                IconButton::new("cancel-run", "stop").on_click(move |shell: &mut Self, _, cx| {
                     shell.cancel_run(id);
                     cx.notify();
-                },
-            );
+                });
             self.tipped(stop, "cancel-run", hint("Cancel", Command::Cancel))
                 .render(cx)
         });
@@ -2123,7 +2118,11 @@ impl Shell {
             }
         };
         let mut items = vec![item(
-            if redis { "Profile the key" } else { "Explain plan" },
+            if redis {
+                "Profile the key"
+            } else {
+                "Explain plan"
+            },
             Command::Explain,
             RunScope::Explain,
         )];
@@ -2272,32 +2271,32 @@ impl View for Shell {
         let split = if self.settings.sidebar {
             let sidebar = self.sidebar(cx);
             Splitter::horizontal("split-main", &self.split_main, |shell: &mut Self| {
-            &mut shell.split_main
-        })
-        .panel(
-            Panel::new(sidebar)
-                .size(PanelSize::Px(
-                    self.settings.sidebar_width.clamp(160.0, 520.0),
-                ))
-                .min(160.0)
-                .max(520.0)
-                .collapsible(),
-        )
-        .panel(Panel::new(main).flex().min(360.0))
-        .on_resize_end(|shell: &mut Self, sizes, _| {
-            let Some(&width) = sizes.first() else {
-                return;
-            };
-            if width >= 160.0 {
-                shell.settings.sidebar_width = width;
-            } else {
-                // Dragged shut: the toggle brings it back as it was.
-                shell.settings.sidebar = false;
-                shell.split_main = SplitterState::default();
-            }
-            shell.save_settings();
-        })
-        .render(cx)
+                &mut shell.split_main
+            })
+            .panel(
+                Panel::new(sidebar)
+                    .size(PanelSize::Px(
+                        self.settings.sidebar_width.clamp(160.0, 520.0),
+                    ))
+                    .min(160.0)
+                    .max(520.0)
+                    .collapsible(),
+            )
+            .panel(Panel::new(main).flex().min(360.0))
+            .on_resize_end(|shell: &mut Self, sizes, _| {
+                let Some(&width) = sizes.first() else {
+                    return;
+                };
+                if width >= 160.0 {
+                    shell.settings.sidebar_width = width;
+                } else {
+                    // Dragged shut: the toggle brings it back as it was.
+                    shell.settings.sidebar = false;
+                    shell.split_main = SplitterState::default();
+                }
+                shell.save_settings();
+            })
+            .render(cx)
         } else {
             main
         };
@@ -2385,7 +2384,7 @@ impl Shell {
 }
 
 /// Whether double clicking an object opens its rows.
-fn browsable(object: &DbObject) -> bool {
+const fn browsable(object: &DbObject) -> bool {
     !matches!(object.kind, ObjectKind::Function | ObjectKind::Sequence)
 }
 

@@ -1,0 +1,22 @@
+[package]
+name = "violet-query"
+description = "What Violet knows about statements and catalogs: reading, completing, checking, formatting, plans, health, diagrams and exports. No I/O, no UI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+violet-core.workspace = true
+violet-lang.workspace = true
+hotpath.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+zip.workspace = true
+# The compressor `zip` runs on; it does not pick one itself.
+flate2 = "1"
+
+[lints]
+workspace = true

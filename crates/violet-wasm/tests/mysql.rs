@@ -16,6 +16,12 @@
 //! VIOLET_TEST_MYSQL=127.0.0.1:53306:root:violet:violet cargo test -p violet-wasm
 //! ```
 
+#![expect(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "helpers of tests fail by panicking"
+)]
+
 use std::path::PathBuf;
 
 use violet_core::{
@@ -61,9 +67,9 @@ fn target() -> Option<(ConnectionProfile, Credentials)> {
         panic!("VIOLET_TEST_MYSQL must be host:port:user:password:database");
     };
     let mut profile = ConnectionProfile::new(DriverId::new("mysql"), port.parse().expect("port"));
-    profile.host = (*host).to_owned();
-    profile.username = (*user).to_owned();
-    profile.database = (*database).to_owned();
+    (*host).clone_into(&mut profile.host);
+    (*user).clone_into(&mut profile.username);
+    (*database).clone_into(&mut profile.database);
     profile.ssl = SslMode::Prefer;
     Some((
         profile,

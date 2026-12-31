@@ -62,7 +62,7 @@ impl Backup {
 }
 
 impl Shell {
-    pub(super) fn project_dialog_open(&self) -> bool {
+    pub(super) const fn project_dialog_open(&self) -> bool {
         self.projects.ask.is_some()
             || self.projects.delete.is_some()
             || self.projects.backup.is_some()
@@ -76,6 +76,7 @@ impl Shell {
             || !self.changes.is_empty()
             || !self.key_requests.is_empty()
             || !self.exports.is_empty()
+            || self.writing > 0
         {
             Some("A query is running.")
         } else if self.tabs.iter().any(|tab| tab.reading.has_changes()) {
@@ -147,8 +148,7 @@ impl Shell {
 
         let paths = self.services.dirs.project(id.as_deref());
         let repository = Arc::new(JsonProfileRepository::new(&paths.profiles_file));
-        let (profiles, error) =
-            ProfileService::load(repository, self.services.profiles.secrets());
+        let (profiles, error) = ProfileService::load(repository, self.services.profiles.secrets());
         self.services.profiles = profiles;
         if let Some(error) = error {
             self.toasts.push(error_toast(
@@ -206,8 +206,7 @@ impl Shell {
         }
         let paths = self.services.dirs.project(Some(id));
         let repository = Arc::new(JsonProfileRepository::new(&paths.profiles_file));
-        let (mut profiles, _) =
-            ProfileService::load(repository, self.services.profiles.secrets());
+        let (mut profiles, _) = ProfileService::load(repository, self.services.profiles.secrets());
         let ids: Vec<_> = profiles.all().iter().map(|profile| profile.id).collect();
         for connection in ids {
             if let Err(error) = profiles.remove(connection) {
@@ -305,9 +304,11 @@ impl Shell {
         });
         std::thread::spawn(move || {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
-            reply.send(outcome.unwrap_or_else(|_| {
-                Outcome::Failed("The backup stopped unexpectedly".to_owned())
-            }));
+            reply.send(
+                outcome.unwrap_or_else(|_| {
+                    Outcome::Failed("The backup stopped unexpectedly".to_owned())
+                }),
+            );
         });
     }
 
@@ -424,8 +425,10 @@ impl Shell {
             .icon("archive-restore"),
         );
         items.push(
-            MenuItem::action("Master password…", |shell: &mut Self, _| shell.open_vault())
-                .icon("lock"),
+            MenuItem::action("Master password…", |shell: &mut Self, _| {
+                shell.open_vault();
+            })
+            .icon("lock"),
         );
         // The default workspace and the open one stay.
         let others: Vec<_> = projects
@@ -433,9 +436,12 @@ impl Shell {
             .filter(|project| Some(project.id.as_str()) != active)
             .map(|project| {
                 let id = project.id.clone();
-                MenuItem::action(format!("{}…", project.name), move |shell: &mut Self, _| {
-                    shell.projects.delete = Some(id.clone());
-                })
+                MenuItem::action(
+                    format!("{}…", project.name),
+                    move |shell: &mut Self, _| {
+                        shell.projects.delete = Some(id.clone());
+                    },
+                )
                 .icon("trash-2")
             })
             .collect();
@@ -589,7 +595,9 @@ impl Shell {
         let password =
             PasswordInput::new("backup-password", &backup.password, |shell: &mut Self| {
                 let ui = &mut shell.projects;
-                ui.backup.as_mut().map_or(&mut ui.spare, |b| &mut b.password)
+                ui.backup
+                    .as_mut()
+                    .map_or(&mut ui.spare, |b| &mut b.password)
             })
             .placeholder("Password")
             .disabled(backup.running)

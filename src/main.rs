@@ -9,26 +9,10 @@
 
 mod agent;
 mod ai;
-mod compare;
-mod completion;
-mod diagnostics;
-mod diagram;
-mod dialect;
-mod editing;
-mod export;
-mod format;
-mod geometry;
 mod gpui;
-mod health;
-mod hints;
-mod lang;
 mod mcp;
 mod metrics;
-mod mongo;
-mod plan;
 mod settings;
-mod sql;
-mod stats;
 mod timing;
 mod ui;
 mod update;
@@ -40,6 +24,10 @@ use violet_core::ports::{
     ProfileRepository, ProviderStore, QueryHistory, ResultCache, SecretStore,
 };
 use violet_providers::{DEFAULT_INDEX, Providers, Source};
+use violet_query::{
+    compare, completion, diagnostics, diagram, dialect, export, format, geometry, health, hints,
+    lang, mongo, plan, sql, stats,
+};
 use violet_storage::{
     AppDirs, JsonFile, JsonLinesHistory, JsonProfileRepository, KeyringSecretStore,
     MemoryResultCache, ScriptStore, VaultSecretStore,
@@ -71,7 +59,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .get(1)
         .is_some_and(|arg| arg == "--version")
     {
-        #[allow(clippy::print_stdout)]
+        #[expect(clippy::print_stdout, reason = "the update helper reads it")]
         {
             println!("violet {}", env!("CARGO_PKG_VERSION"));
         }
@@ -173,14 +161,17 @@ fn start(
     // `providers.json` while developing a provider, or a mirror.
     let index = std::env::var("VIOLET_PROVIDER_INDEX")
         .ok()
-        .and_then(|location| match Source::parse(&location) {
+        .and_then(|location| match location.parse::<Source>() {
             Ok(source) => Some(source),
             Err(error) => {
-                errors.push(("VIOLET_PROVIDER_INDEX ignored".to_owned(), error.to_string()));
+                errors.push((
+                    "VIOLET_PROVIDER_INDEX ignored".to_owned(),
+                    error.to_string(),
+                ));
                 None
             }
         })
-        .map_or_else(|| Source::parse(DEFAULT_INDEX), Ok)?;
+        .map_or_else(|| DEFAULT_INDEX.parse(), Ok)?;
     let wasm = violet_wasm::Runtime::new(Some(&dirs.code_cache_dir()))?;
     let providers_dir = dirs.providers_dir();
     let providers: Arc<dyn ProviderStore> =

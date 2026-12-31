@@ -61,7 +61,7 @@ pub struct TaskRun {
 }
 
 impl TaskRun {
-    pub(super) fn running(&self) -> bool {
+    pub(super) const fn running(&self) -> bool {
         self.result.is_none()
     }
 
@@ -159,7 +159,7 @@ impl Shell {
         let Some(profile) = self.profile(connection) else {
             return;
         };
-        let driver = profile.driver.clone();
+        let driver = profile.driver;
         let mut dialog = TaskDialog::new(connection, driver.clone(), kind, objects);
         dialog.folder = if self.settings.backup_folder.is_empty() {
             default_folder()
@@ -556,9 +556,7 @@ impl Shell {
             .unwrap_or_default();
         ConfirmDialog::new("task-restore-confirm", self.task_ui.confirm)
             .title("Restore?")
-            .text(format!(
-                "{target} Objects in the database may be replaced."
-            ))
+            .text(format!("{target} Objects in the database may be replaced."))
             .labels("Restore", "Cancel")
             .destructive(true)
             .on_confirm(|shell: &mut Self, _, cx| {
@@ -672,7 +670,8 @@ impl Shell {
         let picker = SegmentedControl::new("task-page", shown.unwrap_or(0))
             .items(pages.iter().map(|(_, label)| *label))
             .on_change(move |shell: &mut Self, index, cx| {
-                if let (Some(dialog), Some((page, _))) = (&mut shell.task_dialog, pages.get(index)) {
+                if let (Some(dialog), Some((page, _))) = (&mut shell.task_dialog, pages.get(index))
+                {
                     dialog.page = *page;
                 }
                 cx.notify();
@@ -681,9 +680,9 @@ impl Shell {
         let page = match dialog.page {
             // Its list scrolls by itself.
             Page::Objects => self.task_objects(cx, dialog),
-            Page::Settings => {
-                scroll("task-settings").size_full().child(self.task_settings(cx, dialog, task))
-            }
+            Page::Settings => scroll("task-settings")
+                .size_full()
+                .child(self.task_settings(cx, dialog, task)),
             Page::Files => scroll("task-files")
                 .size_full()
                 .child(self.task_files(cx, dialog, task, &profile)),
@@ -744,7 +743,10 @@ impl Shell {
         driver_name: &str,
     ) -> Element<Self> {
         let theme = cx.theme().clone();
-        let offer = self.offers.get(driver).and_then(|offer| offer.as_ref().ok());
+        let offer = self
+            .offers
+            .get(driver)
+            .and_then(|offer| offer.as_ref().ok());
         let plain = |body: String| text(body).text_color(theme.muted_foreground);
         let mut body = div().flex_col().gap(12.0).child(
             Callout::<Self>::new(CalloutKind::Warning, "Allow programs on this computer?")
@@ -761,7 +763,11 @@ impl Shell {
         let toggle = Button::new("task-vocabulary", "Everything it may run")
             .variant(Variant::Ghost)
             .size(super::ComponentSize::Sm)
-            .icon(icon(if open { "chevron-down" } else { "chevron-right" }))
+            .icon(icon(if open {
+                "chevron-down"
+            } else {
+                "chevron-right"
+            }))
             .on_click(|shell: &mut Self, _, cx| {
                 shell.task_ui.vocabulary = !shell.task_ui.vocabulary;
                 cx.notify();
@@ -823,9 +829,7 @@ impl Shell {
                     )
                     .child(code_block(cx, "task-command", &shown, 72.0))
             }
-            Some(Err(error)) => {
-                Callout::<Self>::new(CalloutKind::Error, error.clone()).render(cx)
-            }
+            Some(Err(error)) => Callout::<Self>::new(CalloutKind::Error, error.clone()).render(cx),
             None => {
                 let path = dialog.path(task, profile).is_some();
                 text(no_command(dialog.kind, path)).text_color(theme.muted_foreground)

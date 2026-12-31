@@ -55,7 +55,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub fn label(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
             Self::Unindexed => "No index",
             Self::BlocksIndex => "Index not used",
@@ -119,7 +119,7 @@ impl Word<'_> {
         self.text.to_ascii_uppercase()
     }
 
-    fn is(&self, word: &str) -> bool {
+    const fn is(&self, word: &str) -> bool {
         self.text.eq_ignore_ascii_case(word)
     }
 

@@ -148,4 +148,3 @@ pub(crate) fn connections<'a>(
     }));
     Cow::Owned(all)
 }
-

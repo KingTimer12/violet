@@ -31,6 +31,10 @@ machine.
 violet (bin)            composition root + interface: src/gpui draws it,
   │                     src/ui decides what it says and does
   │
+  ├── violet-query      what Violet knows about statements and catalogs: SQL,
+  │                     completion, diagnostics, hints, formatting, plans,
+  │                     health, ER diagrams, exports. No I/O, no UI
+  │
   ├── violet-app        application layer: Backend (async runtime, sessions,
   │                     commands → events, providers installed on demand),
   │                     ProfileService, DriverRegistry
@@ -542,6 +546,8 @@ WASI_SDK_PATH=/opt/wasi-sdk scripts/package-providers.sh dist
 VIOLET_PROVIDER_INDEX=$PWD/dist/providers.json cargo run
 
 cargo test --workspace
+cargo test -p violet-query   # the statements' logic alone, in seconds
+cargo clippy --workspace --all-targets && cargo fmt --all --check
 # The PostgreSQL provider against a real server:
 docker run -d --rm -e POSTGRES_PASSWORD=violet -e POSTGRES_USER=violet -p 55499:5432 postgres:17-alpine
 VIOLET_TEST_PG=localhost:55499:violet:violet:violet cargo test -p violet-wasm

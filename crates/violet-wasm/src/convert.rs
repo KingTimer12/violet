@@ -121,7 +121,7 @@ pub(crate) fn description(
     })
 }
 
-fn login(login: data_api::Login) -> Login {
+const fn login(login: data_api::Login) -> Login {
     match login {
         data_api::Login::Required => Login::Required,
         data_api::Login::Optional => Login::Optional,

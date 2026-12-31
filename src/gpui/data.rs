@@ -72,7 +72,7 @@ impl Reading {
         self.deleted.clear();
     }
 
-    pub fn target(&self) -> Option<&EditTarget> {
+    pub const fn target(&self) -> Option<&EditTarget> {
         match &self.editing {
             Editing::On(target) => Some(target),
             Editing::Off(_) | Editing::Loading => None,
@@ -81,7 +81,7 @@ impl Reading {
 
     /// Whether the server sorts the rows: those of a relation or of a query
     /// read a page at a time.
-    fn sorted_by_server(&self) -> bool {
+    const fn sorted_by_server(&self) -> bool {
         self.view.is_some() || self.paging.is_some()
     }
 }
@@ -220,11 +220,9 @@ impl Shell {
         }
         let language = self.language(connection);
         let query = match language {
-            Language::Redis => violet_lang::redis::browse(
-                view.subtype.as_deref(),
-                &view.relation,
-                Some(&filter),
-            ),
+            Language::Redis => {
+                violet_lang::redis::browse(view.subtype.as_deref(), &view.relation, Some(&filter))
+            }
             _ => self.dialect(connection).browse(
                 &view.schema,
                 &view.relation,
@@ -338,10 +336,10 @@ impl Shell {
         };
         let (sent, schema) = (tab.sent.clone(), tab.schema());
         let control = sql::transaction_control(&sent);
-        let request =
-            self.services
-                .backend
-                .execute_script(connection, schema, sent, options, control);
+        let request = self
+            .services
+            .backend
+            .execute_script(connection, schema, sent, options, control);
         self.requests.insert(request, tab_id);
         if let Some(tab) = self.tab_mut(tab_id) {
             tab.running = Some(request);
@@ -361,10 +359,10 @@ impl Shell {
         if matches!(paging.total, Some(Count::Running(_))) {
             return;
         }
-        let request =
-            self.services
-                .backend
-                .count(connection, tab.schema(), paging.base.clone());
+        let request = self
+            .services
+            .backend
+            .count(connection, tab.schema(), paging.base.clone());
         if let Some(paging) = self
             .tab_mut(tab_id)
             .and_then(|tab| tab.reading.paging.as_mut())
@@ -649,7 +647,14 @@ impl Shell {
                 None => tab.reading.sort,
             };
             grid.state.sort = sort.map(|(column, descending)| {
-                (column, if descending { SortDir::Desc } else { SortDir::Asc })
+                (
+                    column,
+                    if descending {
+                        SortDir::Desc
+                    } else {
+                        SortDir::Asc
+                    },
+                )
             });
         }
     }
@@ -661,8 +666,7 @@ impl Shell {
         let path = self
             .explorer
             .search_path(connection, self.family(connection));
-        let (found, lacking) =
-            edit_flow::find_table(&self.explorer, connection, path, &source);
+        let (found, lacking) = edit_flow::find_table(&self.explorer, connection, path, &source);
         for schema in lacking {
             self.load_objects(connection, schema);
         }
@@ -680,7 +684,11 @@ impl Shell {
         if tab.result_count() > 1 || tab.running.is_some() {
             return Editing::default();
         }
-        if self.applying.values().any(|applying| applying.tab == tab_id) {
+        if self
+            .applying
+            .values()
+            .any(|applying| applying.tab == tab_id)
+        {
             return Editing::off("Saving changes…");
         }
         let online = self.link(connection).is_online();
@@ -708,9 +716,7 @@ impl Shell {
         };
         let key = (connection, schema.clone(), relation.clone());
         match self.explorer.columns.get(&key) {
-            Some(Loadable::Ready(columns)) => {
-                edit_flow::target(schema, relation, columns, &names)
-            }
+            Some(Loadable::Ready(columns)) => edit_flow::target(schema, relation, columns, &names),
             Some(Loadable::Failed(error)) => Editing::Off(error.clone()),
             Some(Loadable::Loading) => Editing::Loading,
             Some(Loadable::Idle) | None => {

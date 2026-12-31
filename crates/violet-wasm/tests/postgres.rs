@@ -16,6 +16,12 @@
 //! VIOLET_TEST_PG=localhost:55499:violet:violet:violet cargo test -p violet-wasm
 //! ```
 
+#![expect(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "helpers of tests fail by panicking"
+)]
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -65,9 +71,9 @@ fn target() -> Option<(ConnectionProfile, Credentials)> {
     };
     let mut profile =
         ConnectionProfile::new(DriverId::new("postgres"), port.parse().expect("port"));
-    profile.host = (*host).to_owned();
-    profile.username = (*user).to_owned();
-    profile.database = (*database).to_owned();
+    (*host).clone_into(&mut profile.host);
+    (*user).clone_into(&mut profile.username);
+    (*database).clone_into(&mut profile.database);
     profile.ssl = SslMode::Disable;
     Some((
         profile,

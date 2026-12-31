@@ -231,7 +231,11 @@ impl Shell {
             .child(self.tip(
                 cx,
                 "agent-power-tip",
-                if running { "Stop the agent" } else { "Start the agent" },
+                if running {
+                    "Stop the agent"
+                } else {
+                    "Start the agent"
+                },
                 power,
             ))
             .child(self.tip(cx, "agent-new-tip", "New conversation", fresh))

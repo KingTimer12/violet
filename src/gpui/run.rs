@@ -55,9 +55,14 @@ impl Shell {
 
     pub(super) fn family(&self, id: ConnectionId) -> Family {
         // A session on another database has its connection's driver.
-        let saved = self.explorer.opened.get(&id).map_or(id, |(parent, _)| *parent);
-        (self.services.profiles.get(saved))
-            .map_or_else(Family::default, |profile| Family::of(profile.driver.as_str()))
+        let saved = self
+            .explorer
+            .opened
+            .get(&id)
+            .map_or(id, |(parent, _)| *parent);
+        (self.services.profiles.get(saved)).map_or_else(Family::default, |profile| {
+            Family::of(profile.driver.as_str())
+        })
     }
 
     pub(super) fn run_active(&mut self, scope: RunScope) {
@@ -271,13 +276,10 @@ impl Shell {
         let control = sql::transaction_control(&sql);
         // A key-value store's data tab reads its own database.
         let schema = self.tab(tab_id).and_then(super::Tab::schema);
-        let request = self.services.backend.execute_script(
-            connection,
-            schema,
-            sql.clone(),
-            options,
-            control,
-        );
+        let request =
+            self.services
+                .backend
+                .execute_script(connection, schema, sql.clone(), options, control);
         self.requests.insert(request, tab_id);
         if crate::plan::is_explain(&sql) {
             self.explains.insert(request, (connection, sql.clone()));

@@ -189,7 +189,10 @@ fn answer(
             let (reply, answer) = channel();
             let call = Call {
                 tool: tool.to_owned(),
-                arguments: params.get("arguments").cloned().unwrap_or(json!({})),
+                arguments: params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({})),
                 reply,
             };
             if sender.send(call).is_err() {

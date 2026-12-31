@@ -24,7 +24,7 @@ pub enum Server {
 }
 
 impl Server {
-    pub fn of(language: Language, family: Family) -> Self {
+    pub const fn of(language: Language, family: Family) -> Self {
         match (language, family) {
             (Language::Redis, _) => Self::Redis,
             (Language::Mongodb, _) => Self::Mongo,
@@ -35,7 +35,7 @@ impl Server {
         }
     }
 
-    pub fn name(self) -> &'static str {
+    pub const fn name(self) -> &'static str {
         match self {
             Self::Postgres => "PostgreSQL",
             Self::MySql => "MySQL",
@@ -48,7 +48,7 @@ impl Server {
 
     /// What the panel cannot show for this database, and why: the server
     /// does not keep it, or does not expose it to a client.
-    pub fn missing(self) -> &'static [(&'static str, &'static str)] {
+    pub const fn missing(self) -> &'static [(&'static str, &'static str)] {
         match self {
             Self::Sqlite => &[
                 (
@@ -119,7 +119,7 @@ impl Server {
     }
 
     /// Whether [`Self::stop`] can cancel only the running query.
-    pub fn cancels_query(self) -> bool {
+    pub const fn cancels_query(self) -> bool {
         matches!(self, Self::Postgres | Self::MySql | Self::Mongo)
     }
 }
@@ -1165,7 +1165,10 @@ mod tests {
     fn kv(pairs: &[(&str, &str)]) -> ResultSet {
         let rows: Vec<[Option<&str>; 2]> =
             pairs.iter().map(|(k, v)| [Some(*k), Some(*v)]).collect();
-        let refs: Vec<&[Option<&str>]> = rows.iter().map(|r| r.as_slice()).collect();
+        let refs: Vec<&[Option<&str>]> = rows
+            .iter()
+            .map(<[std::option::Option<&str>; 2]>::as_slice)
+            .collect();
         set(&["field", "value"], &refs)
     }
 

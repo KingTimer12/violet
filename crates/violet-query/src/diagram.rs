@@ -206,7 +206,12 @@ impl Model {
             .iter()
             .map(|table| {
                 let (w, h) = table.size(detail);
-                Frame { x: 0.0, y: 0.0, w, h }
+                Frame {
+                    x: 0.0,
+                    y: 0.0,
+                    w,
+                    h,
+                }
             })
             .collect();
         let picked: Vec<usize> = (0..self.tables.len()).filter(|at| shown[*at]).collect();
@@ -470,15 +475,21 @@ impl Route {
     /// The frame the link takes, without its ends' marks.
     pub fn frame(&self) -> Frame {
         let points = self.points().iter();
-        Frame::bounds(points.map(|(x, y)| Frame { x: *x, y: *y, w: 0.0, h: 0.0 }))
-            .unwrap_or_default()
+        Frame::bounds(points.map(|(x, y)| Frame {
+            x: *x,
+            y: *y,
+            w: 0.0,
+            h: 0.0,
+        }))
+        .unwrap_or_default()
     }
 
-    /// How many of `tables` the link runs over.
-    fn crosses(&self, tables: &[Frame]) -> usize {
+    /// How many of `tables` the link runs over, counting no further than
+    /// `most`.
+    fn crosses(&self, tables: &[Frame], most: usize) -> usize {
         self.points()
             .windows(2)
-            .map(|ends| {
+            .flat_map(|ends| {
                 let ((x0, y0), (x1, y1)) = (ends[0], ends[1]);
                 let run = Frame {
                     x: x0.min(x1) - CLEAR,
@@ -486,9 +497,10 @@ impl Route {
                     w: (x1 - x0).abs() + 2.0 * CLEAR,
                     h: (y1 - y0).abs() + 2.0 * CLEAR,
                 };
-                tables.iter().filter(|table| table.touches(&run)).count()
+                tables.iter().filter(move |table| table.touches(&run))
             })
-            .sum()
+            .take(most)
+            .count()
     }
 }
 
@@ -547,7 +559,7 @@ impl Ends<'_> {
         } else {
             one(near)
         };
-        let mut best = (first.crosses(others), first);
+        let mut best = (first.crosses(others, usize::MAX), first);
         let early = x0 + toward * (STUB + lane);
         if best.0 == 0 || (near - early) * toward <= 0.0 {
             return best.1;
@@ -555,7 +567,7 @@ impl Ends<'_> {
         // Something is in the way: turn at the other end, or go by a level
         // between tables, the one that strays least.
         let mut consider = |route: Route| {
-            let crossed = route.crosses(others);
+            let crossed = route.crosses(others, best.0);
             if crossed < best.0 {
                 best = (crossed, route);
             }
@@ -571,10 +583,23 @@ impl Ends<'_> {
             .map(|level| level + shift)
             .collect();
         let strays = |level: f32| (level - y0).abs() + (level - y1).abs();
-        levels.sort_by(|a, b| strays(*a).total_cmp(&strays(*b)));
+        // The few that stray least, out of thousands.
+        let by_strays = |a: &f32, b: &f32| strays(*a).total_cmp(&strays(*b));
+        if levels.len() > TRIES {
+            levels.select_nth_unstable_by(TRIES, by_strays);
+            levels.truncate(TRIES);
+        }
+        levels.sort_unstable_by(by_strays);
         levels.dedup();
-        for level in levels.into_iter().take(TRIES) {
-            let way = [(x0, y0), (early, y0), (early, level), (near, level), (near, y1), (x1, y1)];
+        for level in levels {
+            let way = [
+                (x0, y0),
+                (early, y0),
+                (early, level),
+                (near, level),
+                (near, y1),
+                (x1, y1),
+            ];
             if consider(Route::through(&way)) {
                 break;
             }
@@ -791,7 +816,11 @@ impl Graph {
         // Each layer in the order of what it links to, back and forth.
         for pass in 0..6 {
             let rightward = pass % 2 == 0;
-            let near = if rightward { &self.parents } else { &self.children };
+            let near = if rightward {
+                &self.parents
+            } else {
+                &self.children
+            };
             let mut order: Vec<usize> = (0..layers.len()).collect();
             if !rightward {
                 order.reverse();
@@ -849,7 +878,10 @@ impl Graph {
             }
             x += wide + GAP_X;
         }
-        let top = group.iter().map(|at| placed[*at].1).fold(f32::MAX, f32::min);
+        let top = group
+            .iter()
+            .map(|at| placed[*at].1)
+            .fold(f32::MAX, f32::min);
         let mut tall = 0.0f32;
         for at in group {
             placed[*at].1 -= top;
@@ -1186,7 +1218,13 @@ mod tests {
         let model = shop();
         // The key listed twice counts once; a name in another case is found.
         assert_eq!(model.relations.len(), 4);
-        let at = |name| model.tables.iter().position(|t| t.name == name).expect("it");
+        let at = |name| {
+            model
+                .tables
+                .iter()
+                .position(|t| t.name == name)
+                .expect("it")
+        };
         let link = |from| {
             let from = at(from);
             model.relations.iter().find(|r| r.from == from).expect("it")
@@ -1287,14 +1325,28 @@ mod tests {
 
     #[test]
     fn links_leave_by_the_sides_that_face() {
-        let at = |x: f32| Frame { x, y: 0.0, w: 100.0, h: 100.0 };
+        let at = |x: f32| Frame {
+            x,
+            y: 0.0,
+            w: 100.0,
+            h: 100.0,
+        };
         let route = |from: &Frame, to: &Frame, others: &[Frame]| {
-            let ends = Ends { from, start: 10.0, to, end: 50.0, lane: 0.0 };
+            let ends = Ends {
+                from,
+                start: 10.0,
+                to,
+                end: 50.0,
+                lane: 0.0,
+            };
             ends.route(others)
         };
         let (left, right) = (at(0.0), at(500.0));
         let back = route(&right, &left, &[]);
-        assert_eq!(back.points(), [(500.0, 10.0), (128.0, 10.0), (128.0, 50.0), (100.0, 50.0)]);
+        assert_eq!(
+            back.points(),
+            [(500.0, 10.0), (128.0, 10.0), (128.0, 50.0), (100.0, 50.0)]
+        );
         assert_eq!(back.leaves(), (-1.0, 1.0));
         let points = route(&left, &right, &[]);
         assert_eq!((points.points()[0].0, points.points()[3].0), (100.0, 500.0));
@@ -1306,9 +1358,17 @@ mod tests {
             assert_eq!(around.frame().h, 40.0);
         }
         // A table in between: the link goes by it, not behind it.
-        let middle = Frame { x: 200.0, y: -50.0, w: 150.0, h: 200.0 };
+        let middle = Frame {
+            x: 200.0,
+            y: -50.0,
+            w: 150.0,
+            h: 200.0,
+        };
         let around = route(&right, &left, &[middle]);
-        assert_eq!((around.points().len(), around.crosses(&[middle])), (6, 0));
+        assert_eq!(
+            (around.points().len(), around.crosses(&[middle], usize::MAX)),
+            (6, 0)
+        );
     }
 
     #[test]
@@ -1349,7 +1409,10 @@ mod tests {
             let frames = model.arrange(&all, Detail::All);
             let arranged = started.elapsed();
             model.routes(&frames, &all, Detail::All);
-            println!("{count} tables: {arranged:?}, {:?} with links", started.elapsed());
+            println!(
+                "{count} tables: {arranged:?}, {:?} with links",
+                started.elapsed()
+            );
         }
     }
 }

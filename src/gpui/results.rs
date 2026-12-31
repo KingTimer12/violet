@@ -4,14 +4,14 @@
 use std::time::Duration;
 
 use higanbana_gpui::components::{
-    Button, Component, ComponentSize, ContextMenu, DropdownMenu, IconButton, Input, MenuItem,
-    GridTarget, SegmentedControl, Select, Selection, SortDir, Spinner, Tooltip, Variant,
+    Button, Component, ComponentSize, ContextMenu, DropdownMenu, GridTarget, IconButton, Input,
+    MenuItem, SegmentedControl, Select, Selection, SortDir, Spinner, Tooltip, Variant,
 };
-use violet_core::{DbError, ErrorKind};
 use higanbana_gpui::element::CODE_FONT;
 use higanbana_gpui::prelude::*;
 use higanbana_gpui::scroll;
 use violet_app::CachePolicy;
+use violet_core::{DbError, ErrorKind};
 
 use super::ai::selectable;
 use super::{Outcome, Shell, Tab, message, plan, theme};
@@ -22,10 +22,6 @@ use crate::ui::edit_flow::Editing;
 use crate::ui::plan_view::View as PlanView;
 use crate::ui::results::{FETCH_SIZES, format_age};
 use crate::ui::workspace::{Count, DataView, Paging, format_duration, thousands};
-
-fn count(value: u64) -> String {
-    thousands(usize::try_from(value).unwrap_or(usize::MAX))
-}
 
 /// `Delete row`, `Delete 3 rows`.
 fn of_rows(verb: &str, count: usize) -> String {
@@ -139,15 +135,14 @@ impl Shell {
                 let bar = self.results_bar(cx, tab);
                 let explained = tab.plan.as_ref().map(|_| plan::header(cx, tab));
                 let content = div().size_full().flex_col().child(bar).children(explained);
-                match tab.plan.as_ref().filter(|_| tab.plan_view != PlanView::Rows) {
+                match tab
+                    .plan
+                    .as_ref()
+                    .filter(|_| tab.plan_view != PlanView::Rows)
+                {
                     Some(shown) => content.child(plan::body(cx, tab, shown)),
                     None => content
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_h(0.0)
-                                .child(tab.render_grid(grid, cx)),
-                        )
+                        .child(div().flex_1().min_h(0.0).child(tab.render_grid(grid, cx)))
                         .children(self.reference_panel(cx, id))
                         .children(
                             tab.reading
@@ -193,7 +188,11 @@ impl Shell {
             .child(
                 Button::new(
                     "running-cancel",
-                    if cancelling { "Cancelling…" } else { "Cancel" },
+                    if cancelling {
+                        "Cancelling…"
+                    } else {
+                        "Cancel"
+                    },
                 )
                 .variant(Variant::Secondary)
                 .size(ComponentSize::Sm)
@@ -219,7 +218,11 @@ impl Shell {
         let mut head = div()
             .gap(8.0)
             .items_center()
-            .child(icon("circle-alert").size(18.0).text_color(theme.destructive))
+            .child(
+                icon("circle-alert")
+                    .size(18.0)
+                    .text_color(theme.destructive),
+            )
             .child(
                 text(title)
                     .text_size(14.0)
@@ -260,8 +263,7 @@ impl Shell {
             );
         if let Some((line, column)) = failed_at(tab, error) {
             card = card.child(
-                text(format!("at line {line}, column {column}"))
-                    .text_color(theme.muted_foreground),
+                text(format!("at line {line}, column {column}")).text_color(theme.muted_foreground),
             );
         }
         for (id, label, value) in [
@@ -328,7 +330,10 @@ impl Shell {
                     limited,
                 ));
             }
-            let more = reading.paging.as_ref().is_some_and(|paging| paging.has_more);
+            let more = reading
+                .paging
+                .as_ref()
+                .is_some_and(|paging| paging.has_more);
             bar = bar.child(pill(
                 format!("{rows}{} rows", if more { "+" } else { "" }),
                 theme.primary,
@@ -379,7 +384,7 @@ impl Shell {
                 .justify_center()
                 .child(icon("download").size(15.0)),
         )
-        .items(formats.collect::<Vec<_>>())
+        .items(formats)
         .render(cx);
         let export = self.tip(cx, "export-tip", "Export rows…", export);
         bar.child(copy).child(export)
@@ -401,7 +406,10 @@ impl Shell {
                 .icon(icon(name))
         };
         let mut parts = Vec::new();
-        if reading.target().is_some_and(|target| target.rows_change()) {
+        if reading
+            .target()
+            .is_some_and(super::super::ui::edit_flow::EditTarget::rows_change)
+        {
             parts.push(
                 ghost("add-row", "plus", "Add row".into())
                     .on_click(move |shell: &mut Self, _, cx| {
@@ -498,16 +506,11 @@ impl Shell {
     }
 
     /// How much is loaded, and buttons to read more or count the rest.
-    fn paging_bar(
-        &self,
-        cx: &mut RenderCx<'_, Self>,
-        tab: &Tab,
-        paging: &Paging,
-    ) -> Element<Self> {
+    fn paging_bar(&self, cx: &mut RenderCx<'_, Self>, tab: &Tab, paging: &Paging) -> Element<Self> {
         let theme = cx.theme().clone();
         let dim = theme::dim(&theme);
         let id = tab.id;
-        let loaded = count(paging.loaded);
+        let loaded = thousands(paging.loaded);
         let mut bar = div()
             .h(36.0)
             .px(10.0)
@@ -526,11 +529,11 @@ impl Shell {
         let counting = matches!(paging.total, Some(Count::Running(_)));
         match &paging.total {
             Some(Count::Done(total)) => {
-                bar = bar.child(text(format!("of {}", count(*total))).text_color(dim));
+                bar = bar.child(text(format!("of {}", thousands(*total))).text_color(dim));
             }
             Some(Count::Failed(error)) => {
-                bar = bar
-                    .child(text(format!("count failed: {error}")).text_color(theme.destructive));
+                bar =
+                    bar.child(text(format!("count failed: {error}")).text_color(theme.destructive));
             }
             Some(Count::Running(_)) | None => {}
         }
@@ -562,7 +565,7 @@ impl Shell {
                 &mut shell.fetch_select
             })
             .selected(picked)
-            .items(sizes.iter().map(|size| count(*size)))
+            .items(sizes.iter().map(|size| thousands(*size)))
             .item("Custom…")
             .width(110.0)
             .on_change(move |shell: &mut Self, index, cx| {
@@ -581,7 +584,7 @@ impl Shell {
             .render(cx),
         };
         let select = self.tip(cx, "fetch-size-tip", "Rows read at a time", select);
-        let next = Button::new("fetch-next", format!("Next {}", count(size)))
+        let next = Button::new("fetch-next", format!("Next {}", thousands(size)))
             .variant(Variant::Secondary)
             .size(ComponentSize::Sm)
             .icon(icon("chevron-down"))
@@ -739,19 +742,12 @@ impl Shell {
                     .text_color(theme.muted_foreground)
                     .line_clamp(1),
             )
-            .children(
-                connection.map(|id| text(self.name(id)).text_color(theme::dim(&theme))),
-            )
+            .children(connection.map(|id| text(self.name(id)).text_color(theme::dim(&theme))))
     }
 
     /// The filter: a `WHERE` condition, or a glob on a key's fields or
     /// members, applied on Enter.
-    fn filter_bar(
-        &self,
-        cx: &mut RenderCx<'_, Self>,
-        tab: &Tab,
-        view: &DataView,
-    ) -> Element<Self> {
+    fn filter_bar(&self, cx: &mut RenderCx<'_, Self>, tab: &Tab, view: &DataView) -> Element<Self> {
         let theme = cx.theme().clone();
         let dim = theme::dim(&theme);
         let id = tab.id;
@@ -762,11 +758,11 @@ impl Shell {
             .gap(8.0)
             .items_center()
             .flex_shrink_0()
-            .child(icon("funnel").size(14.0).text_color(if active {
-                theme.primary
-            } else {
-                dim
-            }));
+            .child(
+                icon("funnel")
+                    .size(14.0)
+                    .text_color(if active { theme.primary } else { dim }),
+            );
         let (word, hint) = match view.subtype.as_deref() {
             None => (
                 "WHERE",
@@ -915,7 +911,10 @@ impl Shell {
             );
             items.push(MenuItem::separator());
         }
-        if reading.target().is_some_and(|target| target.rows_change()) {
+        if reading
+            .target()
+            .is_some_and(super::super::ui::edit_flow::EditTarget::rows_change)
+        {
             items.push(
                 MenuItem::action("Add row", move |shell: &mut Self, cx| {
                     shell.add_row(id, cx);
@@ -1058,7 +1057,7 @@ fn column_items(tab: &Tab, column: usize) -> Vec<MenuItem<Shell>> {
 
 /// Whether an editor's last run failed in a way the AI may fix: the
 /// statement was refused, not cancelled or cut off.
-pub(super) fn fixable(tab: &Tab) -> bool {
+pub(super) const fn fixable(tab: &Tab) -> bool {
     // A data tab's statement is Violet's, not the user's.
     tab.is_editor()
         && matches!(

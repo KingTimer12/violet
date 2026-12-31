@@ -96,7 +96,7 @@ pub fn light() -> Theme {
 }
 
 /// The faintest text, which the library has no token for.
-pub fn dim(t: &Theme) -> Color {
+pub const fn dim(t: &Theme) -> Color {
     rgb(if t.dark { 0x6F6982 } else { 0x938DA5 })
 }
 
@@ -110,7 +110,7 @@ pub const FONT: &str = if cfg!(windows) {
 };
 
 /// The type and the corners.
-fn shape(t: &mut Theme) {
+const fn shape(t: &mut Theme) {
     t.typography.family = FONT;
     t.typography.xs = 11.5;
     t.typography.sm = 13.0;

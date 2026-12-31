@@ -81,6 +81,8 @@ const UPPER: &[&str] = &[
     "WITH",
 ];
 
+const _: () = assert!(sql::sorted(UPPER));
+
 /// Why a script was not formatted.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refused {
@@ -135,7 +137,7 @@ struct Token<'a> {
 }
 
 impl Token<'_> {
-    fn is(&self, word: &str) -> bool {
+    const fn is(&self, word: &str) -> bool {
         matches!(self.kind, TokenKind::Keyword | TokenKind::Identifier)
             && self.text.eq_ignore_ascii_case(word)
     }
@@ -528,11 +530,6 @@ mod tests {
 
     fn formatted(source: &str) -> String {
         format(source, Family::Other).expect("formats")
-    }
-
-    #[test]
-    fn upper_words_are_sorted() {
-        assert!(UPPER.windows(2).all(|pair| pair[0] < pair[1]));
     }
 
     #[test]

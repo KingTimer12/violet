@@ -166,9 +166,10 @@ impl Shell {
         cx: &mut RenderCx<'_, Self>,
         tab: &Tab,
     ) -> Vec<Element<Self>> {
-        let Some(id) = tab.connection.filter(|id| {
-            self.link(*id).is_online() && self.language(*id) == Language::Sql
-        }) else {
+        let Some(id) = tab
+            .connection
+            .filter(|id| self.link(*id).is_online() && self.language(*id) == Language::Sql)
+        else {
             return Vec::new();
         };
         let state = self.explorer.transaction(id);

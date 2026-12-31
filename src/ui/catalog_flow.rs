@@ -17,7 +17,7 @@ pub fn run_reloads_catalog(language: Language, sql: &str, succeeded: bool) -> bo
 }
 
 /// The folders a database of `family` shows, in order.
-pub fn folders(family: Family) -> &'static [Folder] {
+pub const fn folders(family: Family) -> &'static [Folder] {
     match family {
         Family::Postgres => &[
             Folder::Schemas,
@@ -32,7 +32,7 @@ pub fn folders(family: Family) -> &'static [Folder] {
 
 /// The query that lists a folder. Triggers come as name, schema, table;
 /// the rest as name and a detail.
-pub fn folder_sql(family: Family, folder: Folder) -> Option<&'static str> {
+pub const fn folder_sql(family: Family, folder: Folder) -> Option<&'static str> {
     Some(match (family, folder) {
         (_, Folder::Schemas) => return None,
         (Family::Postgres, Folder::Triggers) => {
@@ -153,7 +153,7 @@ impl Chooser {
     }
 
     /// The title, what is picked, and the button that hides the server's own.
-    pub fn wording(&self) -> (&'static str, &'static str, &'static str) {
+    pub const fn wording(&self) -> (&'static str, &'static str, &'static str) {
         match self.kind {
             TreeFilter::Schemas => ("Schemas to show", "schemas", "Hide system schemas"),
             TreeFilter::Databases => ("Databases to show", "databases", "Hide system databases"),

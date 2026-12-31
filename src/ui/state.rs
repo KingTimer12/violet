@@ -44,7 +44,7 @@ pub enum LoadKey {
 }
 
 impl LoadKey {
-    pub fn owner(&self) -> ConnectionId {
+    pub const fn owner(&self) -> ConnectionId {
         match self {
             Self::Objects(id, _) | Self::Columns(id, ..) | Self::ForeignKeys(id, _) => *id,
         }
@@ -154,7 +154,7 @@ pub enum Link {
 }
 
 impl Link {
-    pub fn is_online(&self) -> bool {
+    pub const fn is_online(&self) -> bool {
         matches!(self, Self::Online(_))
     }
 }
@@ -609,7 +609,7 @@ impl ConnectionFacts<'_> {
                             },
                         )
                     })
-                    .or(path.first())
+                    .or_else(|| path.first())
                     .cloned()
                     .unwrap_or_default()
             }

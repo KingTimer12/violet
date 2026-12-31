@@ -2,9 +2,9 @@
 //! keymap, and the dialog that changes them. The shortcuts themselves are
 //! in `ui::shortcuts`.
 
-use higanbana_gpui::components::{CodeEditor, 
-    Button, Callout, CalloutKind, Component, ComponentSize, Dialog, IconButton, ShortcutRecorder,
-    ShortcutRecorderState, Variant,
+use higanbana_gpui::components::{
+    Button, Callout, CalloutKind, CodeEditor, Component, ComponentSize, Dialog, IconButton,
+    ShortcutRecorder, ShortcutRecorderState, Variant,
 };
 use higanbana_gpui::prelude::*;
 use higanbana_gpui::{Keystroke, scroll};
@@ -86,9 +86,8 @@ fn from_keystroke(stroke: &Keystroke) -> Option<Shortcut> {
     if other {
         return None;
     }
-    let key = Key::all().find(|key| {
-        Keystroke::parse(&key.token()).is_ok_and(|parsed| parsed.key == stroke.key)
-    })?;
+    let key = Key::all()
+        .find(|key| Keystroke::parse(&key.token()).is_ok_and(|parsed| parsed.key == stroke.key))?;
     let modifiers = Modifiers {
         command,
         alt: stroke.alt,
@@ -116,7 +115,7 @@ pub fn bindings() -> impl Iterator<Item = (Command, String)> {
 
 impl Shell {
     /// Whether a dialog is over the window: shortcuts then do nothing.
-    pub(super) fn dialog_open(&self) -> bool {
+    pub(super) const fn dialog_open(&self) -> bool {
         self.connection.open
             || self.vault.open
             || self.keys.open
@@ -327,7 +326,7 @@ impl Shell {
             Some(shortcut) => self
                 .settings
                 .shortcuts
-                .insert(command.key().to_owned(), shortcuts::to_text(shortcut)),
+                .insert(command.key().to_owned(), shortcut.to_string()),
             None => self.settings.shortcuts.remove(command.key()),
         };
         shortcuts::apply(&self.settings.shortcuts);
@@ -386,7 +385,11 @@ impl Shell {
                 .and_then(|stroke| Keystroke::parse(&stroke).ok())
                 .map_or_else(String::new, |stroke| stroke.display());
             let reset = self
-                .tipped_at(reset, ("shortcut-reset", index), format!("Back to {default}"))
+                .tipped_at(
+                    reset,
+                    ("shortcut-reset", index),
+                    format!("Back to {default}"),
+                )
                 .render(cx);
             rows = rows.child(
                 div()
@@ -455,7 +458,7 @@ mod tests {
 
     #[test]
     fn a_minus_key_is_not_read_as_a_separator() {
-        let shortcut = shortcuts::parse("Command+Minus").expect("a shortcut");
+        let shortcut = "Command+Minus".parse().expect("a shortcut");
         let stroke = Keystroke::parse(&stroke_text(shortcut).expect("text")).expect("it parses");
         assert_eq!(from_keystroke(&stroke), Some(shortcut));
     }

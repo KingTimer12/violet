@@ -1,12 +1,13 @@
 //! The query history: every query run from an editor and every grid change
 //! written, searchable, to run again or bring back into an editor.
 
+use std::fmt::Write as _;
 use std::time::{Duration, SystemTime};
 
 use higanbana_gpui::code::CodeEditorState;
 use higanbana_gpui::components::{
-    Button, CodeEditor, Component, ComponentSize, Dialog, DialogSize, Input, SegmentedControl, Variant,
-    VirtualList,
+    Button, CodeEditor, Component, ComponentSize, Dialog, DialogSize, Input, SegmentedControl,
+    Variant, VirtualList,
 };
 use higanbana_gpui::element::CODE_FONT;
 use higanbana_gpui::prelude::*;
@@ -120,9 +121,7 @@ impl Shell {
     pub(super) fn history_shown(&self) -> Vec<usize> {
         let dialog = &self.history_dialog;
         let needle = dialog.search.text().trim().to_lowercase();
-        let only = self
-            .history_connection()
-            .filter(|_| dialog.this_connection);
+        let only = self.history_connection().filter(|_| dialog.this_connection);
         (0..self.history.len())
             .rev()
             .filter(|&index| {
@@ -395,11 +394,12 @@ impl Shell {
             format_duration(Duration::from_millis(entry.elapsed_ms))
         );
         if let (None, Some(rows)) = (&entry.error, entry.rows) {
-            meta.push_str(&format!(
+            let _ = write!(
+                meta,
                 "  ·  {} {}",
-                thousands(usize::try_from(rows).unwrap_or(usize::MAX)),
+                thousands(rows),
                 if rows == 1 { "row" } else { "rows" }
-            ));
+            );
         }
         // Only the start fits a line.
         let line: String = entry
@@ -504,7 +504,7 @@ fn runs(stats: &RunStats, theme: &higanbana_gpui::Theme) -> Element<Shell> {
         stats.worst().unwrap_or(0)
     );
     if stats.failed > 0 {
-        line.push_str(&format!(" · {} failed", stats.failed));
+        let _ = write!(line, " · {} failed", stats.failed);
     }
     let change = stats.change().map(|change| {
         let (color, word) = if change > 0.1 {

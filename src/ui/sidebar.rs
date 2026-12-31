@@ -26,7 +26,7 @@ pub fn picked_databases<'a>(
 
 /// `1234567` as `1.2M`.
 pub fn compact_count(count: i64) -> String {
-    #[allow(clippy::cast_precision_loss)]
+    #[expect(clippy::cast_precision_loss, reason = "counts are shown rounded")]
     let value = count as f64;
     if count >= 1_000_000_000 {
         format!("{:.1}B", value / 1e9)

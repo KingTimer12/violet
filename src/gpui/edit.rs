@@ -232,7 +232,12 @@ impl Shell {
             return false;
         }
         match event.key {
-            Key::Delete if tab.reading.target().is_some_and(|t| t.rows_change()) => {
+            Key::Delete
+                if tab
+                    .reading
+                    .target()
+                    .is_some_and(super::super::ui::edit_flow::EditTarget::rows_change) =>
+            {
                 let rows = grid.picked_rows();
                 self.delete_rows(tab_id, rows);
                 true
@@ -481,12 +486,14 @@ impl Shell {
                         cx.notify();
                     }),
             )
-            .primary(Button::new("cell-apply", "Apply").icon(icon("check")).on_click(
-                |shell: &mut Self, _, cx| {
-                    shell.submit_cell();
-                    cx.notify();
-                },
-            ))
+            .primary(
+                Button::new("cell-apply", "Apply")
+                    .icon(icon("check"))
+                    .on_click(|shell: &mut Self, _, cx| {
+                        shell.submit_cell();
+                        cx.notify();
+                    }),
+            )
             .render(cx)
     }
 

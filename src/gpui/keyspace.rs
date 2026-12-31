@@ -37,7 +37,7 @@ pub struct KeyPrompt {
 }
 
 impl KeyPrompt {
-    pub fn is_open(&self) -> bool {
+    pub const fn is_open(&self) -> bool {
         self.ask.is_some()
     }
 }
@@ -123,8 +123,7 @@ impl Shell {
                         return;
                     }
                 };
-                let (id, schema, done) =
-                    (dialog.connection, dialog.schema.clone(), dialog.done());
+                let (id, schema, done) = (dialog.connection, dialog.schema.clone(), dialog.done());
                 self.run_in_schema(id, schema, script, done);
             }
         }
@@ -287,7 +286,11 @@ impl Shell {
                     hint,
                     verb,
                     format!("{} · {}", key.schema, key.key),
-                    if key.op == KeyOp::Ttl { "3600" } else { "new:name" },
+                    if key.op == KeyOp::Ttl {
+                        "3600"
+                    } else {
+                        "new:name"
+                    },
                     Some(key.op),
                 )
             }

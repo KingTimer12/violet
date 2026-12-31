@@ -1,6 +1,7 @@
 //! A table's statistics: size, rows, indexes and their use, last vacuum
 //! and analyze, in a dialog opened from the table's menu.
 
+use std::fmt::Write as _;
 use violet_core::{QueryOutput, Result};
 
 use super::state::Loadable;
@@ -13,11 +14,7 @@ pub fn facts(stats: &TableStats) -> Vec<(&'static str, String)> {
     if let Some(total) = stats.total_bytes {
         let mut text = bytes(total);
         if let (Some(table), Some(index)) = (stats.table_bytes, stats.index_bytes) {
-            text.push_str(&format!(
-                " ({} table, {} indexes)",
-                bytes(table),
-                bytes(index)
-            ));
+            let _ = write!(text, " ({} table, {} indexes)", bytes(table), bytes(index));
         }
         facts.push(("Size", text));
     }

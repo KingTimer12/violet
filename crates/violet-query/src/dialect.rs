@@ -43,6 +43,11 @@ pub enum Family {
     Other,
 }
 
+const _: () = {
+    assert!(sql::sorted(Family::Postgres.reserved()));
+    assert!(sql::sorted(Family::Sqlite.reserved()));
+};
+
 impl Family {
     pub fn of(driver: &str) -> Self {
         let driver = driver.to_ascii_lowercase();
@@ -58,7 +63,7 @@ impl Family {
     }
 
     /// A backtick quotes a name.
-    pub fn backtick_quotes(self) -> bool {
+    pub const fn backtick_quotes(self) -> bool {
         matches!(self, Self::MySql | Self::Sqlite)
     }
 
@@ -78,7 +83,7 @@ impl Family {
     }
 
     /// Words reserved here beyond the ones every family reserves, sorted.
-    pub fn reserved(self) -> &'static [&'static str] {
+    pub const fn reserved(self) -> &'static [&'static str] {
         match self {
             Self::Postgres => &["FETCH", "ILIKE", "OFFSET", "RETURNING"],
             Self::Sqlite => &["OFFSET", "RETURNING"],
@@ -550,7 +555,7 @@ impl Family {
     }
 
     /// Column types, offered after `::` and in definitions.
-    pub fn types(self) -> &'static [&'static str] {
+    pub const fn types(self) -> &'static [&'static str] {
         match self {
             Self::Postgres | Self::Other => sql::TYPES,
             Self::MySql => &[
@@ -616,18 +621,6 @@ impl Family {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn reserved_words_are_sorted() {
-        for family in [
-            Family::Postgres,
-            Family::MySql,
-            Family::Sqlite,
-            Family::Other,
-        ] {
-            assert!(family.reserved().windows(2).all(|pair| pair[0] < pair[1]));
-        }
-    }
 
     #[test]
     fn each_database_gets_its_own_words() {

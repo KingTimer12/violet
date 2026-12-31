@@ -26,6 +26,52 @@ pub struct Token {
     pub range: Range<usize>,
 }
 
+// A long script is hundreds of thousands of these, all kept at once.
+const _: () = assert!(size_of::<Token>() <= 3 * size_of::<usize>());
+
+// The lists below are searched by halves: one out of order does not compile.
+const _: () = {
+    assert!(sorted(KEYWORDS) && sorted(TYPES));
+    assert!(sorted(READ_STARTS) && sorted(WRITING_WORDS));
+    assert!(sorted(VOLATILE_FUNCTIONS) && sorted(VOLATILE_NAMES));
+    assert!(short(KEYWORDS) && short(TYPES));
+};
+
+/// Whether `words` go up in byte order, with none twice.
+pub(crate) const fn sorted(words: &[&str]) -> bool {
+    let mut at = 1;
+    while at < words.len() {
+        if !before(words[at - 1].as_bytes(), words[at].as_bytes()) {
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
+const fn before(a: &[u8], b: &[u8]) -> bool {
+    let mut at = 0;
+    while at < a.len() && at < b.len() {
+        if a[at] != b[at] {
+            return a[at] < b[at];
+        }
+        at += 1;
+    }
+    a.len() < b.len()
+}
+
+/// Whether no word is longer than [`LONGEST_WORD`], and all are ASCII.
+const fn short(words: &[&str]) -> bool {
+    let mut at = 0;
+    while at < words.len() {
+        if words[at].len() > LONGEST_WORD || !words[at].is_ascii() {
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
 /// Words coloured as keywords, sorted.
 pub const KEYWORDS: &[&str] = &[
     "ADD",
@@ -229,7 +275,7 @@ pub fn is_keyword(word: &str) -> bool {
 /// Lazily splits `source` into tokens that cover it end to end, without
 /// collecting them.
 #[must_use]
-pub fn tokens(source: &str) -> Tokens<'_> {
+pub const fn tokens(source: &str) -> Tokens<'_> {
     Tokens { source, at: 0 }
 }
 
@@ -333,7 +379,7 @@ impl Iterator for Tokens<'_> {
     }
 }
 
-fn utf8_len(first: u8) -> usize {
+const fn utf8_len(first: u8) -> usize {
     match first {
         0xF0..=0xFF => 4,
         0xE0..=0xEF => 3,
@@ -679,8 +725,8 @@ pub fn may_have_changed_schema(source: &str, succeeded: bool) -> bool {
 /// MySQL `COMMIT AND CHAIN`, which opens the next. The `END` closing a
 /// trigger's or routine's `BEGIN` body is no commit.
 #[must_use]
-pub fn transaction_control(source: &str) -> violet_app::TxControl {
-    let mut control = violet_app::TxControl::default();
+pub fn transaction_control(source: &str) -> violet_core::TxControl {
+    let mut control = violet_core::TxControl::default();
     let mut in_body = false;
     for range in statements(source) {
         let words: Vec<String> = words(&source[range])
@@ -826,7 +872,7 @@ fn significant(source: &str) -> Vec<(usize, String, Token)> {
 
 /// A token that can name something: a word, keyword-coloured or not, or a
 /// quoted identifier.
-fn is_word(kind: TokenKind) -> bool {
+const fn is_word(kind: TokenKind) -> bool {
     matches!(
         kind,
         TokenKind::Keyword | TokenKind::Type | TokenKind::Identifier
@@ -1238,23 +1284,9 @@ mod tests {
     }
 
     #[test]
-    fn keyword_lists_are_sorted_for_binary_search() {
-        assert!(KEYWORDS.windows(2).all(|w| w[0] < w[1]));
-        assert!(TYPES.windows(2).all(|w| w[0] < w[1]));
-        assert!(
-            KEYWORDS
-                .iter()
-                .chain(TYPES)
-                .all(|w| w.len() <= LONGEST_WORD && w.is_ascii())
-        );
-        for list in [
-            READ_STARTS,
-            WRITING_WORDS,
-            VOLATILE_FUNCTIONS,
-            VOLATILE_NAMES,
-        ] {
-            assert!(list.windows(2).all(|w| w[0] < w[1]), "{list:?}");
-        }
+    fn unsorted_words_are_told_apart() {
+        assert!(sorted(&["A", "AB", "B"]) && sorted(&["A"]) && sorted(&[]));
+        assert!(!sorted(&["B", "A"]) && !sorted(&["A", "A"]) && !sorted(&["AB", "A"]));
     }
 
     #[test]

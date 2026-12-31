@@ -84,7 +84,7 @@ impl Providers {
 
 /// `1.2 MB`, `380 KB`.
 pub fn format_size(bytes: u64) -> String {
-    #[allow(clippy::cast_precision_loss)]
+    #[expect(clippy::cast_precision_loss, reason = "sizes are shown rounded")]
     let bytes = bytes as f64;
     if bytes >= 1_000_000.0 {
         format!("{:.1} MB", bytes / 1_000_000.0)

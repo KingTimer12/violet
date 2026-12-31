@@ -73,7 +73,7 @@ impl Shell {
         if let Some(snapshot) = self.snapshot.as_mut().filter(|snapshot| !snapshot.driven) {
             snapshot.driven = true;
             snapshot.started = Instant::now();
-            cx.defer(|shell, cx| shell.drive_snapshot(cx));
+            cx.defer(Self::drive_snapshot);
         }
     }
 
@@ -121,7 +121,13 @@ impl Shell {
             "browse" | "error" | "timing" | "history" | "data" | "header" | "diagram" | "task" => {}
             _ => return true,
         }
-        let Some(id) = self.services.profiles.all().first().map(|profile| profile.id) else {
+        let Some(id) = self
+            .services
+            .profiles
+            .all()
+            .first()
+            .map(|profile| profile.id)
+        else {
             return true;
         };
         match snapshot.step {

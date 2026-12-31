@@ -5,7 +5,7 @@
 //! into the editor for review and is never run on its own.
 //!
 //! Two kinds of provider: Anthropic's Messages API, and any server that
-//! speaks OpenAI's chat completions (OpenAI, OpenRouter, LM Studio,
+//! speaks `OpenAI`'s chat completions (`OpenAI`, `OpenRouter`, LM Studio,
 //! Ollama). Their API keys live in the keychain.
 
 use std::fmt::Write as _;
@@ -29,7 +29,7 @@ const MAX_SCHEMAS: usize = 5;
 pub enum Provider {
     #[default]
     Anthropic,
-    /// A server with OpenAI's chat completions API.
+    /// A server with `OpenAI`'s chat completions API.
     OpenAi,
 }
 

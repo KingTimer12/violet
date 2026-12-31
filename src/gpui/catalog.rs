@@ -12,8 +12,8 @@ use violet_core::{ConnectionId, ConnectionProfile, DbObject, Language, QueryOutp
 use super::tree::NodeKey;
 use super::{Shell, error_toast};
 use crate::completion::{self, Need};
-use crate::ui::mcp_flow::{EditorText, Workbench};
 use crate::dialect::Family;
+use crate::ui::mcp_flow::{EditorText, Workbench};
 use crate::ui::state::{Explorer, Folder, Link, LoadKey, Loadable};
 use crate::ui::{catalog_flow, script_flow};
 
@@ -163,7 +163,9 @@ impl Shell {
         if !self.link(id).is_online() {
             return;
         }
-        self.explorer.folders.insert((id, folder), Loadable::Loading);
+        self.explorer
+            .folders
+            .insert((id, folder), Loadable::Loading);
         let options = ExecOptions {
             cache: CachePolicy::Refresh,
             page: None,
@@ -447,10 +449,7 @@ impl Workbench for Shell {
     fn driver_name(&self, id: ConnectionId) -> String {
         self.profile(id)
             .and_then(|profile| self.services.backend.registry().get(&profile.driver))
-            .map_or_else(
-                || "a SQL database".to_owned(),
-                |driver| driver.info().name.clone(),
-            )
+            .map_or_else(|| "a SQL database".to_owned(), |driver| driver.info().name)
     }
 
     fn language(&self, id: ConnectionId) -> Language {
@@ -462,10 +461,7 @@ impl Workbench for Shell {
     }
 
     fn editor(&self) -> Option<EditorText<'_>> {
-        let tab = self
-            .tabs
-            .get(self.active)
-            .filter(|tab| tab.is_editor())?;
+        let tab = self.tabs.get(self.active).filter(|tab| tab.is_editor())?;
         Some(EditorText {
             title: &tab.title,
             name: tab.title.clone(),

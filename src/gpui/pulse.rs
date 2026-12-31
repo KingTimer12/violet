@@ -25,10 +25,10 @@ impl Shell {
             return;
         }
         let statement = crate::lang::ping(self.language(connection));
-        let request =
-            self.services
-                .backend
-                .execute(connection, statement.to_owned(), REREAD);
+        let request = self
+            .services
+            .backend
+            .execute(connection, statement.to_owned(), REREAD);
         self.ping_requests.insert(request, connection);
     }
 
@@ -173,9 +173,10 @@ impl Shell {
 /// A run's time split by where it went, each part with its share.
 fn timing_card(breakdown: &Breakdown, theme: &higanbana_gpui::Theme) -> Element<Shell> {
     let felt = breakdown.felt().as_secs_f64().max(f64::EPSILON);
-    let mut card = div().flex_col().gap(8.0).child(
-        text(format!("Where {} went", format_duration(breakdown.felt()))).font_weight(600),
-    );
+    let mut card = div()
+        .flex_col()
+        .gap(8.0)
+        .child(text(format!("Where {} went", format_duration(breakdown.felt()))).font_weight(600));
     for (part, took) in &breakdown.parts {
         let share = (took.as_secs_f64() / felt) as f32;
         let color = if breakdown.slowest() == Some(*part) {
@@ -213,7 +214,11 @@ fn timing_card(breakdown: &Breakdown, theme: &higanbana_gpui::Theme) -> Element<
                 ),
         );
     }
-    if breakdown.parts.iter().all(|(part, _)| *part != Part::Network) {
+    if breakdown
+        .parts
+        .iter()
+        .all(|(part, _)| *part != Part::Network)
+    {
         card = card.child(text("No round trip measured yet").text_color(theme::dim(theme)));
     }
     card

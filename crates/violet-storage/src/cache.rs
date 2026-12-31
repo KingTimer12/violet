@@ -105,7 +105,7 @@ impl<K: Eq + Hash + Clone, V: Clone> MemoryKv<K, V> {
 
     /// The total weight held.
     #[must_use]
-    pub fn weight(&self) -> usize {
+    pub const fn weight(&self) -> usize {
         self.weight
     }
 }
@@ -176,7 +176,11 @@ impl ResultCache for MemoryResultCache {
     #[hotpath::measure]
     fn put(&self, key: CacheKey, value: CachedOutput) {
         let weight = weight(&key, &value);
-        self.store().put(key, value, weight);
+        let mut store = self.store();
+        // Stale results are never handed out again: they leave now rather
+        // than when the budget runs out.
+        store.retain(|_, kept| kept.stored.elapsed() <= self.ttl);
+        store.put(key, value, weight);
     }
 
     fn invalidate(&self, connection: ConnectionId) {
@@ -227,6 +231,19 @@ mod tests {
             token: Some("t".into()),
             stored,
         }
+    }
+
+    #[test]
+    fn stale_results_leave_when_another_comes() {
+        let cache = MemoryResultCache::new(1 << 20, Duration::from_millis(20));
+        let key = |sql: &str| CacheKey {
+            connection: ConnectionId::new(),
+            sql: sql.into(),
+        };
+        cache.put(key("SELECT 1"), output(Instant::now()));
+        std::thread::sleep(Duration::from_millis(40));
+        cache.put(key("SELECT 2"), output(Instant::now()));
+        assert_eq!(cache.store().len(), 1);
     }
 
     #[test]

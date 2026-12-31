@@ -4,8 +4,8 @@
 use std::time::Instant;
 
 use higanbana_gpui::components::{
-    Button, Component, ComponentSize, DropdownMenu, IconButton, Input, Kbd, MenuItem, Popover,
-    PopoverAnchor, Variant, MAC_BUTTONS_WIDTH,
+    Button, Component, ComponentSize, DropdownMenu, IconButton, Input, Kbd, MAC_BUTTONS_WIDTH,
+    MenuItem, Popover, PopoverAnchor, Variant,
 };
 use higanbana_gpui::element::CODE_FONT;
 use higanbana_gpui::prelude::*;
@@ -79,11 +79,9 @@ impl Shell {
                 Some(name) if !tab.title.starts_with(&name) => format!("{name} · {}", tab.title),
                 _ => tab.title.clone(),
             };
-            bar = bar.child(text("/").text_color(dim)).child(
-                text(title)
-                    .text_color(theme.muted_foreground)
-                    .line_clamp(1),
-            );
+            bar = bar
+                .child(text("/").text_color(dim))
+                .child(text(title).text_color(theme.muted_foreground).line_clamp(1));
         }
         let (name, tip) = match self.settings.theme {
             ThemeChoice::System => ("monitor", "Theme: system"),
@@ -136,12 +134,12 @@ impl Shell {
         (key, name, tip): (&'static str, &'static str, impl Into<String>),
         act: impl Fn(&mut Self, &mut EventCx) + 'static,
     ) -> Element<Self> {
-        let button = IconButton::new(key, name)
-            .size(ComponentSize::Sm)
-            .on_click(move |shell: &mut Self, _, cx| {
+        let button = IconButton::new(key, name).size(ComponentSize::Sm).on_click(
+            move |shell: &mut Self, _, cx| {
                 act(shell, cx);
                 cx.notify();
-            });
+            },
+        );
         self.tipped(button, key, tip).render(cx)
     }
 
@@ -283,7 +281,11 @@ impl Shell {
             .iter()
             .map(|profile| {
                 let id = profile.id;
-                let dot = if self.link(id).is_online() { "●" } else { "○" };
+                let dot = if self.link(id).is_online() {
+                    "●"
+                } else {
+                    "○"
+                };
                 MenuItem::radio(
                     format!("{dot}  {}", profile.display_name()),
                     current == Some(id),
@@ -452,15 +454,13 @@ impl Shell {
         let parsed = match violet_core::uri::parse(self.chrome.uri.text()) {
             Ok(parsed) => parsed,
             Err(message) => {
-                self.toasts.push(error_toast(
-                    "Not a connection string Violet reads",
-                    message,
-                ));
+                self.toasts
+                    .push(error_toast("Not a connection string Violet reads", message));
                 return;
             }
         };
         self.chrome.uri.clear();
-        let driver = parsed.driver.to_owned();
+        let driver = parsed.driver.clone();
         if !self.connection_from(parsed) {
             self.toasts.push(error_toast(
                 "No provider for that database",
@@ -475,12 +475,8 @@ impl Shell {
     pub(super) fn welcome(&self, cx: &mut RenderCx<'_, Self>) -> Element<Self> {
         let theme = cx.theme().clone();
         let dim = theme::dim(&theme);
-        let caption = |label: &'static str| {
-            text(label)
-                .text_size(11.0)
-                .font_weight(600)
-                .text_color(dim)
-        };
+        let caption =
+            |label: &'static str| text(label).text_size(11.0).font_weight(600).text_color(dim);
         let new = Button::new("welcome-new", "New connection")
             .icon(icon("plus"))
             .on_click(|shell: &mut Self, _, cx| {
@@ -577,11 +573,7 @@ impl Shell {
         .map(|(label, stroke)| {
             div()
                 .items_center()
-                .child(
-                    text(label)
-                        .w(240.0)
-                        .text_color(theme.muted_foreground),
-                )
+                .child(text(label).w(240.0).text_color(theme.muted_foreground))
                 .child(Kbd::keystroke(&stroke).render(cx))
         })
         .collect();

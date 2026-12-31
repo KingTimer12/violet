@@ -391,14 +391,12 @@ impl Shell {
         }
         let family = self.family(connection);
         let tab = &mut self.tabs[self.active];
-        let lacking = tab
-            .hints
-            .refresh(
-                (tab.editor.version(), tab.editor.text()),
-                connection,
-                &self.explorer,
-                family,
-            );
+        let lacking = tab.hints.refresh(
+            (tab.editor.version(), tab.editor.text()),
+            connection,
+            &self.explorer,
+            family,
+        );
         for table in lacking {
             if let Some(request) =
                 request_indexes(&self.services.backend, &mut self.explorer, family, &table)
@@ -491,10 +489,7 @@ mod tests {
         // The caret alone, inside.
         odd.caret = 1;
         let (text, stops) = insert(&odd);
-        assert_eq!(
-            (text, stops),
-            (odd.insert.clone(), vec!["".into(), "1".into()])
-        );
+        assert_eq!((text, stops), (odd.insert, vec!["".into(), "1".into()]));
     }
 
     #[test]

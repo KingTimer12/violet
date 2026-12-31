@@ -48,7 +48,15 @@ fn columns() -> QueryOutput {
         ("orders", "id", "1"),
         ("orders", "customers_id", "0"),
     ] {
-        rows.push([Some(table), Some(column), Some("integer"), Some("0"), None, Some(key), None]);
+        rows.push([
+            Some(table),
+            Some(column),
+            Some("integer"),
+            Some("0"),
+            None,
+            Some(key),
+            None,
+        ]);
     }
     let column = |name: &str| violet_core::ColumnMeta {
         name: name.into(),
@@ -160,7 +168,10 @@ fn a_schema_is_read_and_drawn() {
     }
     // The columns read at once serve the rest of the app too.
     let known = (id, "public".to_owned(), "items".to_owned());
-    assert!(matches!(shell.explorer.columns.get(&known), Some(Loadable::Ready(_))));
+    assert!(matches!(
+        shell.explorer.columns.get(&known),
+        Some(Loadable::Ready(_))
+    ));
 
     // From afar, all of it is drawn with fewer elements.
     let diagram = shell.diagram_mut(tab).expect("a diagram");
@@ -183,7 +194,10 @@ fn without_the_query_each_table_is_asked_for() {
     shell.open_diagram(id, vec!["public".into()], None);
     answer(shell, Err(DbError::new(ErrorKind::Query, "no")));
     let key = (id, "public".to_owned(), "orders".to_owned());
-    assert!(matches!(shell.explorer.columns.get(&key), Some(Loadable::Loading)));
+    assert!(matches!(
+        shell.explorer.columns.get(&key),
+        Some(Loadable::Loading)
+    ));
     let tab = shell.tabs[shell.active].id;
     shell.handle(Event::Columns {
         id,
@@ -219,8 +233,14 @@ fn tables_and_the_canvas_are_dragged() {
     press(&mut app, shell, grip, MouseButton::Left);
     release(&mut app, shell, point(grip.x + 60.0, grip.y - 45.0));
     let moved = place(&app, ("er-place", orders));
-    assert!((moved.origin.x - card.origin.x - 60.0).abs() < 1.5, "{card:?} {moved:?}");
-    assert!((moved.origin.y - card.origin.y + 45.0).abs() < 1.5, "{card:?} {moved:?}");
+    assert!(
+        (moved.origin.x - card.origin.x - 60.0).abs() < 1.5,
+        "{card:?} {moved:?}"
+    );
+    assert!(
+        (moved.origin.y - card.origin.y + 45.0).abs() < 1.5,
+        "{card:?} {moved:?}"
+    );
     let diagram = shell.diagram(tab).expect("a diagram");
     assert_eq!((diagram.selected, diagram.moved.len()), (Some(orders), 1));
 
@@ -231,7 +251,10 @@ fn tables_and_the_canvas_are_dragged() {
     release(&mut app, shell, point(free.x + 30.0, free.y + 10.0));
     let after = place(&app, ("er-place", orders));
     assert!((after.origin.x - moved.origin.x - 30.0).abs() < 1.5);
-    assert_eq!(shell.diagram(tab).expect("a diagram").selected, Some(orders));
+    assert_eq!(
+        shell.diagram(tab).expect("a diagram").selected,
+        Some(orders)
+    );
     press(&mut app, shell, free, MouseButton::Left);
     release(&mut app, shell, free);
     assert_eq!(shell.diagram(tab).expect("a diagram").selected, None);
@@ -260,8 +283,14 @@ fn the_wheel_zooms_where_the_pointer_is() {
     let after = place(&app, ("er-place", 0));
     assert!(shell.diagram(tab).expect("a diagram").zoom() > zoom);
     assert!(after.size.width > before.size.width);
-    assert!((after.origin.x - before.origin.x).abs() < 1.5, "{before:?} {after:?}");
-    assert!((after.origin.y - before.origin.y).abs() < 1.5, "{before:?} {after:?}");
+    assert!(
+        (after.origin.x - before.origin.x).abs() < 1.5,
+        "{before:?} {after:?}"
+    );
+    assert!(
+        (after.origin.y - before.origin.y).abs() < 1.5,
+        "{before:?} {after:?}"
+    );
 }
 
 #[test]
@@ -293,7 +322,10 @@ fn only_related_tables_show_and_the_rest_comes_back() {
     };
     diagram.selected = Some(items);
     diagram.show(model);
-    assert_eq!((diagram.selected, diagram.frames[items].x), (Some(items), 5_000.0));
+    assert_eq!(
+        (diagram.selected, diagram.frames[items].x),
+        (Some(items), 5_000.0)
+    );
     assert_eq!(shown(shell, tab), ["items", "logs"]);
 }
 
@@ -353,7 +385,12 @@ fn a_diagram_is_no_editor() {
     shell.run_tab(tab, RunScope::Script, false);
     assert!(shell.tab(tab).expect("the tab").running.is_none());
     assert!(shell.keep_session(false));
-    let saved = shell.services.session.read().expect("it reads").expect("one");
+    let saved = shell
+        .services
+        .session
+        .read()
+        .expect("it reads")
+        .expect("one");
     assert_eq!(saved.tabs.len(), shell.tabs.len() - 1);
     let picture = shell.diagram_svg(tab, &theme::dark()).expect("a picture");
     assert!(picture.contains(">customers_id</text>") && picture.contains("#1b1924"));

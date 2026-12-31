@@ -24,7 +24,9 @@ use violet_core::{ConnectionId, ObjectKind, QueryOutput};
 use super::run::REREAD;
 use super::{Loadable, Shell, Tab, answer_picker, error_toast, message, theme};
 use crate::completion::Need;
-use crate::diagram::{self, CORNER, Detail, Frame, HEAD, Model, ROW, Relation, Route, Source, Table};
+use crate::diagram::{
+    self, CORNER, Detail, Frame, HEAD, Model, ROW, Relation, Route, Source, Table,
+};
 use crate::ui::catalog_flow::is_system_name;
 use crate::ui::diagram_flow::{columns_read, columns_sql};
 use crate::ui::export_flow::file_stem;
@@ -71,7 +73,7 @@ fn shader(source: &str) -> Option<Shader> {
 }
 
 /// Whether a diagram shows objects of `kind`.
-pub fn drawn(kind: ObjectKind) -> bool {
+pub const fn drawn(kind: ObjectKind) -> bool {
     matches!(kind, ObjectKind::Table | ObjectKind::ForeignTable)
 }
 
@@ -225,7 +227,10 @@ impl Diagram {
                 .collect()
         };
         let own = carry(&self.frames, &self.moved);
-        let whole = self.before.take().map(|(frames, moved)| carry(&frames, &moved));
+        let whole = self
+            .before
+            .take()
+            .map(|(frames, moved)| carry(&frames, &moved));
         if first && let Some(origin) = &self.origin {
             self.focus = (self.schemas.first())
                 .and_then(|schema| self.model.find(schema, origin))
@@ -339,10 +344,18 @@ impl Diagram {
         let filter = self.filter.text().trim().to_lowercase();
         let mut listed: Vec<usize> = (0..self.model.tables.len())
             .filter(|at| {
-                filter.is_empty() || self.model.tables[*at].title.to_lowercase().contains(&filter)
+                filter.is_empty()
+                    || self.model.tables[*at]
+                        .title
+                        .to_lowercase()
+                        .contains(&filter)
             })
             .collect();
-        listed.sort_by(|a, b| self.model.tables[*a].title.cmp(&self.model.tables[*b].title));
+        listed.sort_by(|a, b| {
+            self.model.tables[*a]
+                .title
+                .cmp(&self.model.tables[*b].title)
+        });
         listed
     }
 
@@ -379,7 +392,9 @@ impl Diagram {
         let (width, height) = (area.size.width, area.size.height);
         let room = |all: f32, side: f32| (side - 2.0 * MARGIN).max(1.0) / all.max(1.0);
         let zoom = room(all.w, width).min(room(all.h, height)).min(1.0);
-        self.level = (zoom.ln() / STEP.ln()).floor().clamp(LEAST as f32, MOST as f32);
+        self.level = (zoom.ln() / STEP.ln())
+            .floor()
+            .clamp(LEAST as f32, MOST as f32);
         let zoom = self.zoom();
         self.pan = point(
             width / 2.0 - (all.x + all.w / 2.0) * zoom,
@@ -467,7 +482,11 @@ impl Diagram {
 
     fn wheel(&mut self, delta: Point, mods: Modifiers) {
         if mods.shift || delta.x != 0.0 {
-            let across = if mods.shift { delta.x + delta.y } else { delta.x };
+            let across = if mods.shift {
+                delta.x + delta.y
+            } else {
+                delta.x
+            };
             self.pan.x += across * SCROLL;
         }
         if !mods.shift && delta.y != 0.0 {
@@ -827,7 +846,11 @@ impl Shell {
         let Some(title) = self.tab(tab).map(|tab| tab.title.clone()) else {
             return;
         };
-        let (label, extension) = if whole { ("SVG", "svg") } else { ("PNG", "png") };
+        let (label, extension) = if whole {
+            ("SVG", "svg")
+        } else {
+            ("PNG", "png")
+        };
         let mut picker = rfd::AsyncFileDialog::new()
             .set_title(format!("Save the diagram as {label}"))
             .add_filter(label, &[extension])
@@ -932,9 +955,8 @@ impl Shell {
 
 /// Writes the part `area` of `image`, in pixels, as PNG.
 fn save_part(image: &FrameImage, area: Rect, path: &Path) -> Result<(), String> {
-    let whole =
-        image::RgbaImage::from_raw(image.width(), image.height(), image.rgba().to_vec())
-            .ok_or("the picture is incomplete")?;
+    let whole = image::RgbaImage::from_raw(image.width(), image.height(), image.rgba().to_vec())
+        .ok_or("the picture is incomplete")?;
     cut(whole, area)
         .save_with_format(path, image::ImageFormat::Png)
         .map_err(|error| error.to_string())
@@ -1011,11 +1033,14 @@ impl Shell {
             .items_center()
             .flex_shrink_0()
             .overflow_hidden()
-            .child(
-                self.diagram_act(cx, tab, ("er-list", "list", "Choose the tables"), |diagram| {
+            .child(self.diagram_act(
+                cx,
+                tab,
+                ("er-list", "list", "Choose the tables"),
+                |diagram| {
                     diagram.list = !diagram.list;
-                }),
-            );
+                },
+            ));
         let on = diagram.shown.iter().filter(|shown| **shown).count();
         let all = diagram.shown.len();
         let links = (diagram.model.relations.iter())
@@ -1026,7 +1051,10 @@ impl Shell {
         } else {
             format!("{} of {}", thousands(on), thousands(all))
         };
-        bar = bar.child(muted(format!("{tables} tables · {} keys", thousands(links))));
+        bar = bar.child(muted(format!(
+            "{tables} tables · {} keys",
+            thousands(links)
+        )));
         if diagram.reading {
             bar = bar.child(Spinner::new("er-reading").render(cx));
         }
@@ -1087,21 +1115,27 @@ impl Shell {
         let export = self.tip(cx, "er-export-tip", "Save as an image…", export);
         bar.child(div().flex_1())
             .child(detail)
-            .child(self.diagram_act(cx, tab, ("er-out", "zoom-out", "Zoom out (-)"), |d| {
-                d.zoom_middle(-PRESS);
-            }))
+            .child(
+                self.diagram_act(cx, tab, ("er-out", "zoom-out", "Zoom out (-)"), |d| {
+                    d.zoom_middle(-PRESS);
+                }),
+            )
             .child(
                 div()
                     .w(38.0)
                     .justify_center()
                     .child(muted(format!("{:.0}%", diagram.zoom() * 100.0))),
             )
-            .child(self.diagram_act(cx, tab, ("er-in", "zoom-in", "Zoom in (+)"), |d| {
-                d.zoom_middle(PRESS);
-            }))
-            .child(self.diagram_act(cx, tab, ("er-fit", "maximize", "Fit it all (0)"), |d| {
-                d.fit = true;
-            }))
+            .child(
+                self.diagram_act(cx, tab, ("er-in", "zoom-in", "Zoom in (+)"), |d| {
+                    d.zoom_middle(PRESS);
+                }),
+            )
+            .child(
+                self.diagram_act(cx, tab, ("er-fit", "maximize", "Fit it all (0)"), |d| {
+                    d.fit = true;
+                }),
+            )
             .child(self.diagram_act(
                 cx,
                 tab,
@@ -1232,7 +1266,10 @@ impl Shell {
     ) -> Element<Self> {
         let theme = cx.theme().clone();
         if let Some(error) = &diagram.error {
-            return message(&format!("The diagram could not be read: {error}"), theme.destructive);
+            return message(
+                &format!("The diagram could not be read: {error}"),
+                theme.destructive,
+            );
         }
         if diagram.revision == 0 {
             return message("Reading the catalog…", theme.muted_foreground);
@@ -1286,7 +1323,10 @@ impl Shell {
                 cx.notify();
             })
             .on_key_down(move |shell: &mut Self, event, cx| {
-                if shell.diagram_mut(id).is_some_and(|diagram| diagram.key(event)) {
+                if shell
+                    .diagram_mut(id)
+                    .is_some_and(|diagram| diagram.key(event))
+                {
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -1328,7 +1368,9 @@ impl Shell {
     ) -> Element<Self> {
         let theme = cx.theme().clone();
         let (zoom, view) = (diagram.zoom(), diagram.view(area));
-        let near = diagram.selected.map(|table| diagram.model.related(table, 1));
+        let near = diagram
+            .selected
+            .map(|table| diagram.model.related(table, 1));
         let look = |index: usize| match &near {
             None => Look::Plain,
             Some(_) if diagram.selected == Some(index) => Look::Picked,
@@ -1520,10 +1562,15 @@ impl Shell {
                     },
                     0,
                 ),
-                act("Show every table", "eye", |d, _| {
-                    d.hide(0..d.hidden.len(), false);
-                    d.set_focus(None);
-                }, 0),
+                act(
+                    "Show every table",
+                    "eye",
+                    |d, _| {
+                        d.hide(0..d.hidden.len(), false);
+                        d.set_focus(None);
+                    },
+                    0,
+                ),
                 MenuItem::separator(),
             ];
             items.extend(save_items(tab));
@@ -1741,7 +1788,11 @@ fn card(
             .child(title.text_size(size).whitespace_nowrap());
     }
     // Round where the table is: clipping each one would cost a drawing.
-    let below = if table.shown(detail).next().is_some() { 0.0 } else { 7.0 };
+    let below = if table.shown(detail).next().is_some() {
+        0.0
+    } else {
+        7.0
+    };
     let top = Corners {
         top_left: 7.0,
         top_right: 7.0,
@@ -1757,9 +1808,13 @@ fn card(
         .rounded_corners(top)
         .bg(theme.secondary)
         .child(
-            icon(if table.outside { "arrow-up-right" } else { "table" })
-                .size(13.0)
-                .text_color(theme.primary),
+            icon(if table.outside {
+                "arrow-up-right"
+            } else {
+                "table"
+            })
+            .size(13.0)
+            .text_color(theme.primary),
         )
         .child(
             div()

@@ -100,7 +100,11 @@ impl Shell {
         let Some(keys) = self.keys_from(connection, &schema, &table, &names) else {
             return;
         };
-        if let Some(step) = self.reference.as_mut().and_then(|open| open.steps.last_mut()) {
+        if let Some(step) = self
+            .reference
+            .as_mut()
+            .and_then(|open| open.steps.last_mut())
+        {
             step.links = link_columns(&keys, &names);
         }
     }
@@ -186,12 +190,7 @@ impl Shell {
 
     /// Reads the rows the key `source` has at `column` points at; `None`
     /// when no key takes the column, or the row's key has a NULL.
-    fn step(
-        &self,
-        connection: ConnectionId,
-        source: &Source<'_>,
-        column: usize,
-    ) -> Option<Step> {
+    fn step(&self, connection: ConnectionId, source: &Source<'_>, column: usize) -> Option<Step> {
         let followed = shared::followed(source, column)?;
         let dialect = self.dialect(connection);
         let lookup = match followed.filter(dialect) {
@@ -266,9 +265,11 @@ impl Shell {
             }
             Lookup::Found(set) => rows(step, set, &theme),
         };
-        let menu = ContextMenu::new("reference-menu", &self.reference_menu, |shell: &mut Self| {
-            &mut shell.reference_menu
-        })
+        let menu = ContextMenu::new(
+            "reference-menu",
+            &self.reference_menu,
+            |shell: &mut Self| &mut shell.reference_menu,
+        )
         .items(self.reference_items())
         .render(cx);
         Some(
@@ -359,10 +360,10 @@ impl Shell {
                     key.ref_table,
                     key.ref_columns.join(", ")
                 ))
-                    .line_clamp(1)
-                    .font_family(CODE_FONT)
-                    .text_size(10.5)
-                    .text_color(theme::dim(&theme)),
+                .line_clamp(1)
+                .font_family(CODE_FONT)
+                .text_size(10.5)
+                .text_color(theme::dim(&theme)),
             )
             .child(div().flex_1())
             .child(self.tipped(whole, "reference-open", label).render(cx))
@@ -390,8 +391,10 @@ impl Shell {
             return Vec::new();
         };
         let copy = |label: &'static str, value: String| {
-            MenuItem::action(label, move |shell: &mut Self, cx| shell.copy_text(&value, cx))
-                .icon("copy")
+            MenuItem::action(label, move |shell: &mut Self, cx| {
+                shell.copy_text(&value, cx);
+            })
+            .icon("copy")
         };
         let wkt = value
             .as_deref()
@@ -434,9 +437,9 @@ fn rows(step: &Step, set: &ResultSet, theme: &higanbana_gpui::Theme) -> Element<
         for row in 0..shown {
             let value = set.rows.get(row, column).flatten();
             let label = match value {
-                Some(value) if Look::of(meta) == Look::Geometry => {
-                    text(super::grid::one_line(&crate::ui::cells::geometry_text(value)))
-                }
+                Some(value) if Look::of(meta) == Look::Geometry => text(super::grid::one_line(
+                    &crate::ui::cells::geometry_text(value),
+                )),
                 Some(value) => text(super::grid::one_line(value)),
                 None => text("NULL")
                     .italic()

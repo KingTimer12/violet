@@ -75,9 +75,10 @@ pub(crate) fn target_name(
     connection: ConnectionId,
     database: &str,
 ) -> String {
-    let name = profiles
-        .get(connection)
-        .map_or_else(|| "connection".to_owned(), |p| p.display_name());
+    let name = profiles.get(connection).map_or_else(
+        || "connection".to_owned(),
+        violet_core::ConnectionProfile::display_name,
+    );
     format!("{name} · {database}")
 }
 

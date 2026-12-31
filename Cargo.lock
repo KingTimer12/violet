@@ -4066,11 +4066,11 @@ dependencies = [
  "violet-core",
  "violet-lang",
  "violet-providers",
+ "violet-query",
  "violet-storage",
  "violet-wasm",
  "violet-window",
  "winresource",
- "zip",
 ]
 
 [[package]]
@@ -4149,6 +4149,21 @@ dependencies = [
  "uuid",
  "violet-core",
  "violet-wasm",
+]
+
+[[package]]
+name = "violet-query"
+version = "0.1.9"
+dependencies = [
+ "flate2",
+ "hotpath",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "uuid",
+ "violet-core",
+ "violet-lang",
+ "zip",
 ]
 
 [[package]]

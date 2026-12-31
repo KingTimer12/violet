@@ -261,7 +261,7 @@ impl Shell {
     }
 
     /// The grid's state, for `DataGrid`'s lens.
-    fn health_grid(&mut self) -> &mut DataGridState {
+    const fn health_grid(&mut self) -> &mut DataGridState {
         match &mut self.health {
             Some(view) => &mut view.grid,
             None => &mut self.spare_grid,

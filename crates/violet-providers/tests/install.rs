@@ -6,6 +6,8 @@
 //!     --manifest-path providers/postgres/Cargo.toml
 //! ```
 
+#![expect(clippy::expect_used, reason = "helpers of tests fail by panicking")]
+
 use std::path::{Path, PathBuf};
 
 use violet_core::ports::ProviderStore;

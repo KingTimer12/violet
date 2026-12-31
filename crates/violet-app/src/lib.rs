@@ -15,7 +15,7 @@ pub mod tasks;
 
 pub use backend::{
     Backend, CachePolicy, Event, ExecOptions, Notify, Offer, RequestId, TaskId, Transaction,
-    TxCommand, TxControl,
+    TxCommand,
 };
 pub use profiles::{ProfileService, moved_folder, parent_folder};
 pub use registry::DriverRegistry;

@@ -10,6 +10,13 @@
 //!
 //! Each test works in its own database, emptied first.
 
+#![expect(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "helpers of tests fail by panicking"
+)]
+
+use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use violet_core::{
@@ -212,7 +219,7 @@ async fn lists_keys_a_page_at_a_time() {
     let session = server.connect().await;
     let mut script = String::new();
     for n in 0..1200 {
-        script.push_str(&format!("SET user:{n} x\n"));
+        let _ = writeln!(script, "SET user:{n} x");
     }
     script.push_str(
         "HSET h f v\nRPUSH l a b c\nSADD s m\nZADD z 1 m\nXADD st * k v\nEXPIRE h 3600\n",
@@ -281,11 +288,11 @@ async fn data_views_page_without_gaps() {
     let session = server.connect().await;
     let mut script = String::from("HSET big");
     for n in 0..2500 {
-        script.push_str(&format!(" f{n} {n}"));
+        let _ = write!(script, " f{n} {n}");
     }
     script.push_str("\nRPUSH list");
     for n in 0..450 {
-        script.push_str(&format!(" {n}"));
+        let _ = write!(script, " {n}");
     }
     run(&*session, &script).await;
     // Browsing runs on its own connection: the editor's database and open

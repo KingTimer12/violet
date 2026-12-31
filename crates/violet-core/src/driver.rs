@@ -2,6 +2,7 @@
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 
 use crate::catalog::{ColumnInfo, DbObject, EntryPage, ServerInfo};
 use crate::error::Result;
@@ -11,7 +12,10 @@ use crate::tools::{Download, Task, TaskSettings};
 
 /// What a driver can do, so the interface hides what does not apply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[allow(clippy::struct_excessive_bools)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is a capability a driver has or lacks"
+)]
 pub struct Capabilities {
     /// The server hosts several databases (listed but opened separately).
     pub databases: bool,
@@ -248,14 +252,15 @@ pub trait Dialect: Send + Sync {
             self.quote_ident(relation)
         );
         if let Some(filter) = filter.map(str::trim).filter(|f| !f.is_empty()) {
-            sql.push_str(&format!("\nWHERE ({filter}\n)"));
+            let _ = write!(sql, "\nWHERE ({filter}\n)");
         }
         if let Some(order) = order {
             let direction = if order.descending { "DESC" } else { "ASC" };
-            sql.push_str(&format!(
+            let _ = write!(
+                sql,
                 "\nORDER BY {} {direction}",
                 self.quote_ident(&order.column)
-            ));
+            );
         }
         sql
     }

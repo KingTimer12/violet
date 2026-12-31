@@ -43,7 +43,7 @@ pub struct RevisionNote {
 
 impl RevisionNote {
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.comment.is_empty() && self.performance.is_none()
     }
 }

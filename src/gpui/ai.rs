@@ -5,7 +5,11 @@
 
 use std::ops::Range;
 
-use higanbana_gpui::components::{Badge, Button, Callout, CalloutKind, Component, Dialog, DialogSize, DropdownMenu, Field, Form, FormState, Input, MenuItem, PasswordInput, PasswordState, SegmentedControl, SelectableText, Spinner, TextArea, Variant};
+use higanbana_gpui::components::{
+    Badge, Button, Callout, CalloutKind, Component, Dialog, DialogSize, DropdownMenu, Field, Form,
+    FormState, Input, MenuItem, PasswordInput, PasswordState, SegmentedControl, SelectableText,
+    Spinner, TextArea, Variant,
+};
 use higanbana_gpui::prelude::*;
 use higanbana_gpui::scroll;
 use violet_core::{ConnectionId, Language, Secret};
@@ -13,7 +17,7 @@ use violet_storage::KeyringApiKeys;
 
 use super::{Outcome, Shell, Tab, error_toast, keys};
 use crate::ai::{self, AiSettings, Answer, Provider, Task};
-use crate::editing::Edited;
+use crate::ui::ai_flow::Edited;
 use crate::ui::ai_flow::{
     Failure, Mode, NO_STATEMENT, SECRET, SchemaStatus, Unsent, has_key, index, language_name,
     place_answer, sent_note, subject,
@@ -63,7 +67,7 @@ impl AiDialog {
         settings.ready(self.keys[index(settings.provider)])
     }
 
-    fn waiting(&self) -> bool {
+    const fn waiting(&self) -> bool {
         matches!(self.state, State::Waiting)
     }
 
@@ -120,11 +124,7 @@ impl Shell {
     /// Opens the dialog for the active editor; on the provider settings
     /// until they are complete. Explaining and fixing send right away.
     pub(super) fn open_ai(&mut self, mode: Mode, cx: &mut EventCx) {
-        let Some(tab) = self
-            .tabs
-            .get(self.active)
-            .filter(|tab| tab.is_editor())
-        else {
+        let Some(tab) = self.tabs.get(self.active).filter(|tab| tab.is_editor()) else {
             return;
         };
         let language = tab
@@ -436,28 +436,26 @@ impl Shell {
                 settings.provider.label(),
                 settings.model()
             ))))
-            .child(
-                self.act(
-                    cx,
-                    (
-                        "ai-setup",
-                        "settings-2",
-                        if d.setup {
-                            "Hide provider settings"
-                        } else {
-                            "Provider settings"
-                        },
-                    ),
-                    false,
-                    |shell, _| {
-                        if shell.ai.setup {
-                            shell.ai.setup = false;
-                        } else {
-                            shell.ai.show_setup(&shell.settings.ai);
-                        }
+            .child(self.act(
+                cx,
+                (
+                    "ai-setup",
+                    "settings-2",
+                    if d.setup {
+                        "Hide provider settings"
+                    } else {
+                        "Provider settings"
                     },
                 ),
-            );
+                false,
+                |shell, _| {
+                    if shell.ai.setup {
+                        shell.ai.setup = false;
+                    } else {
+                        shell.ai.show_setup(&shell.settings.ai);
+                    }
+                },
+            ));
         let mut body = div().flex_col().gap(12.0).child(provider);
         if d.setup {
             body = body
@@ -538,18 +536,18 @@ impl Shell {
         );
         let settled = matches!(d.state, State::Done(_) | State::Failed(_));
         let send = Button::new("ai-generate", if settled { "Try again" } else { verb })
-                .variant(if settled {
-                    Variant::Secondary
-                } else {
-                    Variant::default()
-                })
-                .icon(icon("sparkles"))
-                .disabled(!d.can_send(settings))
-                .on_click(|shell: &mut Self, _, cx| {
-                    shell.ai_generate(cx);
-                    cx.notify();
-                })
-                .render(cx);
+            .variant(if settled {
+                Variant::Secondary
+            } else {
+                Variant::default()
+            })
+            .icon(icon("sparkles"))
+            .disabled(!d.can_send(settings))
+            .on_click(|shell: &mut Self, _, cx| {
+                shell.ai_generate(cx);
+                cx.notify();
+            })
+            .render(cx);
         buttons = buttons.child(self.tip(
             cx,
             "ai-generate-tip",

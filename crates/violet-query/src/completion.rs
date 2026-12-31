@@ -11,11 +11,11 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 
+use serde::{Deserialize, Serialize};
 use violet_core::{ColumnInfo, DbObject, ForeignKey, ObjectKind};
 
 use crate::diagnostics::{Diagnostic, Severity};
 use crate::dialect::Family;
-use crate::settings::KeywordCase;
 use crate::sql::{self, Token, TokenKind};
 
 /// What completion reads from the database. `None` means not loaded yet;
@@ -107,6 +107,17 @@ pub struct Completion {
     pub prefix: String,
     pub items: Vec<Item>,
     pub needs: Vec<Need>,
+}
+
+/// The case completion offers keywords in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KeywordCase {
+    /// Lower case after a lower-case prefix, else upper case.
+    #[default]
+    Typed,
+    Upper,
+    Lower,
 }
 
 pub struct Options<'a> {
@@ -205,7 +216,7 @@ pub const KEY_LOOKUP: u32 = 200;
 
 /// Whether `c` belongs to a Redis word: anything but blanks and quotes, so
 /// `user:1:name`, `a-b` and `v1.2` are one word each.
-pub fn redis_word(c: char) -> bool {
+pub const fn redis_word(c: char) -> bool {
     !c.is_whitespace() && !matches!(c, '"' | '\'')
 }
 
@@ -953,12 +964,9 @@ pub fn complete(
     if items.len() == 1 && items[0].insert.eq_ignore_ascii_case(&prefix) {
         items.clear();
     }
-    let mut needs = Vec::new();
-    for need in builder.needs {
-        if !needs.contains(&need) {
-            needs.push(need);
-        }
-    }
+    let mut needs = builder.needs;
+    let mut seen = HashSet::with_capacity(needs.len());
+    needs.retain(|need| seen.insert(need.clone()));
     Some(Completion {
         range: start..end,
         prefix,
@@ -1135,7 +1143,7 @@ fn delimited(text: &str) -> Vec<Range<usize>> {
                 .is_some_and(|w| w.eq_ignore_ascii_case("DELIMITER"))
                 && let Some(next) = words.next()
             {
-                delimiter = next.to_owned();
+                next.clone_into(&mut delimiter);
                 separators.push(at..line_end);
                 at = line_end;
                 continue;
@@ -1731,7 +1739,11 @@ struct Created {
 
 #[derive(Debug, Default)]
 struct Script {
-    created: Vec<Created>,
+    /// Shared with [`CREATES`].
+    created: Vec<Rc<Created>>,
+    /// Where each name is in `created`, by the name in lower case: a script
+    /// may use every table it makes.
+    names: HashMap<String, Vec<usize>>,
     /// Foreign keys the script declares; no referenced columns means the
     /// referenced table's primary key.
     keys: Vec<ForeignKey>,
@@ -1751,7 +1763,24 @@ impl Script {
             rest = after;
             script.read_statement(text, statement);
         }
+        for (at, created) in script.created.iter().enumerate() {
+            let name = created.name.to_ascii_lowercase();
+            script.names.entry(name).or_default().push(at);
+        }
         script
+    }
+
+    /// The last table or view made under that name.
+    fn find(&self, schema: Option<&str>, name: &str) -> Option<&Created> {
+        if self.names.is_empty() {
+            return None;
+        }
+        let made = self.names.get(&name.to_ascii_lowercase())?;
+        let made = made.iter().rev().map(|at| &*self.created[*at]);
+        made.into_iter().find(|created| {
+            let own = created.schema.as_deref();
+            schema.is_none_or(|schema| own.is_none_or(|own| own.eq_ignore_ascii_case(schema)))
+        })
     }
 
     fn read_statement(&mut self, text: &str, tokens: &[Token]) {
@@ -1845,7 +1874,7 @@ impl Script {
                 key.table.clone_from(&name);
             }
         }
-        self.created.push(created);
+        self.created.push(Rc::new(created));
     }
 
     /// One item of `CREATE TABLE (...)`: a column, or a constraint.
@@ -2610,7 +2639,9 @@ pub fn unknown_names(text: &str, catalog: &dyn Catalog, options: &Options<'_>) -
             // `SELECT ... INTO t` makes the table.
             let makes = before.as_deref() == Some("INTO") && !inserting;
             let known = scope.cte(&relation.name).is_some() && relation.schema.is_none()
-                || created_in(script, relation.schema.as_deref(), &relation.name).is_some();
+                || script
+                    .find(relation.schema.as_deref(), &relation.name)
+                    .is_some();
             if called || makes || known || parts.len() > 2 || moved && relation.schema.is_none() {
                 continue;
             }
@@ -2651,7 +2682,9 @@ pub fn unknown_names(text: &str, catalog: &dyn Catalog, options: &Options<'_>) -
             };
             if relation.columns.is_some()
                 || scope.cte(&relation.name).is_some()
-                || created_in(script, relation.schema.as_deref(), &relation.name).is_some()
+                || script
+                    .find(relation.schema.as_deref(), &relation.name)
+                    .is_some()
                 || SYSTEM_COLUMNS.contains(&typed.to_ascii_lowercase().as_str())
             {
                 continue;
@@ -2911,7 +2944,7 @@ impl<'a> Builder<'a> {
         if let Some(item) = self.items.last_mut() {
             item.caret = caret;
             item.stops = stops[1..].iter().map(|stop| *stop..*stop).collect();
-            item.key = "VALUES".to_owned();
+            "VALUES".clone_into(&mut item.key);
         }
     }
 
@@ -2930,7 +2963,7 @@ impl<'a> Builder<'a> {
         if let Some(item) = self.items.last_mut() {
             item.caret = caret;
             item.stops = stops[1..].iter().map(|stop| *stop..*stop).collect();
-            item.key = "VALUES".to_owned();
+            "VALUES".clone_into(&mut item.key);
         }
     }
 
@@ -3013,7 +3046,7 @@ impl<'a> Builder<'a> {
     }
 
     fn created(&self, schema: Option<&str>, name: &str) -> Option<&'a Created> {
-        created_in(self.script, schema, name)
+        self.script.find(schema, name)
     }
 
     fn source<'s>(&mut self, relation: &'s Relation) -> Option<Source<'s>>
@@ -3029,7 +3062,7 @@ impl<'a> Builder<'a> {
         {
             return cte.columns.as_deref().map(Source::Known);
         }
-        if let Some(created) = created_in(script, relation.schema.as_deref(), &relation.name) {
+        if let Some(created) = script.find(relation.schema.as_deref(), &relation.name) {
             return Some(Source::Script(created));
         }
         self.find(relation.schema.as_deref(), &relation.name, relation.quoted)
@@ -3086,11 +3119,12 @@ impl<'a> Builder<'a> {
 
     /// Tables, views, CTEs, the script's own tables and schemas.
     fn relations(&mut self) {
-        for cte in self.scope.ctes.clone() {
+        let (script, scope) = (self.script, self.scope);
+        for cte in &scope.ctes {
             let insert = self.ident(&cte.name);
             self.push(Kind::Alias, cte.name.clone(), insert, "CTE".to_owned());
         }
-        for created in self.script.created.clone() {
+        for created in &script.created {
             let kind = if created.view {
                 Kind::View
             } else {
@@ -3603,20 +3637,7 @@ impl<'a> Builder<'a> {
     }
 }
 
-/// The last table or view the script creates under that name.
-fn created_in<'s>(script: &'s Script, schema: Option<&str>, name: &str) -> Option<&'s Created> {
-    script.created.iter().rev().find(|created| {
-        created.name.eq_ignore_ascii_case(name)
-            && schema.is_none_or(|s| {
-                created
-                    .schema
-                    .as_deref()
-                    .is_none_or(|own| own.eq_ignore_ascii_case(s))
-            })
-    })
-}
-
-fn relation_kind(kind: ObjectKind) -> Option<Kind> {
+const fn relation_kind(kind: ObjectKind) -> Option<Kind> {
     match kind {
         ObjectKind::Table | ObjectKind::ForeignTable => Some(Kind::Table),
         ObjectKind::View | ObjectKind::MaterializedView => Some(Kind::View),
@@ -3798,7 +3819,7 @@ pub fn same(catalog: &str, typed: &str, quoted: bool) -> bool {
 
 /// Where a kind sorts among equally good items: where a table goes
 /// (`relation`), tables and views lead.
-fn kind_order(kind: Kind, relation: bool) -> (bool, Kind) {
+const fn kind_order(kind: Kind, relation: bool) -> (bool, Kind) {
     let table = matches!(kind, Kind::Table | Kind::View);
     (!(relation && table), kind)
 }
@@ -5259,6 +5280,18 @@ mod tests {
         // Another dialect splits statements another way.
         assert!(!Rc::ptr_eq(&first, &analyze(text, Family::MySql)));
         assert!(!Rc::ptr_eq(&first, &analyze("SELECT 2", Family::Other)));
+    }
+
+    #[test]
+    fn the_last_table_made_under_a_name_is_found() {
+        let text = "CREATE TABLE t (a int); CREATE TABLE s.T (b int); CREATE TABLE T (c int);";
+        let script = &analyze(text, Family::Other).script;
+        let columns = |schema, name| script.find(schema, name).map(|made| made.columns.join(","));
+        assert_eq!(columns(None, "t").as_deref(), Some("c"));
+        assert_eq!(columns(Some("S"), "t").as_deref(), Some("c"));
+        assert_eq!(columns(None, "u"), None);
+        let script = &analyze("CREATE TABLE s.t (b int)", Family::Other).script;
+        assert!(script.find(Some("S"), "T").is_some() && script.find(Some("x"), "t").is_none());
     }
 
     #[test]

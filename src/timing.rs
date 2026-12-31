@@ -20,7 +20,7 @@ pub enum Part {
 }
 
 impl Part {
-    pub fn label(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
             Self::Network => "Network",
             Self::Server => "Server",
@@ -30,7 +30,7 @@ impl Part {
         }
     }
 
-    pub fn hint(self) -> &'static str {
+    pub const fn hint(self) -> &'static str {
         match self {
             Self::Network => {
                 "One round trip, from the last ping. Slow here: the server is far away."

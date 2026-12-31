@@ -26,7 +26,9 @@ pub use error::{DbError, ErrorKind, Result};
 pub use profile::{
     ConnectionId, ConnectionProfile, Credentials, DriverId, SecretTarget, SslMode, is_loopback,
 };
-pub use query::{ColumnMeta, ExecLimits, Page, PageInfo, QueryOutput, ResultSet, Row, Rows};
+pub use query::{
+    ColumnMeta, ExecLimits, Page, PageInfo, QueryOutput, ResultSet, Row, Rows, TxControl,
+};
 pub use secret::Secret;
 pub use tools::{
     Argument, Binding, Choice, CommandPart, CommandTemplate, Condition, Connection, Download,

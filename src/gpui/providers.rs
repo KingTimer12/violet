@@ -193,11 +193,11 @@ impl Shell {
             .title("Database providers")
             .description("Downloaded when a connection first needs one")
             .child(
-                div().flex_col().gap(12.0).child(body).child(
-                    text(note)
-                        .text_size(11.5)
-                        .text_color(theme::dim(&theme)),
-                ),
+                div()
+                    .flex_col()
+                    .gap(12.0)
+                    .child(body)
+                    .child(text(note).text_size(11.5).text_color(theme::dim(&theme))),
             )
             .footer(div().gap(8.0).child(refresh).child(done))
             .render(cx)
@@ -224,8 +224,8 @@ impl Shell {
                 .child(text(version).text_color(theme::dim(&theme))),
         );
         if !listing.description.is_empty() {
-            about = about
-                .child(text(listing.description.clone()).text_color(theme.muted_foreground));
+            about =
+                about.child(text(listing.description.clone()).text_color(theme.muted_foreground));
         }
         if let Some(error) = self.providers.errors.get(&id) {
             about = about.child(text(error.clone()).text_color(theme.destructive));
@@ -245,11 +245,7 @@ impl Shell {
             )
             .child(about);
         if self.providers.busy.contains(&id) {
-            return row.child(
-                Spinner::new(("provider-busy", index))
-                    .size(16.0)
-                    .render(cx),
-            );
+            return row.child(Spinner::new(("provider-busy", index)).size(16.0).render(cx));
         }
         let install = |label: String| {
             let id = id.clone();
@@ -262,7 +258,8 @@ impl Shell {
                 })
         };
         if listing.installed.is_none() {
-            return row.child(install(format!("Install · {}", format_size(listing.size))).render(cx));
+            return row
+                .child(install(format!("Install · {}", format_size(listing.size))).render(cx));
         }
         if listing.outdated() {
             row = row.child(install("Update".to_owned()).render(cx));

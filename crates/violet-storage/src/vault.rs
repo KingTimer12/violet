@@ -140,19 +140,29 @@ struct VaultFile {
     entries: BTreeMap<ConnectionId, Sealed>,
 }
 
+/// A key with memory pages of its own. The system locks whole pages and does
+/// not count the locks: with two keys in one, dropping either would let the
+/// other be swapped out.
+#[repr(align(16384))]
+struct Page([u8; KEY_LEN]);
+
+// As large as a page is on Apple silicon, the largest of those Violet runs on.
+const _: () = assert!(size_of::<Page>() == 16_384);
+
 /// The vault key, in a page kept out of swap while it lives.
 struct VaultKey {
-    bytes: Box<[u8; KEY_LEN]>,
-    /// Unlocks the page when dropped, after [`Drop`] cleared the key.
+    /// Unlocks the page when dropped, after [`Drop`] cleared the key. Fields
+    /// drop in this order: the page has to outlive its lock.
     _lock: Option<region::LockGuard>,
+    page: Box<Page>,
 }
 
 impl VaultKey {
     /// A key made by `fill`, written straight into its locked page so no
     /// copy is left elsewhere.
     fn new(fill: impl FnOnce(&mut [u8; KEY_LEN]) -> Result<()>) -> Result<Self> {
-        let mut bytes = Box::new([0u8; KEY_LEN]);
-        let lock = match region::lock(bytes.as_ptr(), KEY_LEN) {
+        let mut page = Box::new(Page([0u8; KEY_LEN]));
+        let lock = match region::lock(page.0.as_ptr(), KEY_LEN) {
             Ok(guard) => Some(guard),
             Err(error) => {
                 // Over the process's lock limit, say: the key still works,
@@ -161,8 +171,8 @@ impl VaultKey {
                 None
             }
         };
-        fill(&mut bytes)?;
-        Ok(Self { bytes, _lock: lock })
+        fill(&mut page.0)?;
+        Ok(Self { page, _lock: lock })
     }
 
     fn generate() -> Result<Self> {
@@ -170,14 +180,14 @@ impl VaultKey {
     }
 
     fn cipher(&self) -> XChaCha20Poly1305 {
-        let key: &Key = (&*self.bytes).into();
+        let key: &Key = (&self.page.0).into();
         XChaCha20Poly1305::new(key)
     }
 }
 
 impl Drop for VaultKey {
     fn drop(&mut self) {
-        self.bytes.zeroize();
+        self.page.0.zeroize();
     }
 }
 
@@ -204,7 +214,7 @@ impl KeySlot {
     }
 
     fn set(&self, key: &VaultKey) -> Result<()> {
-        let text = Zeroizing::new(hex(&key.bytes[..]));
+        let text = Zeroizing::new(hex(&key.page.0[..]));
         match self {
             Self::Keychain => Self::keychain()?
                 .set_password(&text)
@@ -553,7 +563,7 @@ fn wrap_key(key: &VaultKey, password: &Secret) -> Result<KeySource> {
     random(&mut nonce)?;
     let wrapping = password_key(password, KDF, &salt)?;
     let mut buffer = Zeroizing::new(Vec::with_capacity(KEY_LEN + TAG_LEN));
-    buffer.extend_from_slice(&key.bytes[..]);
+    buffer.extend_from_slice(&key.page.0[..]);
     let tag = wrapping
         .cipher()
         .encrypt_inout_detached(&XNonce::from(nonce), WRAP_AAD, buffer.as_mut_slice().into())
@@ -910,7 +920,10 @@ mod tests {
         assert!(!fixture.text().contains("ssl"));
 
         let vault = fixture.open().expect("an old vault opens");
-        assert_eq!(vault.get(id, &clear("prod")).expect("get"), SavedSecret::None);
+        assert_eq!(
+            vault.get(id, &clear("prod")).expect("get"),
+            SavedSecret::None
+        );
         assert!(matches!(
             vault.get(id, &target("evil")).expect("get"),
             SavedSecret::Elsewhere(saved) if saved.host == "prod"

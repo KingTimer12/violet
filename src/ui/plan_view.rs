@@ -3,6 +3,7 @@
 
 use crate::compare::Delta;
 use crate::plan::{Buffers, PlanNode};
+use std::fmt::Write as _;
 
 /// How an explain's result is shown.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -83,16 +84,17 @@ pub fn facts(step: &PlanNode) -> Vec<String> {
 pub fn pages(buffers: &Buffers) -> String {
     let mut text = format!("pages hit {:.0} read {:.0}", buffers.hit, buffers.read);
     if let Some(ratio) = buffers.hit_ratio() {
-        text.push_str(&format!(" ({:.0}% cached)", ratio * 100.0));
+        let _ = write!(text, " ({:.0}% cached)", ratio * 100.0);
     }
     if buffers.written > 0.0 {
-        text.push_str(&format!(" written {:.0}", buffers.written));
+        let _ = write!(text, " written {:.0}", buffers.written);
     }
     if buffers.temp_written > 0.0 || buffers.temp_read > 0.0 {
-        text.push_str(&format!(
+        let _ = write!(
+            text,
             " temp {:.0}/{:.0}",
             buffers.temp_read, buffers.temp_written
-        ));
+        );
     }
     text
 }
