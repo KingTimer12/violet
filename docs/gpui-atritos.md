@@ -342,3 +342,31 @@ Ainda falta: o `Toaster` não tem recuo configurável, então os avisos cobrem a
 - **A tecla que vem da linha extra só é ignorada pela própria grade.** Um `on_key_down` do app em volta
   do `DataGrid` ainda a recebe, e o Violet marca a origem com `reference_key` para o Delete num botão
   da linha extra não apagar linhas. Ajudaria poder perguntar isso à lib.
+
+## Memória no macOS (pedido)
+
+Parado na tela inicial, o Violet ocupava 124 MB no Mac (footprint, janela de 1360x860 em Retina).
+Quase tudo é superfície do tamanho da janela, ~16 MB cada. São dois pontos em `metal_backend.m`:
+
+- **O alvo de quando a janela estava oculta nunca é solto.** Toda janela nasce oculta, então toda
+  janela carrega um. Soltar no primeiro quadro à vista: 124 para 107 MB.
+- **Três drawables; dois bastam.** 107 para 87 MB. O risco: um quadro que passe do intervalo do vsync
+  espera o próximo. Falta olhar a rolagem da grade e o diagrama ER em uso antes de publicar.
+
+```diff
+@@ static hg_result metal_attach(hg_context* ctx, hg_window* win)
+-        s.layer.maximumDrawableCount = 3;
++        s.layer.maximumDrawableCount = 2;
+@@ static hg_result metal_begin_frame(hg_window* win, hg_color clear)
+             return HG_OK;
+         }
++        /* À vista: solta o alvo de quando estava oculta; volta a ser criado se for coberta. */
++        s.offscreen = nil;
+         set_drawable_size(s, win->width, win->height);
+```
+
+Do lado do app saiu o ícone grande do Dock, mais ~10 MB: 76 MB com tudo. O que sobra é, em boa parte,
+as duas superfícies da janela (~32 MB), que o footprint do macOS conta.
+
+Visto no caminho, sem medir quanto custa: os shaders do Metal são compilados do fonte a cada abertura.
+Um `metallib` pronto evitaria isso.

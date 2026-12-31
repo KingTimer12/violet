@@ -34,4 +34,4 @@ pub use revisions::{
 };
 pub use scripts::{SavedScript, ScriptFolder, ScriptStore};
 pub use secrets::{KeyringApiKeys, KeyringSecretStore, MemorySecretStore};
-pub use vault::{KeySlot, MIN_MASTER_PASSWORD, VaultSecretStore};
+pub use vault::{KeySlot, MIN_MASTER_PASSWORD, MemoryKeys, VaultSecretStore};
